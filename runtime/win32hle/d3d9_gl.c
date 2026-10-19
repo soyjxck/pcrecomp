@@ -37,6 +37,7 @@
 #define D3D9_HAVE_EGL_HEADLESS 1
 #endif
 #include "d3d9_priv.h"
+#include "sdl_keys.h"
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
@@ -285,6 +286,14 @@ static void pump(void) {
         else pointer_at(e.button.button == SDL_BUTTON_RIGHT ? (down ? WM_RBUTTONDOWN_ : WM_RBUTTONUP_)
                       : e.button.button == SDL_BUTTON_MIDDLE ? (down ? WM_MBUTTONDOWN_ : WM_MBUTTONUP_)
                       : (down ? WM_LBUTTONDOWN_ : WM_LBUTTONUP_), x, y);
+        break;
+    }
+    /* The keys: the key state GetAsyncKeyState answers from, and WM_KEYDOWN
+     * and WM_KEYUP to the window. SDL lets go of every key itself when the
+     * window loses the focus. */
+    case SDL_KEYDOWN: case SDL_KEYUP: {
+        int vk = sdl_vk_of(e.key.keysym.scancode);
+        if (vk) hle_input_key(e.type == SDL_KEYDOWN, (uint32_t)vk, sdl_scan_of(e.key.keysym.scancode));
         break;
     }
     }
