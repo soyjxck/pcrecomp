@@ -2375,7 +2375,6 @@ void native32_init(void) {
     SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
     InitializeCriticalSection(&g_mach);
     recomp_yield_hook = native32_yield;
-    g_mach_tls = TlsAlloc();
     g_tslot_fls = FlsAlloc(tslot_free);
     dispatch_flatten();
     g_shim_page = (uint32_t)(uintptr_t)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
