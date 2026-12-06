@@ -71,8 +71,12 @@ typedef enum { GFX_BUF_VERTEX = 0, GFX_BUF_INDEX, GFX_BUF_KINDS } gfx_buffer_kin
 
 /* ---- shaders and pipelines ---- */
 typedef enum { GFX_STAGE_VERTEX = 0, GFX_STAGE_FRAGMENT, GFX_STAGES } gfx_stage;
-/* The shader language a backend takes (gfx_caps.lang). */
-typedef enum { GFX_LANG_GLSL_ES300 = 1 } gfx_lang;
+/* The shader language a backend takes (gfx_caps.lang). In both GLSL ones the
+ * vertex constants are u_vc[], the pixel constants u_pc[] and the textures
+ * u_t0..u_t7; in GLSL 4.50 (Vulkan) they are set 0, bindings 0 and 1 (uniform
+ * blocks) and 2..9 (combined image samplers), and the varyings have
+ * locations. */
+typedef enum { GFX_LANG_GLSL_ES300 = 1, GFX_LANG_GLSL_VK450 } gfx_lang;
 
 typedef enum {              /* a vertex attribute in memory */
     GFX_VF_FLOAT1 = 0, GFX_VF_FLOAT2, GFX_VF_FLOAT3, GFX_VF_FLOAT4,
@@ -192,6 +196,7 @@ typedef struct gfx_backend {
 } gfx_backend;
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */
+extern const gfx_backend gfx_vulkan;                   /* gfx_vulkan.c (GFX_WITH_VULKAN) */
 
 /* The host's yield, for a backend that must wait for a context's owner to
  * let go (win32hle sets it to hle_yield). */

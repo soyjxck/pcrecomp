@@ -419,6 +419,7 @@ extern int         hle_d3d9_upload;
  * are kept so (512 unless a host says; at most 2048), 0 to send every one. */
 extern int         hle_d3d9_pictures;
 extern const char *hle_d3d9_title;
+extern const char *hle_d3d9_renderer;                 /* "gles" (unset: HLE_D3D9_RENDERER, else gles) or "vulkan" (GFX_WITH_VULKAN builds) */
 extern void      (*hle_d3d9_frame_hook)(unsigned frame);   /* after each Present, counted from 1 */
 /* Where time went, for a host that wants to say why its frames are long:
  * nanoseconds in draw calls (state, buffers and the call itself), of that

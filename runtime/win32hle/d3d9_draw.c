@@ -44,11 +44,25 @@ static unsigned long g_draws;
 const gfx_backend *d3d9_draw_backend(void) { return g_gfx; }
 static void on_leave(int waiting) { if (g_gfx) g_gfx->leave(waiting); }
 
+/* The backend: hle_d3d9_renderer (a host's setting), else HLE_D3D9_RENDERER,
+ * else OpenGL ES; one that does not open gives way to OpenGL ES. */
+const char *hle_d3d9_renderer;
 int d3d9_draw_open(int w, int h, int headless) {
+    const char *want = hle_d3d9_renderer ? hle_d3d9_renderer : getenv("HLE_D3D9_RENDERER");
     const gfx_backend *g = &gfx_gles;
+#ifdef GFX_WITH_VULKAN
+    if (want && !strcmp(want, "vulkan")) g = &gfx_vulkan;
+#else
+    if (want && strcmp(want, "gles")) fprintf(stderr, "[d3d9] renderer %s is not in this build: OpenGL ES\n", want);
+#endif
     gfx_open_desc d = { hle_d3d9_title, w, h, headless, hle_d3d9_stream, hle_d3d9_read_quarter };
     gfx_yield = hle_yield;
-    if (g->open(&d) != 0) return -1;
+    if (g->open(&d) != 0) {
+        if (g == &gfx_gles) return -1;
+        fprintf(stderr, "[d3d9] %s did not open: OpenGL ES instead\n", want);
+        g = &gfx_gles;
+        if (g->open(&d) != 0) return -1;
+    }
     g_gfx = g;
     g_gfx->caps(&g_caps);
     hle_leave_hook = on_leave;
@@ -553,13 +567,34 @@ static void stage_op(sbuf *b, const char *dst, int op, int a1, int a2, int alpha
     default: break;                            /* disabled: what came in goes out */
     }
 }
+/* The heads of the programs, in the backend's language: the constants, the
+ * texture and the varyings between the two stages. */
+static int vk_lang(void) { return g_caps.lang == GFX_LANG_GLSL_VK450; }
+static void vertex_head(sbuf *b, int nvc) {
+    if (vk_lang())
+        sb(b, "#version 450\nlayout(set = 0, binding = 0, std140) uniform VC { vec4 u_vc[%d]; };\n"
+              "layout(location = 0) out vec4 v_d0;\nlayout(location = 1) out vec4 v_d1;\nlayout(location = 2) out vec4 v_t0;\n"
+              "layout(location = 3) out float v_fog;\n", nvc);
+    else
+        sb(b, "#version 300 es\nprecision highp float;\nuniform vec4 u_vc[%d];\n"
+              "out vec4 v_d0;\nout vec4 v_d1;\nout vec4 v_t0;\nout float v_fog;\n", nvc);
+}
+static void fragment_head(sbuf *b) {
+    if (vk_lang())
+        sb(b, "#version 450\nlayout(set = 0, binding = 2) uniform sampler2D u_t0;\n"
+              "layout(set = 0, binding = 1, std140) uniform PC { vec4 u_pc[%d]; };\n"
+              "layout(location = 0) in vec4 v_d0;\nlayout(location = 1) in vec4 v_d1;\nlayout(location = 2) in vec4 v_t0;\n"
+              "layout(location = 3) in float v_fog;\nlayout(location = 0) out vec4 o_color;\n", PC_COUNT);
+    else
+        sb(b, "#version 300 es\nprecision highp float;\nuniform sampler2D u_t0;\nuniform vec4 u_pc[%d];\n"
+              "in vec4 v_d0;\nin vec4 v_d1;\nin vec4 v_t0;\nin float v_fog;\nout vec4 o_color;\n", PC_COUNT);
+}
 static char *fragment_source(const prog_key *k) {
     sbuf b = { 0 };
     static const char *const cmp[] = { "", "false", "a8 < u_aref", "a8 == u_aref", "a8 <= u_aref", "a8 > u_aref", "a8 != u_aref", "a8 >= u_aref", "true" };
-    sb(&b, "#version 300 es\nprecision highp float;\nuniform sampler2D u_t0;\nuniform vec4 u_pc[%d];\n"
-           "#define u_tfactor u_pc[%d]\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\n"
-           "in vec4 v_d0;\nin vec4 v_d1;\nin vec4 v_t0;\nin float v_fog;\nout vec4 o_color;\nvoid main() {\n"
-           "  vec4 dif = v_d0;\n  vec4 cur = dif;\n", PC_COUNT, PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
+    fragment_head(&b);
+    sb(&b, "#define u_tfactor u_pc[%d]\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\nvoid main() {\n"
+           "  vec4 dif = v_d0;\n  vec4 cur = dif;\n", PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
     sb(&b, k->sample ? "  vec4 tex = texture(u_t0, v_t0.xy);\n" : "  vec4 tex = vec4(1.0);\n");
     sb(&b, "  vec3 rgb = cur.rgb;\n  float a = cur.a;\n");
     stage_op(&b, "rgb", k->cop, k->ca1, k->ca2, 0);
@@ -591,11 +626,10 @@ static void tail(sbuf *b) {
 }
 static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
     sbuf b = { 0 };
-    sb(&b, "#version 300 es\nprecision highp float;\n");
     if (k->mode == MODE_SHADER) {
         int n = vs->info.consts > 0 ? (vs->info.consts > 256 ? 256 : vs->info.consts) : 1;
-        sb(&b, "uniform vec4 u_vc[%d];\n#define c u_vc\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n"
-               "out vec4 v_d0;\nout vec4 v_d1;\nout vec4 v_t0;\nout float v_fog;\n", n + 2, n, n + 1);
+        vertex_head(&b, n + 2);
+        sb(&b, "#define c u_vc\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", n, n + 1);
         for (int i = 0; i < 16; i++) if (vs->info.in[i].declared) sb(&b, "layout(location = %d) in vec4 a_v%d;\n", i, i);
         sb(&b, "void main() {\n");
         for (int i = 0; i < 16; i++)
@@ -610,8 +644,8 @@ static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
         return b.s;
     }
     int n = k->mode == MODE_RHW ? VC_RHW : k->lighting ? VC_LIT : VC_UNLIT;
-    sb(&b, "uniform vec4 u_vc[%d];\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n"
-           "out vec4 v_d0;\nout vec4 v_d1;\nout vec4 v_t0;\nout float v_fog;\n", n, VC_VIEW, VC_FOG);
+    vertex_head(&b, n);
+    sb(&b, "#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", VC_VIEW, VC_FOG);
     sb(&b, "layout(location = 0) in vec4 a_pos;\nlayout(location = 1) in vec3 a_normal;\nlayout(location = 2) in vec4 a_d0;\n"
            "layout(location = 3) in vec4 a_d1;\nlayout(location = 4) in vec4 a_t0;\n");
     const char *d0 = k->diffuse ? "a_d0.zyxw" : "vec4(1.0)", *d1 = k->specular ? "a_d1.zyxw" : "vec4(0.0, 0.0, 0.0, 1.0)";
