@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "win32hle.h"
 #include "d3d9_vs.h"
+#include "d3d9_sm.h"
 #include "gfx.h"
 
 #define D3D_OK                 0u
@@ -123,13 +124,15 @@ typedef struct d3d9_buffer {
     gfx_buffer hw;              /* the backend's copy of a buffer it keeps; 0 until first drawn from */
 } d3d9_buffer;
 
+/* A vertex or pixel shader: its tokens and their translation (d3d9_sm.c). */
 typedef struct d3d9_vshader {
     uint32_t self;
     int id;                     /* a number no other shader of the run has had */
+    int stage;                  /* D3D9_SM_VERTEX, D3D9_SM_PIXEL */
     uint32_t *tokens;
     size_t ntokens;
-    char *glsl;                 /* its body; NULL if it could not be translated */
-    d3d9_vs_info info;
+    char *globals, *glsl;       /* what goes before main, and main's statements; NULL if it could not be translated */
+    d3d9_sm_info info;
 } d3d9_vshader;
 
 typedef struct d3d9_vdecl {
@@ -158,10 +161,17 @@ typedef struct {
     uint32_t vb_offset, vb_stride;
     d3d9_texture *tex[8];
     float vsc[256][4];
+    int32_t vsci[16][4];
+    uint8_t vscb[16];
+    d3d9_vshader *ps;           /* the pixel shader, or NULL (fixed function) */
+    float psc[224][4];
+    int32_t psci[16][4];
+    uint8_t pscb[16];
     d3d9_surface *rt, *ds;      /* what is drawn into */
     d3d9_surface *back, *back_ds;
     unsigned frame;             /* Presents so far */
-    unsigned vsc_serial;        /* goes up whenever a vertex shader constant is set */
+    unsigned vsc_serial;        /* goes up whenever a vertex shader constant (float, int or bool) is set */
+    unsigned psc_serial;        /* the same for the pixel shader's */
 } d3d9_state;
 extern d3d9_state d3d9;
 

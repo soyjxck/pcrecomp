@@ -7,10 +7,11 @@
  * game locks and writes them; nothing here calls the graphics library.
  * d3d9_draw.c draws from this state, through a gfx backend (runtime/gfx).
  *
- * What is here is what games written against the fixed-function pipeline and
- * assembly vertex shaders ask for: one swap chain, no pixel shaders, no
- * volume or cube textures, no state blocks, no queries. A method that is not
- * here stops the run with its name the first time it is called.
+ * What is here: the fixed-function pipeline, vertex shaders of models 1.1
+ * to 3.0 and pixel shaders of models 2.0 to 3.0 (d3d9_sm.c) with their
+ * float, integer and bool constants, one swap chain. Not yet: volume and
+ * cube textures, state blocks, queries. A method that is not here stops the
+ * run with its name the first time it is called.
  *
  * Built only with HLE_WITH_D3D9 (it needs d3d9_draw.c and a gfx backend).
  */
@@ -34,7 +35,7 @@ static int g_desk_w = 1280, g_desk_h = 720;
 void hle_d3d9_desktop(int w, int h) { g_desk_w = w, g_desk_h = h; }
 
 static uint32_t g_d3d, g_dev;
-static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_vs, g_vt_decl;
+static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_vs, g_vt_ps, g_vt_decl;
 static int g_next_id = 1;
 
 /* An object is its vtable, its count, then the host's record of it. */
@@ -475,7 +476,8 @@ static void vs_Release(void) {
     if (!n) {
         d3d9_vshader *v = HOSTP(A32(0));
         if (d3d9.vs == v) d3d9.vs = NULL;
-        free(v->tokens), free(v->glsl);
+        if (d3d9.ps == v) d3d9.ps = NULL;
+        free(v->tokens), free(v->glsl), free(v->globals);
         hle_heap_free(hle_ptr(v->self));
         free(v);
     }
@@ -920,18 +922,30 @@ static void dv_GetVertexDeclaration(void) {
 }
 static void dv_SetFVF(void) { d3d9.fvf = A32(1); if (d3d9.fvf) d3d9.decl = NULL; RET(D3D_OK, 2); }
 static void dv_GetFVF(void) { if (A32(1)) MEM32(A32(1)) = d3d9.fvf; RET(D3D_OK, 2); }
+/* A shader object for tokens of the stage asked for (0xFFFE vertex, 0xFFFF
+ * pixel), translated now (d3d9_sm.c). One that cannot be translated is made
+ * all the same, and what is drawn with it is left out. */
+static uint32_t shader_new(const uint32_t *tok, int stage, uint32_t vt) {
+    uint32_t n = d3d9_sm_length(tok);
+    if (!n || tok[0] >> 16 != (stage == D3D9_SM_PIXEL ? 0xFFFFu : 0xFFFEu)) return 0;
+    d3d9_vshader *v = calloc(1, sizeof *v);
+    if (!v) return 0;
+    v->tokens = malloc((size_t)n * 4), v->ntokens = n, v->id = g_next_id++, v->stage = stage;
+    if (!v->tokens) { free(v); return 0; }
+    memcpy(v->tokens, tok, (size_t)n * 4);
+    if (d3d9_sm_glsl(v->tokens, &v->info, &v->globals, &v->glsl) != 0)
+        fprintf(stderr, "[d3d9] %s shader %d (%s_%d_%d) could not be translated (%s): what it draws will be missing\n",
+                stage == D3D9_SM_PIXEL ? "pixel" : "vertex", v->id, stage == D3D9_SM_PIXEL ? "ps" : "vs",
+                (int)(tok[0] >> 8 & 0xFF), (int)(tok[0] & 0xFF), v->info.why ? v->info.why : "?");
+    v->self = object_new(vt, v);
+    if (!v->self) { free(v->tokens), free(v->glsl), free(v->globals), free(v); return 0; }
+    return v->self;
+}
 static void dv_CreateVertexShader(void) {      /* (this, tokens, &shader) */
     if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    const uint32_t *tok = hle_ptr(A32(1));
-    size_t n = d3d9_vs_tokens(tok);
-    d3d9_vshader *v = n ? calloc(1, sizeof *v) : NULL;
-    if (!v) RET(D3DERR_INVALIDCALL, 3);
-    v->tokens = malloc(n * 4), v->ntokens = n, v->id = g_next_id++;
-    memcpy(v->tokens, tok, n * 4);
-    v->glsl = d3d9_vs_glsl(v->tokens, &v->info);
-    if (!v->glsl) fprintf(stderr, "[d3d9] vertex shader %d could not be translated: what it draws will be missing\n", v->id);
-    v->self = object_new(g_vt_vs, v);
-    MEM32(A32(2)) = v->self;
+    uint32_t s = shader_new(hle_ptr(A32(1)), D3D9_SM_VERTEX, g_vt_vs);
+    if (!s) RET(D3DERR_INVALIDCALL, 3);
+    MEM32(A32(2)) = s;
     RET(D3D_OK, 3);
 }
 static void dv_SetVertexShader(void) { d3d9.vs = A32(1) && MEM32(A32(1)) == g_vt_vs ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
@@ -971,9 +985,53 @@ static void dv_GetIndices(void) {
     if (d3d9.ib) COUNT(d3d9.ib->self)++;
     RET(D3D_OK, 2);
 }
-static void dv_CreatePixelShader(void) { once("pixel shaders"); if (A32(2)) MEM32(A32(2)) = 0; RET(D3DERR_INVALIDCALL, 3); }
-static void dv_SetPixelShader(void) { if (A32(1)) once("pixel shaders"); RET(D3D_OK, 2); }
-static void dv_GetPixelShader(void) { if (A32(1)) MEM32(A32(1)) = 0; RET(D3D_OK, 2); }
+static void dv_CreatePixelShader(void) {       /* (this, tokens, &shader) */
+    if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    uint32_t s = shader_new(hle_ptr(A32(1)), D3D9_SM_PIXEL, g_vt_ps);
+    if (!s) { MEM32(A32(2)) = 0; RET(D3DERR_INVALIDCALL, 3); }
+    MEM32(A32(2)) = s;
+    RET(D3D_OK, 3);
+}
+static void dv_SetPixelShader(void) { d3d9.ps = A32(1) && MEM32(A32(1)) == g_vt_ps ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
+static void dv_GetPixelShader(void) {
+    if (!A32(1)) RET(D3DERR_INVALIDCALL, 2);
+    MEM32(A32(1)) = d3d9.ps ? d3d9.ps->self : 0;
+    if (d3d9.ps) COUNT(d3d9.ps->self)++;
+    RET(D3D_OK, 2);
+}
+/* Integer and bool constants of either stage, and the pixel shader's floats:
+ * (this, first register, values, count). */
+static void consts_f(float (*to)[4], uint32_t limit, int set, unsigned *serial) {
+    if (A32(1) + A32(3) > limit || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
+    if (set) memcpy(to[A32(1)], hle_ptr(A32(2)), 16u * (size_t)A32(3)), (*serial)++;
+    else memcpy(hle_ptr(A32(2)), to[A32(1)], 16u * (size_t)A32(3));
+    RET(D3D_OK, 4);
+}
+static void consts_i(int32_t (*to)[4], int set, unsigned *serial) {
+    if (A32(1) + A32(3) > 16 || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
+    if (set) memcpy(to[A32(1)], hle_ptr(A32(2)), 16u * (size_t)A32(3)), (*serial)++;
+    else memcpy(hle_ptr(A32(2)), to[A32(1)], 16u * (size_t)A32(3));
+    RET(D3D_OK, 4);
+}
+static void consts_b(uint8_t *to, int set, unsigned *serial) {         /* BOOLs are 32-bit in guest memory */
+    if (A32(1) + A32(3) > 16 || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
+    for (uint32_t i = 0; i < A32(3); i++) {
+        if (set) to[A32(1) + i] = MEM32(A32(2) + 4 * i) != 0;
+        else MEM32(A32(2) + 4 * i) = to[A32(1) + i];
+    }
+    if (set) (*serial)++;
+    RET(D3D_OK, 4);
+}
+static void dv_SetVertexShaderConstantI(void) { consts_i(d3d9.vsci, 1, &d3d9.vsc_serial); }
+static void dv_GetVertexShaderConstantI(void) { consts_i(d3d9.vsci, 0, &d3d9.vsc_serial); }
+static void dv_SetVertexShaderConstantB(void) { consts_b(d3d9.vscb, 1, &d3d9.vsc_serial); }
+static void dv_GetVertexShaderConstantB(void) { consts_b(d3d9.vscb, 0, &d3d9.vsc_serial); }
+static void dv_SetPixelShaderConstantF(void) { consts_f(d3d9.psc, 224, 1, &d3d9.psc_serial); }
+static void dv_GetPixelShaderConstantF(void) { consts_f(d3d9.psc, 224, 0, &d3d9.psc_serial); }
+static void dv_SetPixelShaderConstantI(void) { consts_i(d3d9.psci, 1, &d3d9.psc_serial); }
+static void dv_GetPixelShaderConstantI(void) { consts_i(d3d9.psci, 0, &d3d9.psc_serial); }
+static void dv_SetPixelShaderConstantB(void) { consts_b(d3d9.pscb, 1, &d3d9.psc_serial); }
+static void dv_GetPixelShaderConstantB(void) { consts_b(d3d9.pscb, 0, &d3d9.psc_serial); }
 static void dv_CreateQuery(void) { if (A32(2)) MEM32(A32(2)) = 0; RET(D3DERR_NOTAVAILABLE, 3); }
 
 /* ---- IDirect3D9 ------------------------------------------------------------------------ */
@@ -1111,13 +1169,13 @@ static void make_vtables(void) {
         { "SetFVF", dv_SetFVF }, { "GetFVF", dv_GetFVF }, { "CreateVertexShader", dv_CreateVertexShader },
         { "SetVertexShader", dv_SetVertexShader }, { "GetVertexShader", dv_GetVertexShader },
         { "SetVertexShaderConstantF", dv_SetVertexShaderConstantF }, { "GetVertexShaderConstantF", dv_GetVertexShaderConstantF },
-        { "SetVertexShaderConstantI", NULL }, { "GetVertexShaderConstantI", NULL }, { "SetVertexShaderConstantB", NULL },
-        { "GetVertexShaderConstantB", NULL }, { "SetStreamSource", dv_SetStreamSource }, { "GetStreamSource", dv_GetStreamSource },
+        { "SetVertexShaderConstantI", dv_SetVertexShaderConstantI }, { "GetVertexShaderConstantI", dv_GetVertexShaderConstantI }, { "SetVertexShaderConstantB", dv_SetVertexShaderConstantB },
+        { "GetVertexShaderConstantB", dv_GetVertexShaderConstantB }, { "SetStreamSource", dv_SetStreamSource }, { "GetStreamSource", dv_GetStreamSource },
         { "SetStreamSourceFreq", NULL }, { "GetStreamSourceFreq", NULL }, { "SetIndices", dv_SetIndices },
         { "GetIndices", dv_GetIndices }, { "CreatePixelShader", dv_CreatePixelShader }, { "SetPixelShader", dv_SetPixelShader },
-        { "GetPixelShader", dv_GetPixelShader }, { "SetPixelShaderConstantF", NULL }, { "GetPixelShaderConstantF", NULL },
-        { "SetPixelShaderConstantI", NULL }, { "GetPixelShaderConstantI", NULL }, { "SetPixelShaderConstantB", NULL },
-        { "GetPixelShaderConstantB", NULL }, { "DrawRectPatch", NULL }, { "DrawTriPatch", NULL }, { "DeletePatch", NULL },
+        { "GetPixelShader", dv_GetPixelShader }, { "SetPixelShaderConstantF", dv_SetPixelShaderConstantF }, { "GetPixelShaderConstantF", dv_GetPixelShaderConstantF },
+        { "SetPixelShaderConstantI", dv_SetPixelShaderConstantI }, { "GetPixelShaderConstantI", dv_GetPixelShaderConstantI }, { "SetPixelShaderConstantB", dv_SetPixelShaderConstantB },
+        { "GetPixelShaderConstantB", dv_GetPixelShaderConstantB }, { "DrawRectPatch", NULL }, { "DrawTriPatch", NULL }, { "DeletePatch", NULL },
         { "CreateQuery", dv_CreateQuery },
     };
     static const method tx[] = {
@@ -1142,6 +1200,7 @@ static void make_vtables(void) {
     g_vt_d3d = VT("IDirect3D9", d3), g_vt_dev = VT("IDirect3DDevice9", dv), g_vt_tex = VT("IDirect3DTexture9", tx);
     g_vt_surf = VT("IDirect3DSurface9", sf), g_vt_vb = VT("IDirect3DVertexBuffer9", bf), g_vt_ib = VT("IDirect3DIndexBuffer9", bf);
     g_vt_vs = VT("IDirect3DVertexShader9", vs), g_vt_decl = VT("IDirect3DVertexDeclaration9", dc);
+    g_vt_ps = VT("IDirect3DPixelShader9", vs);
     g_d3d = hle_com_new(g_vt_d3d, 16), g_dev = hle_com_new(g_vt_dev, 16);
 }
 

@@ -367,8 +367,8 @@ static gfx_texture texture_ready(d3d9_texture *t) {
     return t->hw;
 }
 /* Sampler state 0, as the backend takes it. */
-static gfx_sampler sampler_now(void) {
-    const uint32_t *ss = d3d9.ss[0];
+static gfx_sampler sampler_now(int stage) {
+    const uint32_t *ss = d3d9.ss[stage];
     gfx_sampler s;
     s.min = ss[D3DSAMP_MINFILTER] >= D3DTEXF_LINEAR ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST;
     s.mag = ss[D3DSAMP_MAGFILTER] >= D3DTEXF_LINEAR ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST;
@@ -469,19 +469,22 @@ enum { MODE_RHW, MODE_FIXED, MODE_SHADER };
 enum { FOG_OFF, FOG_LINEAR, FOG_EXP, FOG_EXP2, FOG_OWN };
 enum { FOG_BY_W, FOG_BY_Z, FOG_BY_EYE };
 typedef struct {
-    uint8_t mode, diffuse, specular, tex, normal;      /* how vertices come, and what they carry */
+    uint8_t mode, diffuse, specular, normal;           /* how vertices come, and what they carry */
+    uint8_t tex;                                       /* texture coordinate sets the vertices carry, a bit each */
     uint8_t lighting, light[4];                        /* fixed function: lights on, and the kind of each of four */
     uint8_t dsrc, asrc;                                /* where a lit vertex's diffuse and ambient come from */
     uint8_t fog, fog_by;
     uint8_t cop, ca1, ca2, aop, aa1, aa2, sample;      /* texture stage 0, settled */
     uint8_t atest, spec_add;
-    int32_t vs, decl;
+    int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
     uint32_t colors;                                   /* shader inputs that are D3DCOLOR, a bit each */
 } prog_key;
 typedef struct {
     prog_key key;
     gfx_shader vs, fs;
-    int nconst;                                        /* a vertex shader's constants */
+    int nconst;                                        /* a vertex shader's float constants */
+    int vc_ci, vc_cb, nvc;                             /* where its integer and bool constants are in u_vc, and its size */
+    int npc, pc_fog, pc_aref, pc_ci, pc_cb;            /* a pixel shader's: float constants, then the rest, in u_pc */
 } prog;
 static prog g_prog[512];
 static int g_nprog;
@@ -570,29 +573,100 @@ static void stage_op(sbuf *b, const char *dst, int op, int a1, int a2, int alpha
 /* The heads of the programs, in the backend's language: the constants, the
  * texture and the varyings between the two stages. */
 static int vk_lang(void) { return g_caps.lang == GFX_LANG_GLSL_VK450; }
-static void vertex_head(sbuf *b, int nvc) {
-    if (vk_lang())
-        sb(b, "#version 450\nlayout(set = 0, binding = 0, std140) uniform VC { vec4 u_vc[%d]; };\n"
-              "layout(location = 0) out vec4 v_d0;\nlayout(location = 1) out vec4 v_d1;\nlayout(location = 2) out vec4 v_t0;\n"
-              "layout(location = 3) out float v_fog;\n", nvc);
-    else
-        sb(b, "#version 300 es\nprecision highp float;\nuniform vec4 u_vc[%d];\n"
-              "out vec4 v_d0;\nout vec4 v_d1;\nout vec4 v_t0;\nout float v_fog;\n", nvc);
+
+/* What passes from the vertex stage to the pixel stage, a bit each: the two
+ * colours, eight texture coordinates, the fog factor, and eight more for what
+ * a model 3 shader names otherwise (normals, tangents, binormals, positions
+ * past the first). A program declares only those its pixel stage reads; in
+ * Vulkan each has the location of its number, so the two stages agree. */
+enum { VARY_D0 = 0, VARY_D1 = 1, VARY_T0 = 2, VARY_FOG = 10, VARY_X0 = 11, VARY_COUNT = 19 };
+static const char *vary_name(int v, char *buf, size_t cap) {
+    if (v == VARY_D0) return "v_d0";
+    if (v == VARY_D1) return "v_d1";
+    if (v == VARY_FOG) return "v_fog";
+    if (v >= VARY_T0 && v < VARY_T0 + 8) snprintf(buf, cap, "v_t%d", v - VARY_T0);
+    else snprintf(buf, cap, "v_x%d", v - VARY_X0);
+    return buf;
 }
-static void fragment_head(sbuf *b) {
-    if (vk_lang())
-        sb(b, "#version 450\nlayout(set = 0, binding = 2) uniform sampler2D u_t0;\n"
-              "layout(set = 0, binding = 1, std140) uniform PC { vec4 u_pc[%d]; };\n"
-              "layout(location = 0) in vec4 v_d0;\nlayout(location = 1) in vec4 v_d1;\nlayout(location = 2) in vec4 v_t0;\n"
-              "layout(location = 3) in float v_fog;\nlayout(location = 0) out vec4 o_color;\n", PC_COUNT);
-    else
-        sb(b, "#version 300 es\nprecision highp float;\nuniform sampler2D u_t0;\nuniform vec4 u_pc[%d];\n"
-              "in vec4 v_d0;\nin vec4 v_d1;\nin vec4 v_t0;\nin float v_fog;\nout vec4 o_color;\n", PC_COUNT);
+/* The varying a model 3 input or output of a D3DDECLUSAGE and index goes through; -1: none. */
+static int vary_of_usage(int usage, int index) {
+    switch (usage) {
+    case 10: return index <= 1 ? VARY_D0 + index : -1;                  /* COLOR */
+    case 5:  return index <= 7 ? VARY_T0 + index : -1;                  /* TEXCOORD */
+    case 11: return VARY_FOG;                                            /* FOG */
+    case 3:  return index <= 1 ? VARY_X0 + index : -1;                  /* NORMAL */
+    case 6:  return index <= 1 ? VARY_X0 + 2 + index : -1;              /* TANGENT */
+    case 7:  return index <= 1 ? VARY_X0 + 4 + index : -1;              /* BINORMAL */
+    case 0:  return index >= 1 && index <= 2 ? VARY_X0 + 5 + index : -1; /* POSITION1, 2 */
+    }
+    return -1;
 }
-static char *fragment_source(const prog_key *k) {
-    sbuf b = { 0 };
+static uint32_t varyings_read(const prog_key *k, const d3d9_vshader *ps) {
+    uint32_t v = 0;
+    if (!ps) {
+        v = 1u << VARY_D0 | 1u << VARY_D1;
+        if (k->sample) v |= 1u << VARY_T0;
+        if (k->fog) v |= 1u << VARY_FOG;
+        return v;
+    }
+    const d3d9_sm_info *in = &ps->info;
+    if (in->major < 3) {
+        if (in->in[0].declared) v |= 1u << VARY_D0;
+        if (in->in[1].declared) v |= 1u << VARY_D1;
+        for (int i = 0; i < 8; i++) if (in->texcoords >> i & 1) v |= 1u << (VARY_T0 + i);
+        if (k->fog) v |= 1u << VARY_FOG;                  /* fog is still the device's below model 3 */
+    } else {
+        for (int i = 0; i < 10; i++) {
+            if (!in->in[i].declared) continue;
+            int s = vary_of_usage(in->in[i].usage, in->in[i].usage_index);
+            if (s >= 0) v |= 1u << s;
+        }
+    }
+    return v;
+}
+static void varyings(sbuf *b, uint32_t set, int out) {
+    char nb[16];
+    for (int v = 0; v < VARY_COUNT; v++) {
+        if (!(set >> v & 1)) continue;
+        const char *ty = v == VARY_FOG ? "float" : "vec4";
+        if (vk_lang()) sb(b, "layout(location = %d) %s %s %s;\n", v, out ? "out" : "in", ty, vary_name(v, nb, sizeof nb));
+        else sb(b, "%s %s %s;\n", out ? "out" : "in", ty, vary_name(v, nb, sizeof nb));
+    }
+}
+
+/* The heads of the programs, in the backend's language: the constants and
+ * the varyings between the two stages. */
+static void vertex_head(sbuf *b, int nvc, uint32_t set) {
+    if (vk_lang()) sb(b, "#version 450\nlayout(set = 0, binding = 0, std140) uniform VC { vec4 u_vc[%d]; };\n", nvc);
+    else sb(b, "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform vec4 u_vc[%d];\n", nvc);
+    varyings(b, set, 1);
+}
+static void fragment_head(sbuf *b, int npc, uint32_t set) {
+    if (vk_lang())
+        sb(b, "#version 450\nlayout(set = 0, binding = 1, std140) uniform PC { vec4 u_pc[%d]; };\nlayout(location = 0) out vec4 o_color;\n", npc);
+    else
+        sb(b, "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler3D;\nprecision highp samplerCube;\n"
+              "uniform vec4 u_pc[%d];\nout vec4 o_color;\n", npc);
+    varyings(b, set, 0);
+}
+static void sampler_decl(sbuf *b, int slot, int type) {
+    const char *ty = type == D3D9_SM_TEX_CUBE ? "samplerCube" : type == D3D9_SM_TEX_VOLUME ? "sampler3D" : "sampler2D";
+    if (vk_lang()) sb(b, "layout(set = 0, binding = %d) uniform %s u_t%d;\n", 2 + slot, ty, slot);
+    else sb(b, "uniform %s u_t%d;\n", ty, slot);
+}
+/* What Direct3D 9 does after the pixel stage, shader or not: the alpha test
+ * against u_aref, and below model 3 the fog (u_fogcolor, v_fog). */
+static void fragment_end(sbuf *b, const prog_key *k, int fog) {
     static const char *const cmp[] = { "", "false", "a8 < u_aref", "a8 == u_aref", "a8 <= u_aref", "a8 > u_aref", "a8 != u_aref", "a8 >= u_aref", "true" };
-    fragment_head(&b);
+    if (k->atest) sb(b, "  float a8 = floor(cur.a * 255.0 + 0.5);\n  if (!(%s)) discard;\n", cmp[k->atest]);
+    if (fog) sb(b, "  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(v_fog, 0.0, 1.0));\n");
+    sb(b, "  o_color = cur;\n}\n");
+}
+
+static char *fragment_ffp(const prog_key *k, uint32_t set) {
+    sbuf b = { 0 };
+    fragment_head(&b, PC_COUNT, set);
+    sampler_decl(&b, 0, D3D9_SM_TEX_2D);
     sb(&b, "#define u_tfactor u_pc[%d]\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\nvoid main() {\n"
            "  vec4 dif = v_d0;\n  vec4 cur = dif;\n", PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
     sb(&b, k->sample ? "  vec4 tex = texture(u_t0, v_t0.xy);\n" : "  vec4 tex = vec4(1.0);\n");
@@ -600,14 +674,64 @@ static char *fragment_source(const prog_key *k) {
     stage_op(&b, "rgb", k->cop, k->ca1, k->ca2, 0);
     stage_op(&b, "a", k->aop, k->aa1, k->aa2, 1);
     sb(&b, "  cur = clamp(vec4(rgb, a), 0.0, 1.0);\n");
-    if (k->atest) sb(&b, "  float a8 = floor(cur.a * 255.0 + 0.5);\n  if (!(%s)) discard;\n", cmp[k->atest]);
     if (k->spec_add) sb(&b, "  cur.rgb = min(cur.rgb + v_d1.rgb, 1.0);\n");
-    if (k->fog) sb(&b, "  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(v_fog, 0.0, 1.0));\n");
-    sb(&b, "  o_color = cur;\n}\n");
+    fragment_end(&b, k, k->fog != 0);
     return b.s;
 }
-/* The fog factor (1: none) from a depth d. */
-static void fog_lines(sbuf *b, const prog_key *k, const char *own, const char *w, const char *z, const char *eye) {
+
+/* Where a shader's own constants end and the wrapper's begin (the integer
+ * and bool registers, as vec4s of floats, only when it reads them). */
+static int block_layout(const d3d9_sm_info *in, int limit, int extra, int *n, int *ci, int *cb) {
+    *n = in->consts > 0 ? (in->consts > limit ? limit : in->consts) : 1;
+    int at = *n + extra;
+    *ci = in->iconsts || in->nidefs ? at : -1;
+    if (*ci >= 0) at += 16;
+    *cb = in->bconsts || in->nbdefs ? at : -1;
+    if (*cb >= 0) at += 16;
+    return at;
+}
+static void int_bool_macros(sbuf *b, const char *block, int ci, int cb) {
+    if (ci >= 0) sb(b, "#define ci(k) ivec4(%s[%d + (k)])\n", block, ci);
+    if (cb >= 0) sb(b, "#define cb(k) (%s[%d + (k)].x != 0.0)\n", block, cb);
+}
+
+static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t set, prog *p) {
+    const d3d9_sm_info *in = &ps->info;
+    for (int s = 8; s < 16; s++) if (in->sampler[s]) return NULL;          /* eight texture slots so far */
+    int n;
+    p->npc = block_layout(in, 224, 2, &n, &p->pc_ci, &p->pc_cb);
+    p->pc_fog = n, p->pc_aref = n + 1;
+    sbuf b = { 0 };
+    fragment_head(&b, p->npc, set);
+    for (int s = 0; s < 8; s++) if (in->sampler[s]) sampler_decl(&b, s, in->sampler[s]), sb(&b, "#define s%d u_t%d\n", s, s);
+    sb(&b, "#define c u_pc\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\n", p->pc_fog, p->pc_aref);
+    int_bool_macros(&b, "u_pc", p->pc_ci, p->pc_cb);
+    sb(&b, "#define ddx(x) dFdx(x)\n#define ddy(x) dFdy(x)\n");     /* both backends' y runs down the picture */
+    if (in->major < 3) sb(&b, "vec4 v0 = vec4(1.0), v1 = vec4(0.0), t0, t1, t2, t3, t4, t5, t6, t7;\n");
+    else for (int i = 0; i < 10; i++) if (in->in[i].declared) sb(&b, "vec4 v%d;\n", i);
+    sb(&b, "vec4 vPos;\nfloat vFace;\nvec4 oC0, oC1, oC2, oC3;\nfloat oDepth;\n%s\nvoid main() {\n", ps->globals);
+    sb(&b, "  vPos = vec4(gl_FragCoord.xy - 0.5, 0.0, 0.0);\n  vFace = gl_FrontFacing ? 1.0 : -1.0;\n  oC0 = vec4(0.0);\n  oDepth = gl_FragCoord.z;\n");
+    char nb[16];
+    if (in->major < 3) {
+        if (set >> VARY_D0 & 1) sb(&b, "  v0 = v_d0;\n");
+        if (set >> VARY_D1 & 1) sb(&b, "  v1 = v_d1;\n");
+        for (int i = 0; i < 8; i++) if (set >> (VARY_T0 + i) & 1) sb(&b, "  t%d = v_t%d;\n", i, i);
+    } else for (int i = 0; i < 10; i++) {
+        if (!in->in[i].declared) continue;
+        int s = vary_of_usage(in->in[i].usage, in->in[i].usage_index);
+        if (s < 0) sb(&b, "  v%d = vec4(0.0);\n", i);
+        else if (s == VARY_FOG) sb(&b, "  v%d = vec4(v_fog);\n", i);
+        else sb(&b, "  v%d = %s;\n", i, vary_name(s, nb, sizeof nb));
+    }
+    sb(&b, "%s  vec4 cur = oC0;\n", ps->glsl);
+    if (in->outputs & 0x10u) sb(&b, "  gl_FragDepth = oDepth;\n");
+    fragment_end(&b, k, k->fog && in->major < 3);
+    return b.s;
+}
+
+/* The fog factor (1: none) from a depth d, when the pixel stage reads it. */
+static void fog_lines(sbuf *b, const prog_key *k, uint32_t set, const char *own, const char *w, const char *z, const char *eye) {
+    if (!(set >> VARY_FOG & 1)) return;
     const char *d = k->fog_by == FOG_BY_W ? w : k->fog_by == FOG_BY_Z ? z : eye;
     switch (k->fog) {
     case FOG_LINEAR: sb(b, "  v_fog = (u_fog.y - (%s)) / (u_fog.y - u_fog.x);\n", d); break;
@@ -624,30 +748,71 @@ static void tail(sbuf *b) {
     sb(b, "  gl_Position = vec4(p.x + p.w * u_view.x, %s, %s, p.w);\n}\n",
        g_caps.flip_y ? "p.w * u_view.y - p.y" : "p.y - p.w * u_view.y", g_caps.z_minus1 ? "2.0 * p.z - p.w" : "p.z");
 }
-static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
+/* The varyings a vertex stage writes from Direct3D's outputs (oD0, oT3, ...). */
+static void vertex_outputs(sbuf *b, uint32_t set, const char *d0, const char *d1, const char *const *t) {
+    if (set >> VARY_D0 & 1) sb(b, "  v_d0 = %s;\n", d0);
+    if (set >> VARY_D1 & 1) sb(b, "  v_d1 = %s;\n", d1);
+    for (int i = 0; i < 8; i++) if (set >> (VARY_T0 + i) & 1) sb(b, "  v_t%d = %s;\n", i, t[i] ? t[i] : "vec4(0.0, 0.0, 0.0, 1.0)");
+}
+
+static char *vertex_shader(const prog_key *k, const d3d9_vshader *vs, uint32_t set, prog *p) {
+    const d3d9_sm_info *in = &vs->info;
+    for (int s = 0; s < 16; s++) if (in->sampler[s]) return NULL;          /* vertex texture fetch: not yet */
+    int n;
+    p->nvc = block_layout(in, 256, 2, &n, &p->vc_ci, &p->vc_cb);
+    p->nconst = n;
     sbuf b = { 0 };
-    if (k->mode == MODE_SHADER) {
-        int n = vs->info.consts > 0 ? (vs->info.consts > 256 ? 256 : vs->info.consts) : 1;
-        vertex_head(&b, n + 2);
-        sb(&b, "#define c u_vc\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", n, n + 1);
-        for (int i = 0; i < 16; i++) if (vs->info.in[i].declared) sb(&b, "layout(location = %d) in vec4 a_v%d;\n", i, i);
-        sb(&b, "void main() {\n");
-        for (int i = 0; i < 16; i++)
-            if (vs->info.in[i].declared) sb(&b, "  vec4 v%d = a_v%d%s;\n", i, i, (k->colors >> i) & 1 ? ".zyxw" : "");
-            else sb(&b, "  vec4 v%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
-        sb(&b, "  vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0), oD0 = vec4(1.0), oD1 = vec4(0.0), oFog = vec4(1.0), oPts = vec4(1.0);\n");
-        for (int i = 0; i < 8; i++) sb(&b, "  vec4 oT%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
-        sb(&b, "%s\n", vs->glsl);
-        sb(&b, "  vec4 p = oPos;\n  v_d0 = clamp(oD0, 0.0, 1.0);\n  v_d1 = clamp(oD1, 0.0, 1.0);\n  v_t0 = oT0;\n");
-        fog_lines(&b, k, "oFog.x", "p.w", "p.z / p.w", "p.w");
-        tail(&b);
-        return b.s;
+    vertex_head(&b, p->nvc, set);
+    for (int i = 0; i < 16; i++) if (in->in[i].declared) sb(&b, "layout(location = %d) in vec4 a_v%d;\nvec4 v%d;\n", i, i, i);
+    sb(&b, "#define c u_vc\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", n, n + 1);
+    int_bool_macros(&b, "u_vc", p->vc_ci, p->vc_cb);
+    sb(&b, "vec4 oPos, oD0, oD1, oFog, oPts, oT0, oT1, oT2, oT3, oT4, oT5, oT6, oT7;\n");
+    if (in->major >= 3) sb(&b, "vec4 o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11;\n");
+    sb(&b, "%s\nvoid main() {\n", vs->globals);
+    for (int i = 0; i < 16; i++) if (in->in[i].declared) sb(&b, "  v%d = a_v%d%s;\n", i, i, (k->colors >> i) & 1 ? ".zyxw" : "");
+    sb(&b, "  oPos = vec4(0.0, 0.0, 0.0, 1.0);\n  oD0 = vec4(1.0);\n  oD1 = vec4(0.0);\n  oFog = vec4(1.0);\n  oPts = vec4(1.0);\n");
+    for (int i = 0; i < 8; i++) sb(&b, "  oT%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
+    if (in->major >= 3) for (int i = 0; i < 12; i++) sb(&b, "  o%d = vec4(0.0);\n", i);
+    sb(&b, "%s", vs->glsl);
+    if (in->major >= 3) {                              /* model 3's outputs by their dcl */
+        char nb[16];
+        for (int i = 0; i < 12; i++) {
+            if (!in->out[i].declared) continue;
+            int u = in->out[i].usage, x = in->out[i].usage_index;
+            if (u == 0 && x == 0) sb(&b, "  oPos = o%d;\n", i);
+            else if (u == 10 && x <= 1) sb(&b, "  oD%d = o%d;\n", x, i);
+            else if (u == 5 && x <= 7) sb(&b, "  oT%d = o%d;\n", x, i);
+            else if (u == 11) sb(&b, "  oFog = o%d;\n", i);
+            else if (u == 4) sb(&b, "  oPts = o%d;\n", i);
+            else {
+                int s = vary_of_usage(u, x);
+                if (s >= VARY_X0 && (set >> s & 1)) sb(&b, "  %s = o%d;\n", vary_name(s, nb, sizeof nb), i);
+            }
+        }
     }
+    static const char *const ot[8] = { "oT0", "oT1", "oT2", "oT3", "oT4", "oT5", "oT6", "oT7" };
+    sb(&b, "  vec4 p = oPos;\n");
+    vertex_outputs(&b, set, "clamp(oD0, 0.0, 1.0)", "clamp(oD1, 0.0, 1.0)", ot);
+    if (in->major < 3) for (int s = VARY_X0; s < VARY_COUNT; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
+    fog_lines(&b, k, set, "oFog.x", "p.w", "p.z / p.w", "p.w");
+    tail(&b);
+    return b.s;
+}
+
+static char *vertex_ffp(const prog_key *k, uint32_t set) {
+    sbuf b = { 0 };
     int n = k->mode == MODE_RHW ? VC_RHW : k->lighting ? VC_LIT : VC_UNLIT;
-    vertex_head(&b, n);
+    vertex_head(&b, n, set);
     sb(&b, "#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", VC_VIEW, VC_FOG);
     sb(&b, "layout(location = 0) in vec4 a_pos;\nlayout(location = 1) in vec3 a_normal;\nlayout(location = 2) in vec4 a_d0;\n"
-           "layout(location = 3) in vec4 a_d1;\nlayout(location = 4) in vec4 a_t0;\n");
+           "layout(location = 3) in vec4 a_d1;\n");
+    char tn[8][12];
+    const char *t[8] = { NULL };
+    for (int i = 0; i < 8; i++)
+        if ((k->tex >> i & 1) && (set >> (VARY_T0 + i) & 1)) {
+            sb(&b, "layout(location = %d) in vec4 a_t%d;\n", 4 + i, i);
+            snprintf(tn[i], sizeof tn[i], "a_t%d", i), t[i] = tn[i];
+        }
     const char *d0 = k->diffuse ? "a_d0.zyxw" : "vec4(1.0)", *d1 = k->specular ? "a_d1.zyxw" : "vec4(0.0, 0.0, 0.0, 1.0)";
     if (k->mode == MODE_RHW) {
         /* Already in pixels: the viewport is undone here so that the
@@ -655,10 +820,9 @@ static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
          * Pixel row 0 is the top: clip-space -1 where rows are stored
          * bottom first (the picture is drawn upside down there), +1 else. */
         sb(&b, "void main() {\n  float w = a_pos.w != 0.0 ? 1.0 / a_pos.w : 1.0;\n"
-               "  vec2 q = (a_pos.xy + 0.5 - u_view.zw) * u_view.xy - 1.0;\n%s"
-               "  v_d0 = %s;\n  v_d1 = %s;\n  v_t0 = %s;\n", g_caps.flip_y ? "" : "  q.y = -q.y;\n",
-           d0, d1, k->tex ? "a_t0" : "vec4(0.0, 0.0, 0.0, 1.0)");
-        fog_lines(&b, k, "v_d1.a", "w", "a_pos.z", "w");
+               "  vec2 q = (a_pos.xy + 0.5 - u_view.zw) * u_view.xy - 1.0;\n%s", g_caps.flip_y ? "" : "  q.y = -q.y;\n");
+        vertex_outputs(&b, set, d0, d1, t);
+        fog_lines(&b, k, set, k->specular ? "a_d1.w" : "1.0", "w", "a_pos.z", "w");
         sb(&b, "  gl_Position = vec4(q * w, %s, w);\n}\n", g_caps.z_minus1 ? "(a_pos.z * 2.0 - 1.0) * w" : "a_pos.z * w");
         return b.s;
     }
@@ -666,7 +830,7 @@ static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
            "  mat4 u_wv = mat4(u_vc[%d], u_vc[%d], u_vc[%d], u_vc[%d]);\n"
            "  vec4 pos = vec4(a_pos.xyz, 1.0);\n  vec4 p = u_wvp * pos;\n  vec3 eye = (u_wv * pos).xyz;\n",
        VC_WVP, VC_WVP + 1, VC_WVP + 2, VC_WVP + 3, VC_WV, VC_WV + 1, VC_WV + 2, VC_WV + 3);
-    if (!k->lighting) sb(&b, "  v_d0 = %s;\n  v_d1 = %s;\n", d0, d1);
+    if (!k->lighting) vertex_outputs(&b, set, d0, d1, t);
     else {
         char mat0[16], mat1[16];
         snprintf(mat0, sizeof mat0, "u_vc[%d]", VC_MAT), snprintf(mat1, sizeof mat1, "u_vc[%d]", VC_MAT + 1);
@@ -689,34 +853,43 @@ static char *vertex_source(const prog_key *k, const d3d9_vshader *vs) {
                 sb(&b, "    col += att * (asrc.rgb * u_vc[%d].rgb + dsrc.rgb * u_vc[%d].rgb * max(dot(n, l), 0.0));\n  }\n", amb, dif);
             }
         }
-        sb(&b, "  v_d0 = clamp(vec4(col, dsrc.a), 0.0, 1.0);\n  v_d1 = vec4(0.0, 0.0, 0.0, 1.0);\n");
+        vertex_outputs(&b, set, "clamp(vec4(col, dsrc.a), 0.0, 1.0)", "vec4(0.0, 0.0, 0.0, 1.0)", t);
     }
-    sb(&b, "  v_t0 = %s;\n", k->tex ? "a_t0" : "vec4(0.0, 0.0, 0.0, 1.0)");
-    fog_lines(&b, k, "v_d1.a", "p.w", "p.z / p.w", "abs(eye.z)");
+    for (int s = VARY_X0; s < VARY_COUNT; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
+    fog_lines(&b, k, set, k->specular && !k->lighting ? "a_d1.w" : "1.0", "p.w", "p.z / p.w", "abs(eye.z)");
     tail(&b);
     return b.s;
 }
-static prog *program_new(const prog_key *k, const d3d9_vshader *vs) {
+
+static prog *program_new(const prog_key *k, const d3d9_vshader *vs, const d3d9_vshader *ps) {
     if (g_nprog >= 512) return NULL;
     prog *p = &g_prog[g_nprog++];
     memset(p, 0, sizeof *p);
     memcpy(&p->key, k, sizeof *k);             /* with its padding: keys are compared as bytes */
-    char *vsrc = vertex_source(k, vs), *fsrc = fragment_source(k);
+    uint32_t set = varyings_read(k, ps);
+    char *vsrc = vs ? vertex_shader(k, vs, set, p) : vertex_ffp(k, set);
+    char *fsrc = ps ? fragment_shader(k, ps, set, p) : fragment_ffp(k, set);
+    if (!vsrc || !fsrc) {
+        fprintf(stderr, "[d3d9] a program for vertex shader %d and pixel shader %d cannot be made (a vertex texture, or a sampler past s7): left out\n",
+                k->vs, k->ps);
+        free(vsrc), free(fsrc);
+        return p;
+    }
     DOING("compiling a vertex program");
     p->vs = g_gfx->shader_create(GFX_STAGE_VERTEX, vsrc);
     DOING("compiling a pixel program");
     p->fs = g_gfx->shader_create(GFX_STAGE_FRAGMENT, fsrc);
-    if (g_trace) fprintf(stderr, "[d3d9] program %d: mode %d, shader %d, declaration %d\n%s\n%s\n", g_nprog, k->mode, k->vs, k->decl, vsrc, fsrc);
+    if (g_trace) fprintf(stderr, "[d3d9] program %d: mode %d, vertex shader %d, pixel shader %d, declaration %d\n%s\n%s\n",
+                         g_nprog, k->mode, k->vs, k->ps, k->decl, vsrc, fsrc);
     free(vsrc), free(fsrc);
-    p->nconst = vs ? (vs->info.consts > 256 ? 256 : vs->info.consts > 0 ? vs->info.consts : 1) : 0;
     return p;
 }
-static prog *program_for(const prog_key *k, const d3d9_vshader *vs) {      /* timed when one has to be made */
+static prog *program_for(const prog_key *k, const d3d9_vshader *vs, const d3d9_vshader *ps) {      /* timed when one has to be made */
     static prog *last;                         /* a draw mostly wants the program of the draw before */
     if (last && !memcmp(&last->key, k, sizeof *k)) return last;
     for (int i = 0; i < g_nprog; i++) if (!memcmp(&g_prog[i].key, k, sizeof *k)) return last = &g_prog[i];
     uint64_t t0 = hle_now_ns();
-    prog *p = program_new(k, vs);
+    prog *p = program_new(k, vs, ps);
     hle_perf.program_ns += hle_now_ns() - t0, hle_perf.programs++;
     return last = p;
 }
@@ -794,6 +967,22 @@ static void constants(gfx_stage st, const float *v, int n) {
         last_n[st] = n, version[st] = ++g_cversion[st];
     }
     g_gfx->set_constants(st, &last[st][0][0], n, version[st]);
+}
+
+/* A shader's integer and bool registers, the device's with the shader's own
+ * defi/defb in place, as vec4s of floats in its block (at ci and cb; -1:
+ * the shader reads none). */
+static void int_bool_block(float (*c)[4], int ci, int cb, int32_t (*ints)[4], const uint8_t *bools, const d3d9_sm_info *in) {
+    if (ci >= 0) {
+        for (int k = 0; k < 16; k++) for (int j = 0; j < 4; j++) c[ci + k][j] = (float)ints[k][j];
+        for (int i = 0; i < in->nidefs; i++)
+            if (in->idef[i].reg >= 0 && in->idef[i].reg < 16) for (int j = 0; j < 4; j++) c[ci + in->idef[i].reg][j] = (float)in->idef[i].v[j];
+    }
+    if (cb >= 0) {
+        for (int k = 0; k < 16; k++) c[cb + k][0] = bools[k] ? 1.0f : 0.0f, c[cb + k][1] = c[cb + k][2] = c[cb + k][3] = 0.0f;
+        for (int i = 0; i < in->nbdefs; i++)
+            if (in->bdef[i].reg >= 0 && in->bdef[i].reg < 16) c[cb + in->bdef[i].reg][0] = in->bdef[i].v ? 1.0f : 0.0f;
+    }
 }
 
 /* HLE_D3D9_CENSUS=N: what the draws of every Nth frame were, in a few lines of the
@@ -881,7 +1070,10 @@ static const layout *layout_for(const d3d9_vshader *vs) {
     if (vs) {
         for (int i = 0; i < 16; i++)
             l->arr[i] = vs->info.in[i].declared ? find_elem(l->el, l->nel, vs->info.in[i].usage, vs->info.in[i].usage_index) : NULL;
-    } else l->arr[0] = l->post ? l->post : l->pos, l->arr[1] = l->n, l->arr[2] = l->d0, l->arr[3] = l->d1, l->arr[4] = l->t0;
+    } else {
+        l->arr[0] = l->post ? l->post : l->pos, l->arr[1] = l->n, l->arr[2] = l->d0, l->arr[3] = l->d1;
+        for (int i = 0; i < 8; i++) l->arr[4 + i] = find_elem(l->el, l->nel, 5, i);    /* texture coordinate sets */
+    }
     for (unsigned i = 0; i < 16; i++)
         if (l->arr[i] && l->arr[i]->type == D3DDECLTYPE_D3DCOLOR) l->colors |= 1u << i;
     return last = l;
@@ -908,8 +1100,8 @@ static void draw_one(const d3d9_draw *d) {
     if (!g_gfx || d->prim < 1 || d->prim > 6) return;
 
     /* what a vertex is made of */
-    d3d9_vshader *vs = d3d9.vs;
-    if (vs && !vs->glsl) return;
+    d3d9_vshader *vs = d3d9.vs, *ps = d3d9.ps;
+    if ((vs && !vs->glsl) || (ps && !ps->glsl)) return;
     const layout *lay = layout_for(vs);
     int stride = d->user_verts ? d->user_stride : (int)d3d9.vb_stride;
     if (!lay->nel || stride <= 0 || (!d->user_verts && !d3d9.vb)) return;
@@ -917,9 +1109,10 @@ static void draw_one(const d3d9_draw *d) {
     /* the programs for this draw's state */
     prog_key k;
     memset(&k, 0, sizeof k);
-    const elem *e_pos = lay->pos, *e_post = lay->post, *e_d0 = lay->d0, *e_d1 = lay->d1, *e_n = lay->n, *e_t0 = lay->t0;
+    const elem *e_pos = lay->pos, *e_post = lay->post, *e_d0 = lay->d0, *e_d1 = lay->d1, *e_n = lay->n;
     d3d9_texture *tex = d3d9.tex[0];
-    settle_stage(&k, tex != NULL);
+    if (ps) k.ps = ps->id;
+    else settle_stage(&k, tex != NULL);         /* a pixel shader takes the texture stages' place */
     int perspective = d3d9.proj[3] != 0.0f || d3d9.proj[7] != 0.0f || d3d9.proj[11] != 0.0f || d3d9.proj[15] != 1.0f;
     if (rs[D3DRS_FOGENABLE]) {
         uint32_t table = rs[D3DRS_FOGTABLEMODE], vertex = rs[D3DRS_FOGVERTEXMODE];
@@ -936,7 +1129,8 @@ static void draw_one(const d3d9_draw *d) {
     } else {
         if (!e_pos && !e_post) return;
         k.mode = (uint8_t)(e_post ? MODE_RHW : MODE_FIXED);
-        k.diffuse = e_d0 != NULL, k.specular = e_d1 != NULL, k.tex = e_t0 != NULL, k.normal = e_n != NULL;
+        k.diffuse = e_d0 != NULL, k.specular = e_d1 != NULL, k.normal = e_n != NULL;
+        for (int i = 0; i < 8; i++) if (lay->arr[4 + i]) k.tex |= (uint8_t)(1u << i);
         if (k.mode == MODE_FIXED && rs[D3DRS_LIGHTING]) {
             k.lighting = 1;
             for (int i = 0; i < 4; i++) k.light[i] = (uint8_t)(d3d9.light[i].enabled ? d3d9.light[i].type : 0);
@@ -948,11 +1142,13 @@ static void draw_one(const d3d9_draw *d) {
         }
     }
     DOING("finding the program");
-    prog *p = program_for(&k, vs);
+    prog *p = program_for(&k, vs, ps);
     if (!p || !p->vs || !p->fs) return;
 
     DOING("filling a texture");
     gfx_texture hwtex = k.sample ? sampled_texture(tex) : 0;
+    gfx_texture pstex[8] = { 0 };                 /* a pixel shader's samplers' textures */
+    if (ps) for (int s = 0; s < 8; s++) if (ps->info.sampler[s] && d3d9.tex[s]) pstex[s] = sampled_texture(d3d9.tex[s]);
     PHASE(0);
 
     /* the pipeline: programs, the vertex layout, the fixed state */
@@ -992,8 +1188,13 @@ static void draw_one(const d3d9_draw *d) {
     if (!pl) return;
     dynamic_state();
     g_gfx->set_pipeline(pl);
-    if (k.sample) {
-        gfx_sampler s = sampler_now();
+    if (ps) {
+        for (int s = 0; s < 8; s++) {
+            gfx_sampler sm = sampler_now(s);
+            g_gfx->set_texture(s, pstex[s], &sm);
+        }
+    } else if (k.sample) {
+        gfx_sampler s = sampler_now(0);
         g_gfx->set_texture(0, hwtex, &s);
     } else g_gfx->set_texture(0, 0, NULL);
 
@@ -1009,7 +1210,7 @@ static void draw_one(const d3d9_draw *d) {
          * bursts: it is made again only when they, the shader, the view or
          * the fog have moved. Constants the shader defines itself win over
          * the device's. */
-        static float c[258][4];
+        static float c[258 + 32][4];
         static int32_t made_vs = -1;
         static unsigned made_serial;
         static float made_view[4], made_fog[4];
@@ -1020,12 +1221,13 @@ static void draw_one(const d3d9_draw *d) {
             for (int i = 0; i < vs->info.ndefs; i++)
                 if (vs->info.def[i].reg >= 0 && vs->info.def[i].reg < n) memcpy(c[vs->info.def[i].reg], vs->info.def[i].v, 16);
             memcpy(c[n], view, 16), memcpy(c[n + 1], fog, 16);
+            int_bool_block(c, p->vc_ci, p->vc_cb, d3d9.vsci, d3d9.vscb, &vs->info);
             made_vs = vs->id, made_serial = d3d9.vsc_serial;
             memcpy(made_view, view, 16), memcpy(made_fog, fog, 16);
             made_version = ++g_cversion[GFX_STAGE_VERTEX];
             if (g_census_frame && (d3d9.frame + 1) % g_census_frame == 0) g_census.sends++, g_census.sent += (unsigned)n;
         }
-        g_gfx->set_constants(GFX_STAGE_VERTEX, &c[0][0], n + 2, made_version);
+        g_gfx->set_constants(GFX_STAGE_VERTEX, &c[0][0], p->nvc, made_version);
     } else {
         float b[VC_LIT][4];
         memcpy(b[VC_VIEW], view, 16), memcpy(b[VC_FOG], fog, 16);
@@ -1059,7 +1261,28 @@ static void draw_one(const d3d9_draw *d) {
         }
         constants(GFX_STAGE_VERTEX, &b[0][0], n);
     }
-    {
+    if (ps) {
+        /* A pixel shader's block: its constants (its own defs in place),
+         * the fog colour and alpha reference the device still applies, its
+         * integer and bool registers. Made again only when one moved. */
+        static float c[224 + 2 + 32][4];
+        static int32_t made_ps = -1;
+        static unsigned made_serial;
+        static uint32_t made_fogc, made_aref, made_version;
+        int n = p->pc_fog;
+        uint32_t fogc = rs[D3DRS_FOGCOLOR], aref = rs[D3DRS_ALPHAREF] & 255;
+        if (made_ps != ps->id || made_serial != d3d9.psc_serial || made_fogc != fogc || made_aref != aref) {
+            memcpy(c, d3d9.psc, (size_t)n * 16);
+            for (int i = 0; i < ps->info.ndefs; i++)
+                if (ps->info.def[i].reg >= 0 && ps->info.def[i].reg < n) memcpy(c[ps->info.def[i].reg], ps->info.def[i].v, 16);
+            color_of(fogc, c[p->pc_fog]);
+            c[p->pc_aref][0] = (float)aref, c[p->pc_aref][1] = c[p->pc_aref][2] = c[p->pc_aref][3] = 0.0f;
+            int_bool_block(c, p->pc_ci, p->pc_cb, d3d9.psci, d3d9.pscb, &ps->info);
+            made_ps = ps->id, made_serial = d3d9.psc_serial, made_fogc = fogc, made_aref = aref;
+            made_version = ++g_cversion[GFX_STAGE_FRAGMENT];
+        }
+        g_gfx->set_constants(GFX_STAGE_FRAGMENT, &c[0][0], p->npc, made_version);
+    } else {
         float pc[PC_COUNT][4] = { { 0 } };
         color_of(rs[D3DRS_TEXTUREFACTOR], pc[PC_TFACTOR]);
         color_of(rs[D3DRS_FOGCOLOR], pc[PC_FOGCOLOR]);
