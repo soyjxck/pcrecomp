@@ -563,7 +563,7 @@ static void b_Release(void) {
     uint32_t n = COUNT(A32(0)) ? --COUNT(A32(0)) : 0;
     if (!n) {
         d3d9_buffer *b = HOSTP(A32(0));
-        if (d3d9.vb == b) d3d9.vb = NULL;
+        for (int s = 0; s < 16; s++) if (d3d9.stream[s].vb == b) d3d9.stream[s].vb = NULL;
         if (d3d9.ib == b) d3d9.ib = NULL;
         sb_forget(b);
         d3d9_draw_forget_buffer(b);
@@ -696,7 +696,7 @@ static void sb_copy(d3d9_state *to, const d3d9_state *from, const sb_mask *m) {
     if (m->misc & SB_VERTICES) to->fvf = from->fvf, to->decl = from->decl;
     if (m->misc & SB_VS) to->vs = from->vs;
     if (m->misc & SB_PS) to->ps = from->ps;
-    if (m->misc & SB_STREAM) to->vb = from->vb, to->vb_offset = from->vb_offset, to->vb_stride = from->vb_stride;
+    if (m->misc & SB_STREAM) memcpy(to->stream, from->stream, sizeof to->stream);
     if (m->misc & SB_INDICES) to->ib = from->ib;
     int vsc = 0, psc = 0;
     for (int i = 0; i < 256; i++) if (BIT(m->vsc, i)) memcpy(to->vsc[i], from->vsc[i], 16), vsc = 1;
@@ -713,7 +713,7 @@ static void sb_copy(d3d9_state *to, const d3d9_state *from, const sb_mask *m) {
 /* An object that goes, out of every block's state (and the recording's saved one). */
 static void sb_forget_in(d3d9_state *s, const void *obj) {
     for (int i = 0; i < 8; i++) if (s->tex[i] == obj) s->tex[i] = NULL;
-    if (s->vb == obj) s->vb = NULL;
+    for (int i = 0; i < 16; i++) if (s->stream[i].vb == obj) s->stream[i].vb = NULL;
     if (s->ib == obj) s->ib = NULL;
     if (s->vs == obj) s->vs = NULL;
     if (s->ps == obj) s->ps = NULL;
@@ -842,7 +842,9 @@ static void state_defaults(int depth) {
     memset(d3d9.light, 0, sizeof d3d9.light);
     memset(d3d9.vsc, 0, sizeof d3d9.vsc);
     memset(d3d9.tex, 0, sizeof d3d9.tex);
-    d3d9.fvf = 0, d3d9.vs = NULL, d3d9.ps = NULL, d3d9.decl = NULL, d3d9.vb = d3d9.ib = NULL;
+    d3d9.fvf = 0, d3d9.vs = NULL, d3d9.ps = NULL, d3d9.decl = NULL, d3d9.ib = NULL;
+    memset(d3d9.stream, 0, sizeof d3d9.stream);
+    for (int s = 0; s < 16; s++) d3d9.stream[s].freq = 1;
 }
 static void target_set(d3d9_surface *s) {      /* the viewport follows what is drawn into */
     d3d9.rt = s;
@@ -1251,7 +1253,7 @@ static void dv_DrawPrimitiveUP(void) {         /* (this, kind, primitives, verti
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(2), .user_verts = hle_ptr(A32(3)), .user_stride = (int)A32(4) };
     d.num_vertices = prim_vertices(d.prim, d.nprims);
     if (d.nprims > 0 && A32(3)) d3d9_draw_prims(&d);
-    d3d9.vb = NULL, d3d9.vb_stride = 0;                                  /* as Direct3D leaves the stream */
+    d3d9.stream[0].vb = NULL, d3d9.stream[0].stride = 0;                 /* as Direct3D leaves the stream */
     RET(D3D_OK, 5);
 }
 static void dv_DrawIndexedPrimitiveUP(void) {  /* (this, kind, lowest vertex, vertices, primitives, indices, their format, vertices, stride) */
@@ -1259,7 +1261,7 @@ static void dv_DrawIndexedPrimitiveUP(void) {  /* (this, kind, lowest vertex, ve
                     .num_vertices = (int)A32(3), .user_index = hle_ptr(A32(5)), .index_bytes = A32(6) == D3DFMT_INDEX32 ? 4 : 2,
                     .user_verts = hle_ptr(A32(7)), .user_stride = (int)A32(8) };
     if (d.nprims > 0 && A32(5) && A32(7)) d3d9_draw_prims(&d);
-    d3d9.vb = NULL, d3d9.vb_stride = 0, d3d9.ib = NULL;
+    d3d9.stream[0].vb = NULL, d3d9.stream[0].stride = 0, d3d9.ib = NULL;
     RET(D3D_OK, 9);
 }
 static void dv_CreateVertexDeclaration(void) { /* (this, elements, &declaration) */
@@ -1332,17 +1334,35 @@ static void dv_GetVertexShaderConstantF(void) {
     RET(D3D_OK, 4);
 }
 static void dv_SetStreamSource(void) {         /* (this, stream, buffer, offset, stride) */
-    if (A32(1)) { once("a vertex stream other than the first"); RET(D3D_OK, 5); }
+    if (A32(1) >= 16) RET(D3DERR_INVALIDCALL, 5);
     REC(m_->misc |= SB_STREAM);
-    d3d9.vb = A32(2) && MEM32(A32(2)) == g_vt_vb ? HOSTP(A32(2)) : NULL;
-    d3d9.vb_offset = A32(3), d3d9.vb_stride = A32(4);
+    d3d9.stream[A32(1)].vb = A32(2) && MEM32(A32(2)) == g_vt_vb ? HOSTP(A32(2)) : NULL;
+    d3d9.stream[A32(1)].offset = A32(3), d3d9.stream[A32(1)].stride = A32(4);
     RET(D3D_OK, 5);
 }
 static void dv_GetStreamSource(void) {         /* (this, stream, &buffer, &offset, &stride) */
-    if (A32(2)) { MEM32(A32(2)) = !A32(1) && d3d9.vb ? d3d9.vb->self : 0; if (!A32(1) && d3d9.vb) COUNT(d3d9.vb->self)++; }
-    if (A32(3)) MEM32(A32(3)) = A32(1) ? 0 : d3d9.vb_offset;
-    if (A32(4)) MEM32(A32(4)) = A32(1) ? 0 : d3d9.vb_stride;
+    if (A32(1) >= 16) RET(D3DERR_INVALIDCALL, 5);
+    d3d9_buffer *b = d3d9.stream[A32(1)].vb;
+    if (A32(2)) { MEM32(A32(2)) = b ? b->self : 0; if (b) COUNT(b->self)++; }
+    if (A32(3)) MEM32(A32(3)) = d3d9.stream[A32(1)].offset;
+    if (A32(4)) MEM32(A32(4)) = d3d9.stream[A32(1)].stride;
     RET(D3D_OK, 5);
+}
+/* Instancing: stream 0 (as a rule) says D3DSTREAMSOURCE_INDEXEDDATA and how
+ * many instances, the streams of per-instance data D3DSTREAMSOURCE_INSTANCEDATA
+ * and 1; 1 alone is the default. */
+static void dv_SetStreamSourceFreq(void) {     /* (this, stream, frequency) */
+    if (A32(1) >= 16) RET(D3DERR_INVALIDCALL, 3);
+    REC(m_->misc |= SB_STREAM);
+    uint32_t f = A32(2);
+    if ((f & D3DSTREAMSOURCE_INSTANCEDATA) && (f & 0x3FFFFFFF) != 1) once("instance data that moves less often than every instance");
+    d3d9.stream[A32(1)].freq = f;
+    RET(D3D_OK, 3);
+}
+static void dv_GetStreamSourceFreq(void) {     /* (this, stream, &frequency) */
+    if (A32(1) >= 16 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    MEM32(A32(2)) = d3d9.stream[A32(1)].freq;
+    RET(D3D_OK, 3);
 }
 static void dv_SetIndices(void) { REC(m_->misc |= SB_INDICES); d3d9.ib = A32(1) && MEM32(A32(1)) == g_vt_ib ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
 static void dv_GetIndices(void) {
@@ -1613,7 +1633,7 @@ static void make_vtables(void) {
         { "SetVertexShaderConstantF", dv_SetVertexShaderConstantF }, { "GetVertexShaderConstantF", dv_GetVertexShaderConstantF },
         { "SetVertexShaderConstantI", dv_SetVertexShaderConstantI }, { "GetVertexShaderConstantI", dv_GetVertexShaderConstantI }, { "SetVertexShaderConstantB", dv_SetVertexShaderConstantB },
         { "GetVertexShaderConstantB", dv_GetVertexShaderConstantB }, { "SetStreamSource", dv_SetStreamSource }, { "GetStreamSource", dv_GetStreamSource },
-        { "SetStreamSourceFreq", NULL }, { "GetStreamSourceFreq", NULL }, { "SetIndices", dv_SetIndices },
+        { "SetStreamSourceFreq", dv_SetStreamSourceFreq }, { "GetStreamSourceFreq", dv_GetStreamSourceFreq }, { "SetIndices", dv_SetIndices },
         { "GetIndices", dv_GetIndices }, { "CreatePixelShader", dv_CreatePixelShader }, { "SetPixelShader", dv_SetPixelShader },
         { "GetPixelShader", dv_GetPixelShader }, { "SetPixelShaderConstantF", dv_SetPixelShaderConstantF }, { "GetPixelShaderConstantF", dv_GetPixelShaderConstantF },
         { "SetPixelShaderConstantI", dv_SetPixelShaderConstantI }, { "GetPixelShaderConstantI", dv_GetPixelShaderConstantI }, { "SetPixelShaderConstantB", dv_SetPixelShaderConstantB },

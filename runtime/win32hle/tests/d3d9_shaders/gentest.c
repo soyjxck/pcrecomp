@@ -1,6 +1,7 @@
 /* gentest: drive d3d9_draw.c's program generation with a backend that only
  * keeps the shader text, for both dialects, and write each program out for
- * glslangValidator. */
+ * glslangValidator. The backend also keeps the last pipeline and draw it was
+ * given, which the stream test at the end checks. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,10 +41,17 @@ static gfx_texture f_tex(const gfx_texture_desc *d) { (void)d; return 1; }
 static void f_upload(gfx_texture t, int l, int z, int x, int y, int w, int h, const void *p, int r) { (void)t, (void)l, (void)z, (void)x, (void)y, (void)w, (void)h, (void)p, (void)r; }
 static int f_read(gfx_texture t, int x, int y, int w, int h, uint8_t *o) { (void)t, (void)x, (void)y, (void)w, (void)h, (void)o; return -1; }
 static void f_destroy(gfx_texture t) { (void)t; }
-static gfx_buffer f_buf(gfx_buffer_kind k, size_t s, const void *d) { (void)k, (void)s, (void)d; return 1; }
+static gfx_buffer f_buf(gfx_buffer_kind k, size_t s, const void *d) { (void)k, (void)s, (void)d; return 7; }
 static void f_bufup(gfx_buffer b, size_t o, size_t s, const void *d) { (void)b, (void)o, (void)s, (void)d; }
 static void f_bufdel(gfx_buffer b) { (void)b; }
-static void f_stream(gfx_buffer_kind k, const void *d, size_t s, size_t a, gfx_buffer *b, size_t *o) { (void)k, (void)d, (void)s, (void)a; *b = 1, *o = 0; }
+static size_t g_ring_at;                      /* where the stub's ring is, to give each stream its own place */
+static uint32_t g_last_idx[64];
+static void f_stream(gfx_buffer_kind k, const void *d, size_t s, size_t a, gfx_buffer *b, size_t *o) {
+    g_ring_at = (g_ring_at + (a ? a : 1) - 1) / (a ? a : 1) * (a ? a : 1);
+    *b = 100 + (gfx_buffer)k, *o = g_ring_at;
+    g_ring_at += s;
+    if (k == GFX_BUF_INDEX && s <= sizeof g_last_idx) memcpy(g_last_idx, d, s);
+}
 static gfx_shader f_shader(gfx_stage st, const char *src) {
     char path[512];
     snprintf(path, sizeof path, "%s/p%03d%s.%s", g_dir, ++g_nshader, g_lang ? ".vk" : "", st == GFX_STAGE_VERTEX ? "vert" : "frag");
@@ -52,7 +60,8 @@ static gfx_shader f_shader(gfx_stage st, const char *src) {
     return (gfx_shader)g_nshader;
 }
 static void f_shdel(gfx_shader s) { (void)s; }
-static gfx_pipeline f_pipe(const gfx_pipeline_desc *d) { (void)d; return 1; }
+static gfx_pipeline_desc g_last_pd;
+static gfx_pipeline f_pipe(const gfx_pipeline_desc *d) { g_last_pd = *d; return 1; }
 static void f_pipedel(gfx_pipeline p) { (void)p; }
 static void f_targets(const gfx_texture *c, int n, gfx_texture d) { (void)c, (void)n, (void)d; }
 static void f_stencil_ref(unsigned r) { (void)r; }
@@ -62,7 +71,8 @@ static void f_bc(const float c[4]) { (void)c; }
 static void f_setpipe(gfx_pipeline p) { (void)p; }
 static void f_consts(gfx_stage st, const float *v, int n, uint32_t ver) { (void)st, (void)v, (void)n, (void)ver; }
 static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) { (void)s, (void)t, (void)sm; }
-static void f_draw(const gfx_draw_desc *d) { (void)d; }
+static gfx_draw_desc g_last_dd;
+static void f_draw(const gfx_draw_desc *d) { g_last_dd = *d; }
 static void f_clear(unsigned f, const float c[4], float z, unsigned s, int x, int y, int w, int h) { (void)f, (void)c, (void)z, (void)s, (void)x, (void)y, (void)w, (void)h; }
 static void f_blit(gfx_texture a, const int *b, gfx_texture c, const int *d, int l) { (void)a, (void)b, (void)c, (void)d, (void)l; }
 static void f_present(gfx_texture t, int w, int h, int v) { (void)t, (void)w, (void)h, (void)v; }
@@ -91,6 +101,91 @@ static d3d9_vshader *shader(const char *path, int id) {
     v->tokens = buf[nb++], v->id = id;
     if (d3d9_sm_glsl(v->tokens, &v->info, &v->globals, &v->glsl) != 0) { fprintf(stderr, "%s: %s\n", path, v->info.why); exit(1); }
     return v;
+}
+
+/* Several vertex streams and instancing: a declaration over three streams
+ * (positions in a buffer the backend keeps, texture coordinates in one the
+ * guest rewrites, a colour per instance), drawn indexed four times. What the
+ * backend is given is checked against what Direct3D 9 means. */
+static int bad;
+static void expect(const char *what, long got, long want) {
+    if (got != want) printf("stream test: %s is %ld, not %ld\n", what, got, want), bad = 1;
+}
+static int streams_test(void) {
+    static uint8_t arena[1 << 16];
+    g_mem_base = (ptrdiff_t)arena;
+    g_lang = 0;
+    memset(&d3d9, 0, sizeof d3d9);
+    static d3d9_surface rt;
+    rt.w = 64, rt.h = 64, rt.fmt = D3DFMT_X8R8G8B8, rt.kind = D3D9_SURF_BACK;
+    d3d9.rt = d3d9.back = &rt;
+    d3d9.vp.w = 64, d3d9.vp.h = 64, d3d9.vp.maxz = 1.0f, d3d9.w = 64, d3d9.h = 64;
+    d3d9.rs[D3DRS_COLORWRITEENABLE] = 15;
+    d3d9.tss[0][D3DTSS_COLOROP] = D3DTOP_SELECTARG1, d3d9.tss[0][D3DTSS_COLORARG1] = D3DTA_DIFFUSE;
+    d3d9.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1, d3d9.tss[0][D3DTSS_ALPHAARG1] = D3DTA_DIFFUSE;
+    d3d9.tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+    for (int i = 0; i < 16; i++) d3d9.proj[i] = d3d9.view[i] = d3d9.world[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    for (int s = 0; s < 16; s++) d3d9.stream[s].freq = 1;
+    static d3d9_vdecl decl;
+    decl.id = 99, decl.n = 3;
+    decl.el[0].stream = 0, decl.el[0].offset = 0, decl.el[0].type = D3DDECLTYPE_FLOAT3, decl.el[0].usage = 0;
+    decl.el[1].stream = 1, decl.el[1].offset = 0, decl.el[1].type = D3DDECLTYPE_FLOAT2, decl.el[1].usage = 5;
+    decl.el[2].stream = 2, decl.el[2].offset = 4, decl.el[2].type = D3DDECLTYPE_D3DCOLOR, decl.el[2].usage = 10;
+    d3d9.decl = &decl;
+    static d3d9_buffer pos, uv, inst, idx;
+    pos.size = 12 * 100, pos.pool = D3DPOOL_MANAGED, pos.data = 0x1000;
+    uv.size = 8 * 100, uv.pool = D3DPOOL_DEFAULT, uv.usage = D3DUSAGE_DYNAMIC, uv.data = 0x3000;
+    inst.size = 8 * 4, inst.pool = D3DPOOL_MANAGED, inst.data = 0x4000;
+    idx.is_index = 1, idx.size = 2 * 64, idx.pool = D3DPOOL_MANAGED, idx.fmt = D3DFMT_INDEX16, idx.data = 0x5000;
+    uint16_t *ix = (uint16_t *)(void *)(arena + 0x5000);
+    for (int i = 0; i < 6; i++) ix[2 + i] = (uint16_t)(10 + i);          /* indices 10..15, from index 2 */
+    d3d9.stream[0].vb = &pos, d3d9.stream[0].offset = 24, d3d9.stream[0].stride = 12;
+    d3d9.stream[1].vb = &uv, d3d9.stream[1].offset = 0, d3d9.stream[1].stride = 8;
+    d3d9.stream[2].vb = &inst, d3d9.stream[2].offset = 0, d3d9.stream[2].stride = 8;
+    d3d9.stream[0].freq = D3DSTREAMSOURCE_INDEXEDDATA | 4, d3d9.stream[2].freq = (uint32_t)D3DSTREAMSOURCE_INSTANCEDATA | 1;
+    d3d9.ib = &idx;
+    if (d3d9_draw_open(64, 64, 1) != 0) return 1;
+    /* base 5, vertices 10..15 used (min 10, 6 of them), indices from 2, two triangles */
+    d3d9_draw dr = { .prim = D3DPT_TRIANGLELIST, .nprims = 2, .indexed = 1, .first = 2, .base = 5, .min_vertex = 10, .num_vertices = 6 };
+    g_ring_at = 0;
+    d3d9_draw_prims(&dr);
+    expect("instances", g_last_dd.instances, 4);
+    expect("stride of stream 0", g_last_pd.stride[0], 12);
+    expect("stride of stream 1", g_last_pd.stride[1], 8);
+    expect("stride of stream 2", g_last_pd.stride[2], 8);
+    expect("per-instance streams", g_last_pd.per_instance, 1 << 2);
+    expect("attributes", g_last_pd.nattribs, 3);
+    for (int a = 0; a < g_last_pd.nattribs; a++)
+        expect("an attribute's stream", g_last_pd.attrib[a].stream, g_last_pd.attrib[a].location == 0 ? 0 : g_last_pd.attrib[a].location == 2 ? 2 : 1);
+    /* stream 1 is rewritten by the guest: both per-vertex streams go through the
+     * ring from vertex 15 (base + min), the instance stream stays where it is */
+    expect("stream 0's buffer", g_last_dd.vb[0], 100 + GFX_BUF_VERTEX);
+    expect("stream 1's buffer", g_last_dd.vb[1], 100 + GFX_BUF_VERTEX);
+    expect("stream 2's buffer", g_last_dd.vb[2], 7);
+    expect("stream 2's offset", (long)g_last_dd.vb_offset[2], 0);
+    expect("streams 0 and 1 apart", g_last_dd.vb_offset[0] != g_last_dd.vb_offset[1], 1);
+    expect("indexed with 32-bit indices", g_last_dd.index_size, 4);
+    expect("index count", g_last_dd.count, 6);
+    for (int i = 0; i < 6; i++) expect("an index, counted from the first vertex sent", g_last_idx[i], i);
+    /* all three in buffers the backend keeps: offsets move to the base, indices stay */
+    uv.usage = 0, uv.pool = D3DPOOL_MANAGED;
+    d3d9_draw_prims(&dr);
+    expect("stream 0's offset (static)", (long)g_last_dd.vb_offset[0], 24 + 5 * 12);
+    expect("stream 1's offset (static)", (long)g_last_dd.vb_offset[1], 5 * 8);
+    expect("16-bit indices kept", g_last_dd.index_size, 2);
+    expect("index offset", (long)g_last_dd.ib_offset, 4);
+    /* a stride of 0: one element for every vertex, read as per-instance */
+    d3d9.stream[0].freq = 1, d3d9.stream[2].freq = 1, d3d9.stream[1].stride = 0;
+    d3d9_draw_prims(&dr);
+    expect("instances without instancing", g_last_dd.instances, 1);
+    expect("a stride of 0 as per-instance", g_last_pd.per_instance, 1 << 1);
+    /* one stream, the common case: unchanged */
+    decl.n = 1, decl.id = 98;
+    d3d9_draw_prims(&dr);
+    expect("one stream: per-instance", g_last_pd.per_instance, 0);
+    expect("one stream: offset", (long)g_last_dd.vb_offset[0], 24 + 5 * 12);
+    printf("stream test: %s\n", bad ? "FAILED" : "ok");
+    return bad;
 }
 
 int main(int argc, char **argv) {
@@ -211,5 +306,5 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 8; i++) d3d9.tex[i] = NULL;
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
-    return 0;
+    return streams_test();
 }

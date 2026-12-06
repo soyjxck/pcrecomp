@@ -113,13 +113,17 @@ typedef struct { uint8_t fail, zfail, pass, func; } gfx_stencil_face;   /* func:
 #define GFX_MAX_TARGETS 4
 
 #define GFX_MAX_ATTRIBS 16
-typedef struct { uint8_t location, format; uint16_t offset; } gfx_attrib;
+#define GFX_MAX_STREAMS 16
+/* An attribute: the shader input it fills, its format, the vertex stream it
+ * is read from and where in that stream's element. */
+typedef struct { uint8_t location, format, stream, unused; uint16_t offset; } gfx_attrib;
 
 /* Everything a draw fixes that pipeline APIs bake in. Compared as bytes:
  * clear it before filling it. */
 typedef struct {
     gfx_shader vs, fs;
-    uint16_t stride;
+    uint16_t stride[GFX_MAX_STREAMS];       /* each stream's element size (0: one element for all) */
+    uint16_t per_instance;                  /* streams that advance an element per instance, not per vertex */
     uint8_t nattribs;
     uint8_t topology;                       /* GFX_TOPO_*: the class; the draw names the primitive */
     gfx_attrib attrib[GFX_MAX_ATTRIBS];
@@ -139,12 +143,13 @@ typedef struct {
 typedef struct {
     uint8_t prim;                           /* GFX_PRIM_* */
     uint8_t index_size;                     /* 0: not indexed; 2 or 4 */
-    gfx_buffer vb;
-    size_t vb_offset;                       /* where vertex 0 is */
+    gfx_buffer vb[GFX_MAX_STREAMS];         /* each stream the pipeline reads */
+    size_t vb_offset[GFX_MAX_STREAMS];      /* where its element 0 is */
     gfx_buffer ib;
     size_t ib_offset;                       /* where the first index is */
     int first;                              /* the first vertex, not indexed */
     int count;                              /* vertices, or indices */
+    int instances;                          /* 0 or 1: one */
 } gfx_draw_desc;
 
 enum { GFX_CLEAR_COLOR = 1, GFX_CLEAR_DEPTH = 2, GFX_CLEAR_STENCIL = 4 };

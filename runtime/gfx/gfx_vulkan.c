@@ -167,7 +167,7 @@ typedef struct {
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize size; int stream; } buf_t;
 /* slot: what each texture slot of a shader is declared as (GFX_TEX_* + 1; 0 unused) */
 typedef struct { int used; VkShaderModule mod; gfx_stage st; uint8_t slot[SLOTS]; } shd_t;
-typedef struct { int used; gfx_pipeline_desc d; VkPipeline pipe; uint8_t slot[SLOTS]; } pipe_t;
+typedef struct { int used; gfx_pipeline_desc d; VkPipeline pipe; uint8_t slot[SLOTS]; unsigned streams; } pipe_t;
 #define MAX_TEX 16384
 #define MAX_BUF 8192
 #define MAX_SHD 2048
@@ -808,11 +808,20 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs->mod, "main", NULL },
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs->mod, "main", NULL } };
-    VkVertexInputBindingDescription bind = { 0, d->stride, VK_VERTEX_INPUT_RATE_VERTEX };
+    /* a binding for each stream the attributes read, at its rate */
+    VkVertexInputBindingDescription bind[GFX_MAX_STREAMS];
     VkVertexInputAttributeDescription at[GFX_MAX_ATTRIBS];
-    for (int a = 0; a < d->nattribs; a++)
-        at[a] = (VkVertexInputAttributeDescription){ d->attrib[a].location, 0, attrib_format(d->attrib[a].format), d->attrib[a].offset };
-    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 1, &bind, d->nattribs, at };
+    unsigned streams = 0;
+    uint32_t nbind = 0;
+    for (int a = 0; a < d->nattribs; a++) {
+        unsigned s = d->attrib[a].stream & 15;
+        at[a] = (VkVertexInputAttributeDescription){ d->attrib[a].location, s, attrib_format(d->attrib[a].format), d->attrib[a].offset };
+        if (!(streams >> s & 1))
+            bind[nbind++] = (VkVertexInputBindingDescription){ s, d->stride[s],
+                                                               (d->per_instance >> s & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
+        streams |= 1u << s;
+    }
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, nbind, bind, d->nattribs, at };
     static const VkPrimitiveTopology topo[] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, topo[d->topology < 3 ? d->topology : 2], VK_FALSE };
     VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
@@ -867,7 +876,7 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
         fprintf(stderr, "[vulkan] a pipeline was refused\n");
         return 0;
     }
-    g_pipe[i].used = 1, g_pipe[i].d = *d;
+    g_pipe[i].used = 1, g_pipe[i].d = *d, g_pipe[i].streams = streams;
     for (int s = 0; s < SLOTS; s++) g_pipe[i].slot[s] = fs->slot[s] ? fs->slot[s] : vs->slot[s];
     return (gfx_pipeline)(i + 1);
 }
@@ -958,9 +967,9 @@ static void vk_draw(const gfx_draw_desc *dd) {
     static const VkPrimitiveTopology prim[] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
                                                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN };
     pipe_t *p = g_want.pipe ? &g_pipe[g_want.pipe - 1] : NULL;
-    buf_t *vb = B(dd->vb);
     tex_t *c = g_want.ncolor ? T(g_want.color[0]) : NULL;
-    if (!p || !p->used || !vb || !c || dd->prim > GFX_PRIM_TRIANGLE_FAN || !dd->count) return;
+    if (!p || !p->used || !c || dd->prim > GFX_PRIM_TRIANGLE_FAN || !dd->count) return;
+    for (int s = 0; s < GFX_MAX_STREAMS; s++) if ((p->streams >> s & 1) && !B(dd->vb[s])) return;
     cmd();
     /* Textures to be read, before rendering begins: every slot the program
      * declares has a picture of its kind behind it, the draw's or a black
@@ -1005,16 +1014,20 @@ static void vk_draw(const gfx_draw_desc *dd) {
                                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im[u], NULL, NULL };
     }
     p_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 0, (uint32_t)nw, w);
-    VkBuffer vbuf = vb->buf;
-    VkDeviceSize voff = dd->vb_offset;
-    vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &voff);
+    for (int s = 0; s < GFX_MAX_STREAMS; s++) {
+        if (!(p->streams >> s & 1)) continue;
+        VkBuffer vbuf = B(dd->vb[s])->buf;
+        VkDeviceSize voff = dd->vb_offset[s];
+        vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vbuf, &voff);
+    }
+    uint32_t inst = dd->instances > 1 ? (uint32_t)dd->instances : 1;
     if (!dd->index_size) {
-        vkCmdDraw(cb, (uint32_t)dd->count, 1, (uint32_t)dd->first, 0);
+        vkCmdDraw(cb, (uint32_t)dd->count, inst, (uint32_t)dd->first, 0);
     } else {
         buf_t *ib = B(dd->ib);
         if (!ib) return;
         vkCmdBindIndexBuffer(cb, ib->buf, dd->ib_offset, dd->index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cb, (uint32_t)dd->count, 1, 0, 0, 0);
+        vkCmdDrawIndexed(cb, (uint32_t)dd->count, inst, 0, 0, 0);
     }
 }
 

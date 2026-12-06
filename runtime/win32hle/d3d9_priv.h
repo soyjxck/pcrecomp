@@ -38,6 +38,7 @@ enum { D3DUSAGE_RENDERTARGET = 1, D3DUSAGE_DEPTHSTENCIL = 2, D3DUSAGE_WRITEONLY 
 enum { D3DRTYPE_SURFACE = 1, D3DRTYPE_VOLUME = 2, D3DRTYPE_TEXTURE = 3, D3DRTYPE_VOLUMETEXTURE = 4, D3DRTYPE_CUBETEXTURE = 5,
        D3DRTYPE_VERTEXBUFFER = 6, D3DRTYPE_INDEXBUFFER = 7 };
 enum { D3DLOCK_READONLY = 0x10 };
+enum { D3DSTREAMSOURCE_INDEXEDDATA = 0x40000000, D3DSTREAMSOURCE_INSTANCEDATA = (int)0x80000000 };
 enum { D3DCLEAR_TARGET = 1, D3DCLEAR_ZBUFFER = 2, D3DCLEAR_STENCIL = 4 };
 enum { D3DPT_POINTLIST = 1, D3DPT_LINELIST, D3DPT_LINESTRIP, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP,
        D3DPT_TRIANGLEFAN };
@@ -175,8 +176,8 @@ typedef struct {
     uint32_t fvf;
     d3d9_vshader *vs;
     d3d9_vdecl *decl;
-    d3d9_buffer *vb, *ib;
-    uint32_t vb_offset, vb_stride;
+    struct { d3d9_buffer *vb; uint32_t offset, stride, freq; } stream[16];   /* SetStreamSource, SetStreamSourceFreq */
+    d3d9_buffer *ib;
     d3d9_texture *tex[8];
     float vsc[256][4];
     int32_t vsci[16][4];

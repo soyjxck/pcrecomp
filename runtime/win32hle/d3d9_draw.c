@@ -622,7 +622,7 @@ static void sb(sbuf *b, const char *fmt, ...) {
     }
 }
 
-typedef struct { int offset, type, usage, index; } elem;
+typedef struct { int offset, type, usage, index, stream; } elem;
 static int elems_from_fvf(uint32_t fvf, elem *e) {
     int n = 0, off = 12;
     uint32_t pos = fvf & D3DFVF_POSITION_MASK;
@@ -1272,8 +1272,9 @@ static const layout *layout_for(const d3d9_vshader *vs) {
     l->decl = decl, l->vs = vs, l->vs_id = vs_id;
     if (d3d9.decl) {
         for (int i = 0; i < d3d9.decl->n && l->nel < 40; i++)
-            if (d3d9.decl->el[i].stream == 0)
-                l->el[l->nel++] = (elem){ d3d9.decl->el[i].offset, d3d9.decl->el[i].type, d3d9.decl->el[i].usage, d3d9.decl->el[i].index };
+            if (d3d9.decl->el[i].stream < 16)
+                l->el[l->nel++] = (elem){ d3d9.decl->el[i].offset, d3d9.decl->el[i].type, d3d9.decl->el[i].usage, d3d9.decl->el[i].index,
+                                          d3d9.decl->el[i].stream };
     } else l->nel = elems_from_fvf(d3d9.fvf, l->el);
     l->pos = find_elem(l->el, l->nel, 0, 0), l->post = find_elem(l->el, l->nel, 9, 0);
     l->d0 = find_elem(l->el, l->nel, 10, 0), l->d1 = find_elem(l->el, l->nel, 10, 1);
@@ -1296,6 +1297,13 @@ static uint8_t vertex_format_of(int d3d_type) {
     return d3d_type >= 0 && d3d_type <= D3DDECLTYPE_USHORT4N ? f[d3d_type] : GFX_VF_COUNT;
 }
 
+/* A buffer the backend keeps, sent again when the guest has written it. */
+static gfx_buffer static_buffer(d3d9_buffer *b, gfx_buffer_kind kind) {
+    if (!b->hw) b->hw = g_gfx->buffer_create(kind, (size_t)b->size, hle_ptr(b->data)), b->dirty = 0;
+    else if (b->dirty) g_gfx->buffer_update(b->hw, 0, (size_t)b->size, hle_ptr(b->data)), b->dirty = 0;
+    return b->hw;
+}
+
 static void draw_one(const d3d9_draw *d);
 void d3d9_draw_prims(const d3d9_draw *d) {
     hle_perf.draws++;
@@ -1314,8 +1322,29 @@ static void draw_one(const d3d9_draw *d) {
     d3d9_vshader *vs = d3d9.vs, *ps = d3d9.ps;
     if ((vs && !vs->glsl) || (ps && !ps->glsl)) return;
     const layout *lay = layout_for(vs);
-    int stride = d->user_verts ? d->user_stride : (int)d3d9.vb_stride;
-    if (!lay->nel || stride <= 0 || (!d->user_verts && !d3d9.vb)) return;
+    /* The streams the program reads, each with its data (DrawPrimitiveUP's
+     * vertices are stream 0, and only it), its stride, and whether it moves
+     * per instance. Direct3D 9's instancing (SetStreamSourceFreq) draws an
+     * indexed draw's vertices as many times as a stream's
+     * D3DSTREAMSOURCE_INDEXEDDATA says, the D3DSTREAMSOURCE_INSTANCEDATA
+     * streams an element each time. A stream with a stride of 0 gives every
+     * vertex its first element: read here as per-instance at instance 0. An
+     * input whose stream has no buffer reads 0, 0, 0, 1. */
+    int up = d->user_verts != NULL, ninst = 1, strides[16] = { 0 };
+    unsigned used = 0, per_inst = 0;
+    for (int s = 0; s < 16 && d->indexed && !up; s++)
+        if ((d3d9.stream[s].freq & D3DSTREAMSOURCE_INDEXEDDATA) && (d3d9.stream[s].freq & 0x3FFFFFFF) > 1) ninst = (int)(d3d9.stream[s].freq & 0x3FFFFFFF);
+    for (int i = 0; i < 16; i++) {
+        const elem *e = lay->arr[i];
+        if (e && e->type <= D3DDECLTYPE_USHORT4N && (up ? e->stream == 0 : d3d9.stream[e->stream].vb != NULL)) used |= 1u << e->stream;
+    }
+    for (int s = 0; s < 16; s++) {
+        if (!(used >> s & 1)) continue;
+        strides[s] = up ? d->user_stride : (int)d3d9.stream[s].stride;
+        if (!strides[s] || (ninst > 1 && (d3d9.stream[s].freq & D3DSTREAMSOURCE_INSTANCEDATA))) per_inst |= 1u << s;
+    }
+    int stride = strides[0];
+    if (!lay->nel || !used || strides[0] < 0 || (up && stride <= 0)) return;
 
     /* the programs for this draw's state */
     prog_key k;
@@ -1374,12 +1403,14 @@ static void draw_one(const d3d9_draw *d) {
     gfx_pipeline_desc pd;
     memset(&pd, 0, sizeof pd);
     pd.vs = p->vs, pd.fs = p->fs;
-    pd.stride = (uint16_t)stride;
+    for (int s = 0; s < 16; s++) pd.stride[s] = (uint16_t)strides[s];
+    pd.per_instance = (uint16_t)per_inst;
     for (unsigned i = 0; i < 16; i++) {
         const elem *e = lay->arr[i];
-        if (!e || e->type > D3DDECLTYPE_USHORT4N) continue;
+        if (!e || e->type > D3DDECLTYPE_USHORT4N || !(used >> e->stream & 1)) continue;
         pd.attrib[pd.nattribs].location = (uint8_t)i;
         pd.attrib[pd.nattribs].format = vertex_format_of(e->type);
+        pd.attrib[pd.nattribs].stream = (uint8_t)e->stream;
         pd.attrib[pd.nattribs].offset = (uint16_t)e->offset;
         pd.nattribs++;
     }
@@ -1532,29 +1563,64 @@ static void draw_one(const d3d9_draw *d) {
     DOING("sending vertices");
     int nidx = d->indexed ? (d->prim == D3DPT_TRIANGLELIST ? d->nprims * 3 : d->prim == D3DPT_LINELIST ? d->nprims * 2 :
                              d->prim == D3DPT_POINTLIST ? d->nprims : d->prim == D3DPT_LINESTRIP ? d->nprims + 1 : d->nprims + 2) : 0;
-    d3d9_buffer *vb = d3d9.vb, *ib = d3d9.ib;
-    int streamed = d->user_verts != NULL || (vb->usage & D3DUSAGE_DYNAMIC) || vb->pool == D3DPOOL_SYSTEMMEM;
+    d3d9_buffer *ib = d3d9.ib, *vb = d3d9.stream[0].vb;
+    uint32_t vb_offset = d3d9.stream[0].offset;
+    /* One stream (the common case, and the one the ring is cheapest for) or several */
+    int single = used == 1 && !per_inst, streamed = up;
+    if (single) streamed = up || (vb->usage & D3DUSAGE_DYNAMIC) || vb->pool == D3DPOOL_SYSTEMMEM;
+    else for (int s = 0; s < 16; s++) {
+        d3d9_buffer *b = d3d9.stream[s].vb;
+        if ((used & ~per_inst) >> s & 1) streamed |= !up && ((b->usage & D3DUSAGE_DYNAMIC) || b->pool == D3DPOOL_SYSTEMMEM);
+    }
     int first_vertex = d->indexed ? d->base + d->min_vertex : d->first;
     if (d->indexed && !d->user_index && !ib) return;
     if (g_census_frame && (d3d9.frame + 1) % g_census_frame == 0) census_draw(d, pl, k.mode, hwtex[0], streamed);
     gfx_draw_desc dd;
     memset(&dd, 0, sizeof dd);
     dd.prim = (uint8_t)(d->prim - 1);
+    dd.instances = ninst;
     int first;                                 /* the first vertex of this draw, or what an index of 0 means */
-    if (streamed) {
-        const uint8_t *src = d->user_verts ? d->user_verts + (size_t)(d->indexed ? d->min_vertex : 0) * (size_t)stride
-                                           : (const uint8_t *)hle_ptr(vb->data) + d3d9.vb_offset + (size_t)first_vertex * (size_t)stride;
+    if (single && streamed) {
+        const uint8_t *src = up ? d->user_verts + (size_t)(d->indexed ? d->min_vertex : 0) * (size_t)stride
+                                : (const uint8_t *)hle_ptr(vb->data) + vb_offset + (size_t)first_vertex * (size_t)stride;
         size_t bytes = (size_t)d->num_vertices * (size_t)stride, at;
-        if (!d->user_verts && d3d9.vb_offset + (size_t)(first_vertex + d->num_vertices) * (size_t)stride > (size_t)vb->size) return;
-        g_gfx->stream(GFX_BUF_VERTEX, src, bytes, (size_t)stride, &dd.vb, &at);
-        dd.vb_offset = 0;
+        if (!up && vb_offset + (size_t)(first_vertex + d->num_vertices) * (size_t)stride > (size_t)vb->size) return;
+        g_gfx->stream(GFX_BUF_VERTEX, src, bytes, (size_t)stride, &dd.vb[0], &at);
+        dd.vb_offset[0] = 0;
         first = (int)(at / (size_t)stride);
+    } else if (single) {
+        dd.vb[0] = static_buffer(vb, GFX_BUF_VERTEX);
+        if (d->indexed) dd.vb_offset[0] = vb_offset + (size_t)d->base * (size_t)stride, first = 0;     /* its indices count from there */
+        else dd.vb_offset[0] = vb_offset, first = d->first;
     } else {
-        if (!vb->hw) vb->hw = g_gfx->buffer_create(GFX_BUF_VERTEX, (size_t)vb->size, hle_ptr(vb->data)), vb->dirty = 0;
-        else if (vb->dirty) g_gfx->buffer_update(vb->hw, 0, (size_t)vb->size, hle_ptr(vb->data)), vb->dirty = 0;
-        dd.vb = vb->hw;
-        if (d->indexed) dd.vb_offset = d3d9.vb_offset + (size_t)d->base * (size_t)stride, first = 0;     /* its indices count from there */
-        else dd.vb_offset = d3d9.vb_offset, first = d->first;
+        /* Several streams: each where its element 0 is. When one is
+         * rewritten by the guest, this draw's vertices of every per-vertex
+         * stream go through the ring (so that one index finds the same vertex
+         * in all of them) and the indices count from the first of them. */
+        for (int s = 0; s < 16; s++) {
+            if (!(used >> s & 1)) continue;
+            d3d9_buffer *b = up ? NULL : d3d9.stream[s].vb;
+            size_t off = up ? 0 : d3d9.stream[s].offset, st = (size_t)strides[s], at;
+            int dyn = up || (b->usage & D3DUSAGE_DYNAMIC) || b->pool == D3DPOOL_SYSTEMMEM;
+            if (per_inst >> s & 1) {           /* from its element 0: instance data, or the one element of a stride of 0 */
+                if (!dyn) { dd.vb[s] = static_buffer(b, GFX_BUF_VERTEX), dd.vb_offset[s] = off; continue; }
+                size_t bytes = st ? st * (size_t)ninst : 256;
+                if (off >= (size_t)b->size) return;
+                if (off + bytes > (size_t)b->size) bytes = (size_t)b->size - off;
+                g_gfx->stream(GFX_BUF_VERTEX, (const uint8_t *)hle_ptr(b->data) + off, bytes, 4, &dd.vb[s], &at);
+                dd.vb_offset[s] = at;
+            } else if (streamed) {
+                const uint8_t *src = up ? d->user_verts + (size_t)(d->indexed ? d->min_vertex : 0) * st
+                                        : (const uint8_t *)hle_ptr(b->data) + off + (size_t)first_vertex * st;
+                if (!up && off + (size_t)(first_vertex + d->num_vertices) * st > (size_t)b->size) return;
+                g_gfx->stream(GFX_BUF_VERTEX, src, (size_t)d->num_vertices * st, 4, &dd.vb[s], &at);
+                dd.vb_offset[s] = at;
+            } else {
+                dd.vb[s] = static_buffer(b, GFX_BUF_VERTEX);
+                dd.vb_offset[s] = off + (d->indexed ? (size_t)d->base * st : 0);
+            }
+        }
+        first = streamed || d->indexed ? 0 : d->first;
     }
 
     PHASE(3);
@@ -1576,9 +1642,7 @@ static void draw_one(const d3d9_draw *d) {
         dd.index_size = 4, dd.count = nidx;
     } else {
         int bytes = ib->fmt == D3DFMT_INDEX32 ? 4 : 2;
-        if (!ib->hw) ib->hw = g_gfx->buffer_create(GFX_BUF_INDEX, (size_t)ib->size, hle_ptr(ib->data)), ib->dirty = 0;
-        else if (ib->dirty) g_gfx->buffer_update(ib->hw, 0, (size_t)ib->size, hle_ptr(ib->data)), ib->dirty = 0;
-        dd.ib = ib->hw, dd.ib_offset = (size_t)d->first * (size_t)bytes, dd.index_size = (uint8_t)bytes, dd.count = nidx;
+        dd.ib = static_buffer(ib, GFX_BUF_INDEX), dd.ib_offset = (size_t)d->first * (size_t)bytes, dd.index_size = (uint8_t)bytes, dd.count = nidx;
     }
     g_gfx->draw(&dd);
     PHASE(4);

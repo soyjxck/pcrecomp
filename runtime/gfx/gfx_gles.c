@@ -83,6 +83,7 @@ typedef struct {
     gfx_pipeline_desc d;
     int prog;                                  /* index into g_prog */
     unsigned want;                             /* the arrays it reads, a bit each */
+    unsigned streams;                          /* the streams they come from, a bit each */
     uint64_t sig;                              /* of its layout: the same arrays by another name are the same */
 } pipe_t;
 
@@ -140,10 +141,10 @@ static GLuint g_cur_vb, g_cur_ib;              /* the buffers bound for vertices
 /* What the vertex arrays were last pointed at: a buffer, where its first
  * vertex is, how far apart the vertices are and what they are made of. A
  * draw that reads the same says nothing about arrays at all. */
-static GLuint g_arr_buf;
-static size_t g_arr_base;
-static int g_arr_stride;
-static uint64_t g_arr_sig;
+static struct { GLuint buf; size_t base; } g_arr[GFX_MAX_STREAMS];
+static uint64_t g_arr_sig;                     /* the layout they were set for (pipe_t.sig) */
+static unsigned g_divisor;                     /* arrays that advance per instance, a bit each */
+static void arrays_forget(GLuint buf) { for (int s = 0; s < GFX_MAX_STREAMS; s++) if (!buf || g_arr[s].buf == buf) g_arr[s].buf = 0; }
 static unsigned g_enabled;                     /* vertex arrays switched on, a bit each */
 static struct {
     int known;
@@ -240,7 +241,7 @@ static int enter(void) {
             glDeleteBuffers(1, &g_retired[i].buf);          /* and its name may be given out again */
             if (g_cur_vb == g_retired[i].buf) g_cur_vb = 0;
             if (g_cur_ib == g_retired[i].buf) g_cur_ib = 0;
-            if (g_arr_buf == g_retired[i].buf) g_arr_buf = 0;
+            arrays_forget(g_retired[i].buf);
         }
         if (g_retired[i].prog) { glDeleteProgram(g_retired[i].prog); if (g_cur_prog == g_retired[i].prog) g_cur_prog = 0; }
         if (g_retired[i].shd) glDeleteShader(g_retired[i].shd);
@@ -548,7 +549,7 @@ static void gl_stream(gfx_buffer_kind k, const void *src, size_t n, size_t align
     if (!g_cfg.stream) {                       /* a buffer of its own for every draw, and its arrays said again */
         glBufferData(st->target, (GLsizeiptr)n, src, GL_STREAM_DRAW);
         st->cap = st->at = 0;
-        if (st->target == GL_ARRAY_BUFFER) g_arr_buf = 0;
+        if (st->target == GL_ARRAY_BUFFER) arrays_forget(0);
         return;
     }
     size_t at = (st->at + align - 1) / align * align;
@@ -635,8 +636,10 @@ static gfx_pipeline gl_pipeline_create(const gfx_pipeline_desc *d) {
     p->used = 1, p->d = *d, p->prog = pr;
     p->sig = 1469598103934665603ull;
     for (int a = 0; a < d->nattribs; a++) {
-        p->want |= 1u << d->attrib[a].location;
-        p->sig = mix(p->sig, (uint64_t)d->attrib[a].location << 24 | (uint64_t)d->attrib[a].offset << 8 | d->attrib[a].format);
+        const gfx_attrib *at = &d->attrib[a];
+        p->want |= 1u << at->location, p->streams |= 1u << (at->stream & 15);
+        p->sig = mix(p->sig, (uint64_t)at->location << 24 | (uint64_t)at->offset << 8 | at->format);
+        p->sig = mix(p->sig, (uint64_t)at->stream << 32 | (uint64_t)d->stride[at->stream & 15] << 8 | (d->per_instance >> (at->stream & 15) & 1));
     }
     return (gfx_pipeline)(i + 1);
 }
@@ -809,8 +812,8 @@ static void enable_arrays(unsigned want) {
 static void gl_draw(const gfx_draw_desc *dd) {
     static const GLenum mode[] = { GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN };
     pipe_t *p = g_want.pipe ? &g_pipe[g_want.pipe - 1] : NULL;
-    buf_t *vb = B(dd->vb);
-    if (!p || !p->used || !vb || dd->prim > GFX_PRIM_TRIANGLE_FAN || !enter()) return;
+    if (!p || !p->used || dd->prim > GFX_PRIM_TRIANGLE_FAN || !enter()) return;
+    for (int s = 0; s < GFX_MAX_STREAMS; s++) if ((p->streams >> s & 1) && !B(dd->vb[s])) return;
     prog_t *pr = &g_prog[p->prog];
     /* textures first: binding one may disturb nothing else, but a target
      * made for it does (target_storage) */
@@ -829,23 +832,41 @@ static void gl_draw(const gfx_draw_desc *dd) {
             glUniform4fv(pr->loc[st], g_want.nconsts[st], &g_want.consts[st][0][0]);
             pr->sent[st] = g_want.version[st] + 1;
         }
-    /* Vertices: the arrays stay pointed at the buffer's vertex 0 and the draw
-     * says which vertex is its first, so that draw after draw from one buffer
-     * says nothing of arrays. */
-    bind_buffer(vb);
-    int stride = p->d.stride;
-    if (g_arr_buf != vb->name || g_arr_base != dd->vb_offset || g_arr_stride != stride || g_arr_sig != p->sig) {
-        for (int a = 0; a < p->d.nattribs; a++) set_array(p->d.attrib[a].location, &p->d.attrib[a], stride, dd->vb_offset);
-        g_arr_buf = vb->name, g_arr_base = dd->vb_offset, g_arr_stride = stride, g_arr_sig = p->sig;
+    /* Vertices: each stream's arrays stay pointed where its element 0 is (a
+     * front end streaming one buffer keeps that at the buffer's start and
+     * says which vertex is its first), so that draw after draw from the same
+     * buffers says nothing of arrays. */
+    int same = g_arr_sig == p->sig;
+    for (int s = 0; same && s < GFX_MAX_STREAMS; s++)
+        if (p->streams >> s & 1) same = g_arr[s].buf == B(dd->vb[s])->name && g_arr[s].base == dd->vb_offset[s];
+    if (!same) {
+        for (int s = 0; s < GFX_MAX_STREAMS; s++) {
+            if (!(p->streams >> s & 1)) continue;
+            buf_t *vb = B(dd->vb[s]);
+            bind_buffer(vb);
+            for (int a = 0; a < p->d.nattribs; a++)
+                if (p->d.attrib[a].stream == s) set_array(p->d.attrib[a].location, &p->d.attrib[a], p->d.stride[s], dd->vb_offset[s]);
+            g_arr[s].buf = vb->name, g_arr[s].base = dd->vb_offset[s];
+        }
+        for (int a = 0; a < p->d.nattribs; a++) {
+            unsigned loc = p->d.attrib[a].location, inst = p->d.per_instance >> (p->d.attrib[a].stream & 15) & 1;
+            if ((g_divisor >> loc & 1) != inst) glVertexAttribDivisor(loc, inst), g_divisor ^= 1u << loc;
+        }
+        g_arr_sig = p->sig;
     }
     enable_arrays(p->want);
+    GLsizei inst = dd->instances > 1 ? dd->instances : 1;
     if (!dd->index_size) {
-        glDrawArrays(mode[dd->prim], dd->first, dd->count);
+        if (inst > 1) glDrawArraysInstanced(mode[dd->prim], dd->first, dd->count, inst);
+        else glDrawArrays(mode[dd->prim], dd->first, dd->count);
     } else {
         buf_t *ib = B(dd->ib);
         if (!ib) return;
         bind_buffer(ib);
-        glDrawElements(mode[dd->prim], dd->count, dd->index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, (const void *)(uintptr_t)dd->ib_offset);
+        GLenum type = dd->index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+        const void *at = (const void *)(uintptr_t)dd->ib_offset;
+        if (inst > 1) glDrawElementsInstanced(mode[dd->prim], dd->count, type, at, inst);
+        else glDrawElements(mode[dd->prim], dd->count, type, at);
     }
 }
 

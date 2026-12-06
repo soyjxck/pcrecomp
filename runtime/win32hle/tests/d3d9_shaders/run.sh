@@ -8,7 +8,9 @@
 #               with 2D, cube and volume samplers and stencil on, the fixed-function texture
 #               stages (seven at once: every kind of texture, generated coordinates, texture
 #               matrices, projection, TEMP, LERP, DOT3, ...), in GLSL ES 3.00 and GLSL 4.50
-#               (to SPIR-V): every program must validate and its two stages link.
+#               (to SPIR-V): every program must validate and its two stages link. Then the
+#               stream test: several vertex streams and instancing, what the backend is given
+#               checked against what Direct3D 9 means.
 #
 # The fixtures are made on Windows with the Windows SDK's fxc, e.g.
 #   fxc /nologo /T ps_3_0 /E main /Fo ps3_flow.ps_3_0.cso ps3_flow.hlsl   (and /Od for the .od ones)
