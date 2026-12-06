@@ -1,0 +1,144 @@
+/* gentest: drive d3d9_draw.c's program generation with a backend that only
+ * keeps the shader text, for both dialects, and write each program out for
+ * glslangValidator. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "d3d9_priv.h"
+
+/* ---- what d3d9_draw.c needs from the rest of win32hle ---- */
+d3d9_state d3d9;
+uint32_t g_cur_func;
+ptrdiff_t g_mem_base;
+void (*gfx_yield)(void);
+hle_perf_t hle_perf;
+int hle_perf_on, hle_perf_phases, hle_d3d9_headless = 1, hle_d3d9_log;
+void (*hle_d3d9_frame_hook)(unsigned frame);
+void (*hle_leave_hook)(int waiting);
+uint64_t hle_now_ns(void) { return 0; }
+void hle_yield(void) {}
+void d3d9_window_open(void) {}
+void d3d9_window_due(void) {}
+void d3d9_window_pump(void) {}
+int d3d9_fmt_bytes(int fmt) { return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8 ? 4 : 2; }
+int d3d9_fmt_alpha(int fmt) { return fmt != D3DFMT_X8R8G8B8; }
+void d3d9_to_bgra(int fmt, const void *src, uint8_t *bgra, int n) { (void)fmt, (void)src, (void)bgra, (void)n; }
+void d3d9_surface_touched(d3d9_surface *s, int x, int y, int w, int h) { (void)s, (void)x, (void)y, (void)w, (void)h; }
+
+/* ---- the backend that keeps the text ---- */
+static int g_lang, g_nshader;
+static const char *g_dir;
+static int f_open(const gfx_open_desc *d) { (void)d; return 0; }
+static void f_caps(gfx_caps *c) {
+    memset(c, 0, sizeof *c);
+    c->name = "text", c->lang = g_lang ? GFX_LANG_GLSL_VK450 : GFX_LANG_GLSL_ES300;
+    c->flip_y = 1, c->z_minus1 = !g_lang, c->max_texture = 4096, c->rgba4 = 1;
+}
+static void *f_window(void) { return NULL; }
+static void f_size(int *w, int *h) { *w = *h = 0; }
+static gfx_texture f_tex(const gfx_texture_desc *d) { (void)d; return 1; }
+static void f_upload(gfx_texture t, int l, int x, int y, int w, int h, const void *p, int r) { (void)t, (void)l, (void)x, (void)y, (void)w, (void)h, (void)p, (void)r; }
+static int f_read(gfx_texture t, int x, int y, int w, int h, uint8_t *o) { (void)t, (void)x, (void)y, (void)w, (void)h, (void)o; return -1; }
+static void f_destroy(gfx_texture t) { (void)t; }
+static gfx_buffer f_buf(gfx_buffer_kind k, size_t s, const void *d) { (void)k, (void)s, (void)d; return 1; }
+static void f_bufup(gfx_buffer b, size_t o, size_t s, const void *d) { (void)b, (void)o, (void)s, (void)d; }
+static void f_bufdel(gfx_buffer b) { (void)b; }
+static void f_stream(gfx_buffer_kind k, const void *d, size_t s, size_t a, gfx_buffer *b, size_t *o) { (void)k, (void)d, (void)s, (void)a; *b = 1, *o = 0; }
+static gfx_shader f_shader(gfx_stage st, const char *src) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/p%03d%s.%s", g_dir, ++g_nshader, g_lang ? ".vk" : "", st == GFX_STAGE_VERTEX ? "vert" : "frag");
+    FILE *f = fopen(path, "w");
+    if (f) fputs(src, f), fclose(f);
+    return (gfx_shader)g_nshader;
+}
+static void f_shdel(gfx_shader s) { (void)s; }
+static gfx_pipeline f_pipe(const gfx_pipeline_desc *d) { (void)d; return 1; }
+static void f_pipedel(gfx_pipeline p) { (void)p; }
+static void f_targets(gfx_texture c, gfx_texture d) { (void)c, (void)d; }
+static void f_vp(int x, int y, int w, int h, float a, float b) { (void)x, (void)y, (void)w, (void)h, (void)a, (void)b; }
+static void f_sc(int on, int x, int y, int w, int h) { (void)on, (void)x, (void)y, (void)w, (void)h; }
+static void f_bc(const float c[4]) { (void)c; }
+static void f_setpipe(gfx_pipeline p) { (void)p; }
+static void f_consts(gfx_stage st, const float *v, int n, uint32_t ver) { (void)st, (void)v, (void)n, (void)ver; }
+static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) { (void)s, (void)t, (void)sm; }
+static void f_draw(const gfx_draw_desc *d) { (void)d; }
+static void f_clear(unsigned f, const float c[4], float z, unsigned s, int x, int y, int w, int h) { (void)f, (void)c, (void)z, (void)s, (void)x, (void)y, (void)w, (void)h; }
+static void f_blit(gfx_texture a, const int *b, gfx_texture c, const int *d, int l) { (void)a, (void)b, (void)c, (void)d, (void)l; }
+static void f_present(gfx_texture t, int w, int h, int v) { (void)t, (void)w, (void)h, (void)v; }
+static void f_leave(int w) { (void)w; }
+static const char *f_err(void) { return ""; }
+const gfx_backend gfx_gles = {
+    f_open, f_caps, f_window, f_size, f_tex, f_upload, f_read, f_destroy, f_buf, f_bufup, f_bufdel, f_stream,
+    f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
+    f_present, f_leave, f_err,
+};
+
+static d3d9_vshader *shader(const char *path, int id) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "no %s\n", path); exit(1); }
+    static uint32_t buf[8][4096];
+    static int nb;
+    size_t n = fread(buf[nb], 1, sizeof buf[nb], f);
+    fclose(f);
+    (void)n;
+    d3d9_vshader *v = calloc(1, sizeof *v);
+    v->tokens = buf[nb++], v->id = id;
+    if (d3d9_sm_glsl(v->tokens, &v->info, &v->globals, &v->glsl) != 0) { fprintf(stderr, "%s: %s\n", path, v->info.why); exit(1); }
+    return v;
+}
+
+int main(int argc, char **argv) {
+    g_dir = argc > 1 ? argv[1] : ".";
+    const char *cso = argc > 2 ? argv[2] : ".";
+    char p[512];
+    snprintf(p, sizeof p, "%s/vs3_lights.vs_3_0.cso", cso); d3d9_vshader *vs3 = shader(p, 11);
+    snprintf(p, sizeof p, "%s/ps3_flow.ps_3_0.cso", cso); d3d9_vshader *ps3 = shader(p, 12);
+    snprintf(p, sizeof p, "%s/vs2_skin.vs_2_0.cso", cso); d3d9_vshader *vs2 = shader(p, 13);
+    snprintf(p, sizeof p, "%s/ps2_blend.ps_2_0.cso", cso); d3d9_vshader *ps2 = shader(p, 14);
+    snprintf(p, sizeof p, "%s/ps3_pred.ps_3_0.cso", cso); d3d9_vshader *ps3b = shader(p, 15);
+    static d3d9_vdecl skin = { 0, 1, 6, { { 0, 0, D3DDECLTYPE_FLOAT4, 0, 0, 0 }, { 0, 16, D3DDECLTYPE_FLOAT4, 0, 1, 0 },
+                                          { 0, 32, D3DDECLTYPE_D3DCOLOR, 0, 2, 0 }, { 0, 36, D3DDECLTYPE_FLOAT2, 0, 5, 0 } } };
+    skin.n = 4;
+    int lang0 = argc > 3 ? atoi(argv[3]) : 0;
+    for (g_lang = lang0; g_lang <= lang0; g_lang++) {
+        memset(&d3d9, 0, sizeof d3d9);
+        static d3d9_surface rt, ds;
+        rt.w = ds.w = 640, rt.h = ds.h = 480, rt.fmt = D3DFMT_X8R8G8B8, ds.fmt = D3DFMT_D24S8, rt.kind = D3D9_SURF_BACK, ds.kind = D3D9_SURF_DEPTH;
+        d3d9.rt = d3d9.back = &rt, d3d9.ds = d3d9.back_ds = &ds;
+        d3d9.vp.w = 640, d3d9.vp.h = 480, d3d9.vp.maxz = 1.0f, d3d9.w = 640, d3d9.h = 480;
+        d3d9.rs[D3DRS_ZENABLE] = 1, d3d9.rs[D3DRS_ZFUNC] = 4, d3d9.rs[D3DRS_COLORWRITEENABLE] = 15;
+        d3d9.tss[0][D3DTSS_COLOROP] = D3DTOP_MODULATE, d3d9.tss[0][D3DTSS_COLORARG1] = D3DTA_TEXTURE, d3d9.tss[0][D3DTSS_COLORARG2] = D3DTA_DIFFUSE;
+        d3d9.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1, d3d9.tss[0][D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        for (int i = 0; i < 16; i++) d3d9.proj[i] = d3d9.view[i] = d3d9.world[i] = i % 5 == 0 ? 1.0f : 0.0f;
+        d3d9.proj[11] = 1.0f, d3d9.proj[15] = 0.0f;
+        if (d3d9_draw_open(640, 480, 1) != 0) return 1;
+        static uint8_t verts[64 * 64];
+        d3d9_draw dr = { D3DPT_TRIANGLELIST, 1, 0, verts, 32, NULL, 2, 0, 0, 0, 3 };
+        /* fixed function: transformed + lit + fog; pre-transformed; each with alpha test */
+        d3d9.fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9.rs[D3DRS_LIGHTING] = 1, d3d9.light[0].enabled = 1, d3d9.light[0].type = D3DLIGHT_SPOT;
+        d3d9.rs[D3DRS_FOGENABLE] = 1, d3d9.rs[D3DRS_FOGVERTEXMODE] = D3DFOG_LINEAR;
+        d3d9.rs[D3DRS_ALPHATESTENABLE] = 1, d3d9.rs[D3DRS_ALPHAFUNC] = 5;
+        d3d9_draw_prims(&dr);
+        d3d9.fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (1 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9_draw_prims(&dr);
+        /* fixed-function vertices with a pixel shader of model 2 */
+        d3d9.fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9.ps = ps2;
+        d3d9_draw_prims(&dr);
+        /* model 3 both */
+        d3d9.vs = vs3, d3d9.ps = ps3;
+        d3d9_draw_prims(&dr);
+        d3d9.ps = ps3b;
+        d3d9_draw_prims(&dr);
+        /* model 2 both, a declaration with blend weights */
+        d3d9.fvf = 0, d3d9.decl = &skin, d3d9.vs = vs2, d3d9.ps = ps2;
+        d3d9.rs[D3DRS_FOGENABLE] = 0;
+        d3d9_draw_prims(&dr);
+        /* a vertex shader with the fixed-function pixel stage */
+        d3d9.ps = NULL;
+        d3d9_draw_prims(&dr);
+    }
+    printf("%d shaders written to %s\n", g_nshader, g_dir);
+    return 0;
+}
