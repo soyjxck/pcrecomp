@@ -169,8 +169,8 @@ static void drop(stream *s, int opened) {
     settle(s);
     if (opened) dec_close(s);
     free(s->file);
-    if (s->info) hle_guest_free(s->info);
-    if (s->comment) hle_guest_free(s->comment);
+    if (s->info) hle_heap_free(hle_ptr(s->info));
+    if (s->comment) hle_heap_free(hle_ptr(s->comment));
     memset(s, 0, sizeof *s);
 }
 
@@ -184,9 +184,9 @@ static void ov_open_callbacks_(void) {
 
     size_t size = 0, cap = 1u << 20;
     uint8_t *file = malloc(cap);
-    uint32_t chunk = hle_guest_alloc(65536);
-    if (!file || !chunk) { free(file); if (chunk) hle_guest_free(chunk); RET(GUEST_OV_EREAD, 0); }
-    if (initial && ibytes && ibytes <= cap) memcpy(file, G2H(initial), ibytes), size = ibytes;
+    uint32_t chunk = hle_va(hle_heap_alloc(65536, 1));
+    if (!file || !chunk) { free(file); if (chunk) hle_heap_free(hle_ptr(chunk)); RET(GUEST_OV_EREAD, 0); }
+    if (initial && ibytes && ibytes <= cap) memcpy(file, hle_ptr(initial), ibytes), size = ibytes;
     for (;;) {
         uint32_t args[4] = { chunk, 1, 65536, datasource };      /* size_t read(void *to, size_t size, size_t count, void *datasource) */
         uint32_t got = hle_call_guest(read_fn, 4, args);
@@ -196,15 +196,15 @@ static void ov_open_callbacks_(void) {
             if (!more) { size = 0; break; }
             file = more;
         }
-        memcpy(file + size, G2H(chunk), got), size += got;
+        memcpy(file + size, hle_ptr(chunk), got), size += got;
     }
-    hle_guest_free(chunk);
+    hle_heap_free(hle_ptr(chunk));
 
     s->file = file, s->size = size, s->at = 0;
     if (!size || !dec_open(s)) { drop(s, 0); RET(GUEST_OV_ENOTVORBIS, 0); }
     s->vf = vf, s->datasource = datasource, s->close_fn = close_fn;
     /* vorbis_info: version, channels, rate, three bitrates, a window, private data */
-    s->info = hle_guest_alloc(32);
+    s->info = hle_va(hle_heap_alloc(32, 1));
     if (s->info) MEM32(s->info + 4) = (uint32_t)s->channels, MEM32(s->info + 8) = (uint32_t)s->rate;
     /* vorbis_comment: the strings, their lengths, how many, the vendor */
     const char *vendor = "";
@@ -212,16 +212,16 @@ static void ov_open_callbacks_(void) {
     uint32_t n = count > 0 ? (uint32_t)count : 0;
     size_t text = strlen(vendor) + 1;
     for (uint32_t i = 0; i < n; i++) text += strlen(dec_comment(s, (int)i)) + 1;
-    s->comment = hle_guest_alloc((uint32_t)(16 + 8 * (n + 1) + text));
+    s->comment = hle_va(hle_heap_alloc((uint32_t)(16 + 8 * (n + 1) + text), 1));
     if (s->comment) {
         uint32_t list = s->comment + 16, lens = list + 4 * (n + 1), at = lens + 4 * (n + 1);
         MEM32(s->comment) = list, MEM32(s->comment + 4) = lens, MEM32(s->comment + 8) = n, MEM32(s->comment + 12) = at;
-        strcpy(G2H(at), vendor), at += (uint32_t)strlen(vendor) + 1;
+        strcpy(hle_ptr(at), vendor), at += (uint32_t)strlen(vendor) + 1;
         for (uint32_t i = 0; i < n; i++) {
             const char *c = dec_comment(s, (int)i);
             uint32_t len = (uint32_t)strlen(c);
             MEM32(list + 4 * i) = at, MEM32(lens + 4 * i) = len;
-            memcpy(G2H(at), c, len + 1), at += len + 1;
+            memcpy(hle_ptr(at), c, len + 1), at += len + 1;
         }
     }
     RET(0, 0);
@@ -269,7 +269,7 @@ static void ov_read_(void) {
     settle(s);
     s->busy = 1;
     hle_block_begin();
-    long n = dec_read(s, G2H(to), bytes);
+    long n = dec_read(s, hle_ptr(to), bytes);
     hle_block_end();
     s->busy = 0;
     RET((uint32_t)n, 0);

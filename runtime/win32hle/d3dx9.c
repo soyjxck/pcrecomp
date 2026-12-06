@@ -26,7 +26,7 @@ const win32hle_shim win32hle_d3dx9[] = { { NULL, NULL } };
 #define D3DX_DEFAULT 0xFFFFFFFFu
 
 static inline float AF(int i) { uint32_t u = A32(i); float f; memcpy(&f, &u, 4); return f; }
-static inline const float *FP(int i) { return (const float *)G2H(A32(i)); }
+static inline const float *FP(int i) { return (const float *)hle_ptr(A32(i)); }
 static void once(const char *what) {
     static const char *said[32];
     static int n;
@@ -107,11 +107,11 @@ static float v_dot(const float *a, const float *b) { return a[0] * b[0] + a[1] *
 /* world, view and projection as one, any of them left out */
 static void wvp_of(float *m, uint32_t proj, uint32_t view, uint32_t world) {
     m_identity(m);
-    if (world) m_mul(m, m, G2H(world));
-    if (view) m_mul(m, m, G2H(view));
-    if (proj) m_mul(m, m, G2H(proj));
+    if (world) m_mul(m, m, hle_ptr(world));
+    if (view) m_mul(m, m, hle_ptr(view));
+    if (proj) m_mul(m, m, hle_ptr(proj));
 }
-#define OUT(i) ((float *)G2H(A32(i)))
+#define OUT(i) ((float *)hle_ptr(A32(i)))
 
 static void x_MatrixMultiply(void) { m_mul(OUT(0), FP(1), FP(2)); RET(A32(0), 3); }
 static void x_MatrixTranspose(void) {
@@ -124,7 +124,7 @@ static void x_MatrixTranspose(void) {
 static void x_MatrixInverse(void) {            /* (out, &determinant, m) */
     float det, r[16];
     int ok = m_inverse(r, FP(2), &det);
-    if (A32(1)) memcpy(G2H(A32(1)), &det, 4);
+    if (A32(1)) memcpy(hle_ptr(A32(1)), &det, 4);
     if (!ok) RET(0, 3);
     memcpy(OUT(0), r, 64);
     RET(A32(0), 3);
@@ -228,8 +228,8 @@ static void x_QuaternionSlerp(void) {          /* (out, from, to, how far) */
 static void x_QuaternionToAxisAngle(void) {    /* (q, axis, &angle) */
     const float *q = FP(0);
     float angle = 2.0f * acosf(q[3]);
-    if (A32(1)) memcpy(G2H(A32(1)), q, 12);
-    if (A32(2)) memcpy(G2H(A32(2)), &angle, 4);
+    if (A32(1)) memcpy(hle_ptr(A32(1)), q, 12);
+    if (A32(2)) memcpy(hle_ptr(A32(2)), &angle, 4);
     RETV(3);
 }
 static void x_Vec3Hermite(void) {              /* (out, v1, t1, v2, t2, s) */
@@ -256,7 +256,7 @@ static void x_Vec3Project(void) {              /* (out, v, viewport, projection,
     if (A32(2)) {
         uint32_t vp = A32(2);
         float minz, maxz;
-        memcpy(&minz, G2H(vp + 16), 4), memcpy(&maxz, G2H(vp + 20), 4);
+        memcpy(&minz, hle_ptr(vp + 16), 4), memcpy(&maxz, hle_ptr(vp + 20), 4);
         o[0] = (float)MEM32(vp) + (1.0f + o[0]) * (float)MEM32(vp + 8) / 2.0f;
         o[1] = (float)MEM32(vp + 4) + (1.0f - o[1]) * (float)MEM32(vp + 12) / 2.0f;
         o[2] = minz + o[2] * (maxz - minz);
@@ -272,7 +272,7 @@ static void x_Vec3Unproject(void) {
     if (A32(2)) {
         uint32_t vp = A32(2);
         float minz, maxz;
-        memcpy(&minz, G2H(vp + 16), 4), memcpy(&maxz, G2H(vp + 20), 4);
+        memcpy(&minz, hle_ptr(vp + 16), 4), memcpy(&maxz, hle_ptr(vp + 20), 4);
         o[0] = 2.0f * (o[0] - (float)MEM32(vp)) / (float)MEM32(vp + 8) - 1.0f;
         o[1] = 1.0f - 2.0f * (o[1] - (float)MEM32(vp + 4)) / (float)MEM32(vp + 12);
         o[2] = (o[2] - minz) / (maxz - minz);
@@ -296,13 +296,13 @@ static void x_GetFVFVertexSize(void) { RET(fvf_size(A32(0)), 1); }
 static void x_ComputeBoundingBox(void) {       /* (first position, how many, stride, &lowest, &highest) */
     if (!A32(0) || !A32(3) || !A32(4)) RET(D3DERR_INVALIDCALL, 5);
     float lo[3], hi[3];
-    memcpy(lo, G2H(A32(0)), 12), memcpy(hi, lo, 12);
+    memcpy(lo, hle_ptr(A32(0)), 12), memcpy(hi, lo, 12);
     for (uint32_t i = 1; i < A32(1); i++) {
         float v[3];
-        memcpy(v, G2H(A32(0) + i * A32(2)), 12);
+        memcpy(v, hle_ptr(A32(0) + i * A32(2)), 12);
         for (int k = 0; k < 3; k++) { if (v[k] < lo[k]) lo[k] = v[k]; if (v[k] > hi[k]) hi[k] = v[k]; }
     }
-    memcpy(G2H(A32(3)), lo, 12), memcpy(G2H(A32(4)), hi, 12);
+    memcpy(hle_ptr(A32(3)), lo, 12), memcpy(hle_ptr(A32(4)), hi, 12);
     RET(D3D_OK, 5);
 }
 
@@ -310,7 +310,7 @@ static void x_ComputeBoundingBox(void) {       /* (first position, how many, str
 static uint32_t g_vt_buffer;
 static void xb_Release(void) {
     uint32_t self = A32(0), n = --MEM32(self + 4);
-    if (!n) { hle_guest_free(MEM32(self + 8)); hle_guest_free(self); }
+    if (!n) { hle_heap_free(hle_ptr(MEM32(self + 8))); hle_heap_free(hle_ptr(self)); }
     RET(n, 1);
 }
 static void xb_GetBufferPointer(void) { RET(MEM32(A32(0) + 8), 1); }
@@ -322,9 +322,9 @@ static uint32_t buffer_of(const void *data, size_t n) {
         { "ID3DXBuffer::GetBufferSize", xb_GetBufferSize }, { NULL, NULL },
     };
     if (!g_vt_buffer) g_vt_buffer = hle_com_vtable(m);
-    uint32_t o = hle_com_new(g_vt_buffer, 16), bytes = hle_guest_alloc((uint32_t)(n ? n : 1));
+    uint32_t o = hle_com_new(g_vt_buffer, 16), bytes = hle_va(hle_heap_alloc((uint32_t)(n ? n : 1), 1));
     if (!o || !bytes) return 0;
-    memcpy(G2H(bytes), data, n);
+    memcpy(hle_ptr(bytes), data, n);
     MEM32(o + 8) = bytes, MEM32(o + 12) = (uint32_t)n;
     return o;
 }
@@ -337,7 +337,7 @@ static void x_AssembleShader(void) {           /* (source, length, defines, incl
     if (A32(5)) MEM32(A32(5)) = 0;
     if (A32(6)) MEM32(A32(6)) = 0;
     if (!A32(0) || !A32(5)) RET(D3DERR_INVALIDCALL, 7);
-    if (d3d9_vs_assemble(G2H(A32(0)), A32(1), &tokens, &count, &error) != 0) {
+    if (d3d9_vs_assemble(hle_ptr(A32(0)), A32(1), &tokens, &count, &error) != 0) {
         fprintf(stderr, "[d3dx] AssembleShader: %s\n", error ? error : "failed");
         if (A32(6) && error) MEM32(A32(6)) = buffer_of(error, strlen(error) + 1);
         free(error);
@@ -349,7 +349,7 @@ static void x_AssembleShader(void) {           /* (source, length, defines, incl
 }
 static void x_DisassembleShader(void) {        /* (tokens, colour, comments, &listing) */
     if (!A32(0) || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
-    char *text = d3d9_vs_disassemble(G2H(A32(0)));
+    char *text = d3d9_vs_disassemble(hle_ptr(A32(0)));
     if (!text) { MEM32(A32(3)) = 0; RET(D3DXERR_INVALIDDATA, 4); }
     MEM32(A32(3)) = buffer_of(text, strlen(text) + 1);        /* with its ending zero, as D3DX's is */
     free(text);
@@ -503,13 +503,13 @@ static uint32_t texture_from(const uint8_t *data, size_t n, uint32_t w, uint32_t
 /* (device, data, size, width, height, levels, usage, format, pool, filter, mip filter, key, &info, palette, &texture) */
 static void x_CreateTextureFromFileInMemoryEx(void) {
     if (!A32(1)) RET(D3DERR_INVALIDCALL, 15);
-    RET(texture_from(G2H(A32(1)), A32(2), A32(3), A32(4), A32(5), A32(6), A32(7), A32(8), A32(11), A32(12), A32(14)), 15);
+    RET(texture_from(hle_ptr(A32(1)), A32(2), A32(3), A32(4), A32(5), A32(6), A32(7), A32(8), A32(11), A32(12), A32(14)), 15);
 }
 /* (device, file, width, height, levels, usage, format, pool, filter, mip filter, key, &info, palette, &texture) */
 static void x_CreateTextureFromFileExA(void) {
     char path[1024];
     if (A32(13)) MEM32(A32(13)) = 0;
-    if (!A32(1) || !hle_host_path(G2H(A32(1)), path, sizeof path)) RET(D3DXFERR_FILENOTFOUND, 14);
+    if (!A32(1) || !hle_host_path(hle_ptr(A32(1)), path, sizeof path)) RET(D3DXFERR_FILENOTFOUND, 14);
     FILE *f = fopen(path, "rb");
     if (!f) RET(D3DXFERR_FILENOTFOUND, 14);
     fseek(f, 0, SEEK_END);

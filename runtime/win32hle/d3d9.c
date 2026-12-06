@@ -38,7 +38,7 @@ static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_
 static int g_next_id = 1;
 
 /* An object is its vtable, its count, then the host's record of it. */
-#define HOSTP(obj)   (*(void **)G2H((obj) + 8))
+#define HOSTP(obj)   (*(void **)hle_ptr((obj) + 8))
 #define COUNT(obj)   MEM32((obj) + 4)
 static uint32_t object_new(uint32_t vt, void *host) {
     uint32_t o = hle_com_new(vt, 16);
@@ -152,7 +152,7 @@ static d3d9_surface *surface_new(int kind, int w, int h, int fmt, int usage, int
     return s;
 }
 uint32_t d3d9_surface_bits(d3d9_surface *s) {
-    if (!s->bits && s->pitch) s->bits = hle_guest_alloc((uint32_t)s->pitch * (uint32_t)s->h);
+    if (!s->bits && s->pitch) s->bits = hle_va(hle_heap_alloc((uint32_t)s->pitch * (uint32_t)s->h, 1));
     return s->bits;
 }
 static void surface_free(d3d9_surface *s) {
@@ -160,8 +160,8 @@ static void surface_free(d3d9_surface *s) {
     if (d3d9.ds == s) d3d9.ds = NULL;
     d3d9_gl_forget_surface(s);
     d3d9_gl_retire(s->gl_tex, s->gl_rb, s->gl_fbo, 0);
-    if (s->bits) hle_guest_free(s->bits);
-    hle_guest_free(s->self);
+    if (s->bits) hle_heap_free(hle_ptr(s->bits));
+    hle_heap_free(hle_ptr(s->self));
     free(s);
 }
 d3d9_surface *d3d9_surface_of(uint32_t obj) { return obj && MEM32(obj) == g_vt_surf ? HOSTP(obj) : NULL; }
@@ -187,7 +187,7 @@ uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool
     }
     if (!t->self || !t->level[levels - 1]) {
         for (int i = 0; i < levels; i++) if (t->level[i]) surface_free(t->level[i]);
-        if (t->self) hle_guest_free(t->self);
+        if (t->self) hle_heap_free(hle_ptr(t->self));
         free(t);
         return 0;
     }
@@ -198,7 +198,7 @@ static void texture_free(d3d9_texture *t) {
     d3d9_gl_forget_texture(t);
     for (int i = 0; i < t->levels; i++) surface_free(t->level[i]);
     d3d9_gl_retire(t->gl, 0, 0, 0);
-    hle_guest_free(t->self);
+    hle_heap_free(hle_ptr(t->self));
     free(t);
 }
 
@@ -225,7 +225,7 @@ uint8_t *d3d9_surface_read(d3d9_surface *s, int x, int y, int w, int h) {
     if (!s->bits) return px;
     int bpp = d3d9_fmt_bytes(s->fmt);
     for (int r = 0; r < h; r++)
-        d3d9_to_bgra(s->fmt, (uint8_t *)G2H(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp,
+        d3d9_to_bgra(s->fmt, (uint8_t *)hle_ptr(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp,
                      px + (size_t)r * (size_t)w * 4, w);
     return px;
 }
@@ -235,7 +235,7 @@ void d3d9_surface_write(d3d9_surface *s, int x, int y, int w, int h, const uint8
     int bpp = d3d9_fmt_bytes(s->fmt);
     for (int r = 0; r < h; r++)
         d3d9_from_bgra(s->fmt, bgra + (size_t)r * (size_t)w * 4,
-                       (uint8_t *)G2H(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp, w);
+                       (uint8_t *)hle_ptr(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp, w);
     d3d9_surface_touched(s, x, y, w, h);
 }
 /* The guest's pixels have changed in this rectangle: GL's copy is behind
@@ -273,8 +273,8 @@ int d3d9_surface_copy(d3d9_surface *to, int tx, int ty, d3d9_surface *from, int 
     int up = to == from && ty > fy;                 /* within one surface, downwards: the last row first */
     for (int i = 0; i < h; i++) {
         int r = up ? h - 1 - i : i;
-        memmove((uint8_t *)G2H(to->bits) + (size_t)(ty + r) * (size_t)to->pitch + (size_t)tx * (size_t)bpp,
-                (const uint8_t *)G2H(from->bits) + (size_t)(fy + r) * (size_t)from->pitch + (size_t)fx * (size_t)bpp, (size_t)w * (size_t)bpp);
+        memmove((uint8_t *)hle_ptr(to->bits) + (size_t)(ty + r) * (size_t)to->pitch + (size_t)tx * (size_t)bpp,
+                (const uint8_t *)hle_ptr(from->bits) + (size_t)(fy + r) * (size_t)from->pitch + (size_t)fx * (size_t)bpp, (size_t)w * (size_t)bpp);
     }
     d3d9_surface_touched(to, tx, ty, w, h);
     return 1;
@@ -319,7 +319,7 @@ static void s_GetContainer(void) {             /* (this, iid, &out) */
     };
     d3d9_surface *s = HOSTP(A32(0));
     if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    const uint8_t *iid = G2H(A32(1));
+    const uint8_t *iid = hle_ptr(A32(1));
     int any = !memcmp(iid, unknown, 16);
     MEM32(A32(2)) = 0;
     if (s->tex) {
@@ -350,7 +350,7 @@ static uint32_t surface_lock(d3d9_surface *s, uint32_t out, uint32_t rect, uint3
         uint8_t *px = malloc((size_t)s->w * (size_t)s->h * 4);
         if (px && d3d9_gl_read(s, 0, 0, s->w, s->h, px) == 0)
             for (int r = 0; r < s->h; r++)
-                d3d9_from_bgra(s->fmt, px + (size_t)r * (size_t)s->w * 4, (uint8_t *)G2H(s->bits) + (size_t)r * (size_t)s->pitch, s->w);
+                d3d9_from_bgra(s->fmt, px + (size_t)r * (size_t)s->w * 4, (uint8_t *)hle_ptr(s->bits) + (size_t)r * (size_t)s->pitch, s->w);
         free(px);
     }
     uint32_t at = s->bits;
@@ -433,9 +433,9 @@ static uint32_t buffer_new(int is_index, int size, int usage, int fmt_or_fvf, in
     if (!b || size <= 0) { free(b); return 0; }
     b->is_index = is_index, b->size = size, b->usage = usage, b->pool = pool;
     if (is_index) b->fmt = fmt_or_fvf; else b->fvf = fmt_or_fvf, b->fmt = D3DFMT_VERTEXDATA;
-    b->data = hle_guest_alloc((uint32_t)size);
+    b->data = hle_va(hle_heap_alloc((uint32_t)size, 1));
     b->self = b->data ? object_new(is_index ? g_vt_ib : g_vt_vb, b) : 0;
-    if (!b->self) { if (b->data) hle_guest_free(b->data); free(b); return 0; }
+    if (!b->self) { if (b->data) hle_heap_free(hle_ptr(b->data)); free(b); return 0; }
     b->dirty = 1;
     return b->self;
 }
@@ -446,8 +446,8 @@ static void b_Release(void) {
         if (d3d9.vb == b) d3d9.vb = NULL;
         if (d3d9.ib == b) d3d9.ib = NULL;
         d3d9_gl_retire(0, 0, 0, b->gl);
-        hle_guest_free(b->data);
-        hle_guest_free(b->self);
+        hle_heap_free(hle_ptr(b->data));
+        hle_heap_free(hle_ptr(b->self));
         free(b);
     }
     RET(n, 1);
@@ -478,7 +478,7 @@ static void vs_Release(void) {
         d3d9_vshader *v = HOSTP(A32(0));
         if (d3d9.vs == v) d3d9.vs = NULL;
         free(v->tokens), free(v->glsl);
-        hle_guest_free(v->self);
+        hle_heap_free(hle_ptr(v->self));
         free(v);
     }
     RET(n, 1);
@@ -486,7 +486,7 @@ static void vs_Release(void) {
 static void vs_GetFunction(void) {             /* (this, data, &size) */
     d3d9_vshader *v = HOSTP(A32(0));
     uint32_t bytes = (uint32_t)(v->ntokens * 4);
-    if (A32(1)) { if (A32(2) && MEM32(A32(2)) < bytes) RET(D3DERR_INVALIDCALL, 3); memcpy(G2H(A32(1)), v->tokens, bytes); }
+    if (A32(1)) { if (A32(2) && MEM32(A32(2)) < bytes) RET(D3DERR_INVALIDCALL, 3); memcpy(hle_ptr(A32(1)), v->tokens, bytes); }
     if (A32(2)) MEM32(A32(2)) = bytes;
     RET(D3D_OK, 3);
 }
@@ -495,7 +495,7 @@ static void decl_Release(void) {
     if (!n) {
         d3d9_vdecl *d = HOSTP(A32(0));
         if (d3d9.decl == d) d3d9.decl = NULL;
-        hle_guest_free(d->self);
+        hle_heap_free(hle_ptr(d->self));
         free(d);
     }
     RET(n, 1);
@@ -503,7 +503,7 @@ static void decl_Release(void) {
 static void decl_GetDeclaration(void) {        /* (this, elements, &count) */
     d3d9_vdecl *d = HOSTP(A32(0));
     if (A32(1)) {
-        uint8_t *o = G2H(A32(1));
+        uint8_t *o = hle_ptr(A32(1));
         memcpy(o, d->el, 8u * (size_t)d->n);
         memcpy(o + 8 * d->n, "\xFF\x00\x00\x00\x11\x00\x00\x00", 8);     /* D3DDECL_END */
     }
@@ -582,7 +582,7 @@ static uint32_t swap_setup(uint32_t pp) {
 static const uint8_t IID_IUnknown_[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
 static const uint8_t IID_Device9[16] = { 0x96, 0x3B, 0x22, 0xD0, 0x7A, 0xBF, 0xFD, 0x43, 0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB };
 static void dv_QueryInterface(void) {          /* (this, iid, &out) */
-    const uint8_t *iid = G2H(A32(1));
+    const uint8_t *iid = hle_ptr(A32(1));
     if (A32(2)) MEM32(A32(2)) = 0;
     if (!A32(2) || (memcmp(iid, IID_IUnknown_, 16) && memcmp(iid, IID_Device9, 16))) RET(E_NOINTERFACE_, 3);
     MEM32(A32(2)) = A32(0), COUNT(A32(0))++;
@@ -608,7 +608,7 @@ static void caps_write(uint32_t p) {
         { 232, 1 }, { 236, 0x30F }, { 240, 1 }, { 244, 0x03000300 }, { 248, 1 }, { 252, 24 }, { 256, 32 },
         { 260, 4 }, { 284, 0x03030700 }, { 288, 65535 }, { 292, 65535 }, { 296, 4096 }, { 300, 0 },
     };
-    memset(G2H(p), 0, 304);
+    memset(hle_ptr(p), 0, 304);
     for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) MEM32(p + (uint32_t)c[i].at) = c[i].v;
     int max = d3d9.open ? d3d9_gl_max_texture() : 4096;
     MEM32(p + 88) = MEM32(p + 92) = (uint32_t)(max > 4096 ? 4096 : max);
@@ -785,20 +785,20 @@ static float *transform_of(uint32_t which) {
 }
 static void dv_SetTransform(void) {            /* (this, which, &matrix) */
     float *m = transform_of(A32(1));
-    if (m && A32(2)) memcpy(m, G2H(A32(2)), 64);
+    if (m && A32(2)) memcpy(m, hle_ptr(A32(2)), 64);
     else if (!m) once("a transform other than world, view and projection");
     RET(D3D_OK, 3);
 }
 static void dv_GetTransform(void) {
     float *m = transform_of(A32(1)), id[16];
     if (!m) identity(id), m = id;
-    if (A32(2)) memcpy(G2H(A32(2)), m, 64);
+    if (A32(2)) memcpy(hle_ptr(A32(2)), m, 64);
     RET(D3D_OK, 3);
 }
 static void dv_MultiplyTransform(void) {       /* (this, which, &matrix): the given one goes first */
     float *m = transform_of(A32(1)), a[16], r[16];
     if (m && A32(2)) {
-        memcpy(a, G2H(A32(2)), 64);
+        memcpy(a, hle_ptr(A32(2)), 64);
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++)
                 r[i * 4 + j] = a[i * 4] * m[j] + a[i * 4 + 1] * m[4 + j] + a[i * 4 + 2] * m[8 + j] + a[i * 4 + 3] * m[12 + j];
@@ -807,23 +807,23 @@ static void dv_MultiplyTransform(void) {       /* (this, which, &matrix): the gi
     RET(D3D_OK, 3);
 }
 static void dv_SetViewport(void) {
-    if (A32(1)) memcpy(&d3d9.vp, G2H(A32(1)), 24);
+    if (A32(1)) memcpy(&d3d9.vp, hle_ptr(A32(1)), 24);
     if (hle_d3d9_log)
         fprintf(stderr, "[d3d9] viewport: %ux%u at %u,%u, depth %g to %g (under sub_%08X)\n", d3d9.vp.w, d3d9.vp.h, d3d9.vp.x, d3d9.vp.y,
                 (double)d3d9.vp.minz, (double)d3d9.vp.maxz, g_cur_func);
     RET(D3D_OK, 2);
 }
-static void dv_GetViewport(void) { if (A32(1)) memcpy(G2H(A32(1)), &d3d9.vp, 24); RET(D3D_OK, 2); }
-static void dv_SetMaterial(void) { if (A32(1)) memcpy(d3d9.material, G2H(A32(1)), 68); RET(D3D_OK, 2); }
-static void dv_GetMaterial(void) { if (A32(1)) memcpy(G2H(A32(1)), d3d9.material, 68); RET(D3D_OK, 2); }
+static void dv_GetViewport(void) { if (A32(1)) memcpy(hle_ptr(A32(1)), &d3d9.vp, 24); RET(D3D_OK, 2); }
+static void dv_SetMaterial(void) { if (A32(1)) memcpy(d3d9.material, hle_ptr(A32(1)), 68); RET(D3D_OK, 2); }
+static void dv_GetMaterial(void) { if (A32(1)) memcpy(hle_ptr(A32(1)), d3d9.material, 68); RET(D3D_OK, 2); }
 static void dv_SetLight(void) {                /* (this, number, &light) */
     if (A32(1) >= 8) { once("more than eight lights"); RET(D3D_OK, 3); }
-    if (A32(2)) memcpy(&d3d9.light[A32(1)], G2H(A32(2)), 104);
+    if (A32(2)) memcpy(&d3d9.light[A32(1)], hle_ptr(A32(2)), 104);
     RET(D3D_OK, 3);
 }
 static void dv_GetLight(void) {
     if (A32(1) >= 8 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    memcpy(G2H(A32(2)), &d3d9.light[A32(1)], 104);
+    memcpy(hle_ptr(A32(2)), &d3d9.light[A32(1)], 104);
     RET(D3D_OK, 3);
 }
 static void dv_LightEnable(void) { if (A32(1) < 8) d3d9.light[A32(1)].enabled = A32(2) != 0; RET(D3D_OK, 3); }
@@ -885,7 +885,7 @@ static void dv_DrawIndexedPrimitive(void) {    /* (this, kind, base, lowest vert
     RET(D3D_OK, 7);
 }
 static void dv_DrawPrimitiveUP(void) {         /* (this, kind, primitives, vertices, stride) */
-    d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(2), .user_verts = G2H(A32(3)), .user_stride = (int)A32(4) };
+    d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(2), .user_verts = hle_ptr(A32(3)), .user_stride = (int)A32(4) };
     d.num_vertices = prim_vertices(d.prim, d.nprims);
     if (d.nprims > 0 && A32(3)) d3d9_gl_draw(&d);
     d3d9.vb = NULL, d3d9.vb_stride = 0;                                  /* as Direct3D leaves the stream */
@@ -893,8 +893,8 @@ static void dv_DrawPrimitiveUP(void) {         /* (this, kind, primitives, verti
 }
 static void dv_DrawIndexedPrimitiveUP(void) {  /* (this, kind, lowest vertex, vertices, primitives, indices, their format, vertices, stride) */
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(4), .indexed = 1, .min_vertex = (int)A32(2),
-                    .num_vertices = (int)A32(3), .user_index = G2H(A32(5)), .index_bytes = A32(6) == D3DFMT_INDEX32 ? 4 : 2,
-                    .user_verts = G2H(A32(7)), .user_stride = (int)A32(8) };
+                    .num_vertices = (int)A32(3), .user_index = hle_ptr(A32(5)), .index_bytes = A32(6) == D3DFMT_INDEX32 ? 4 : 2,
+                    .user_verts = hle_ptr(A32(7)), .user_stride = (int)A32(8) };
     if (d.nprims > 0 && A32(5) && A32(7)) d3d9_gl_draw(&d);
     d3d9.vb = NULL, d3d9.vb_stride = 0, d3d9.ib = NULL;
     RET(D3D_OK, 9);
@@ -902,7 +902,7 @@ static void dv_DrawIndexedPrimitiveUP(void) {  /* (this, kind, lowest vertex, ve
 static void dv_CreateVertexDeclaration(void) { /* (this, elements, &declaration) */
     if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
     d3d9_vdecl *d = calloc(1, sizeof *d);
-    const uint8_t *e = G2H(A32(1));
+    const uint8_t *e = hle_ptr(A32(1));
     for (; d && d->n < 32 && e[0] != 0xFF; e += 8, d->n++) memcpy(&d->el[d->n], e, 8);
     if (d) d->id = g_next_id++, d->self = object_new(g_vt_decl, d);
     if (!d || !d->self) { free(d); RET(D3DERR_OUTOFVIDEOMEMORY, 3); }
@@ -924,7 +924,7 @@ static void dv_SetFVF(void) { d3d9.fvf = A32(1); if (d3d9.fvf) d3d9.decl = NULL;
 static void dv_GetFVF(void) { if (A32(1)) MEM32(A32(1)) = d3d9.fvf; RET(D3D_OK, 2); }
 static void dv_CreateVertexShader(void) {      /* (this, tokens, &shader) */
     if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    const uint32_t *tok = G2H(A32(1));
+    const uint32_t *tok = hle_ptr(A32(1));
     size_t n = d3d9_vs_tokens(tok);
     d3d9_vshader *v = n ? calloc(1, sizeof *v) : NULL;
     if (!v) RET(D3DERR_INVALIDCALL, 3);
@@ -945,13 +945,13 @@ static void dv_GetVertexShader(void) {
 }
 static void dv_SetVertexShaderConstantF(void) { /* (this, first register, floats, registers) */
     if (A32(1) + A32(3) > 256 || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
-    memcpy(d3d9.vsc[A32(1)], G2H(A32(2)), 16u * (size_t)A32(3));
+    memcpy(d3d9.vsc[A32(1)], hle_ptr(A32(2)), 16u * (size_t)A32(3));
     d3d9.vsc_serial++;
     RET(D3D_OK, 4);
 }
 static void dv_GetVertexShaderConstantF(void) {
     if (A32(1) + A32(3) > 256 || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
-    memcpy(G2H(A32(2)), d3d9.vsc[A32(1)], 16u * (size_t)A32(3));
+    memcpy(hle_ptr(A32(2)), d3d9.vsc[A32(1)], 16u * (size_t)A32(3));
     RET(D3D_OK, 4);
 }
 static void dv_SetStreamSource(void) {         /* (this, stream, buffer, offset, stride) */
@@ -988,10 +988,10 @@ static void d3_GetAdapterCount(void) { RET(1, 1); }
 static void d3_GetAdapterIdentifier(void) {    /* (this, adapter, flags, &identifier) */
     uint32_t p = A32(3);
     if (A32(1) || !p) RET(D3DERR_INVALIDCALL, 4);
-    memset(G2H(p), 0, 1100);
-    strcpy(G2H(p), "win32hle");                                           /* the driver's file */
-    strcpy(G2H(p + 512), "OpenGL ES 3");                                  /* what the card is called */
-    strcpy(G2H(p + 1024), "\\\\.\\DISPLAY1");
+    memset(hle_ptr(p), 0, 1100);
+    strcpy(hle_ptr(p), "win32hle");                                           /* the driver's file */
+    strcpy(hle_ptr(p + 512), "OpenGL ES 3");                                  /* what the card is called */
+    strcpy(hle_ptr(p + 1024), "\\\\.\\DISPLAY1");
     RET(D3D_OK, 4);
 }
 static void d3_GetAdapterModeCount(void) { RET(A32(1) || A32(2) != D3DFMT_X8R8G8B8 ? 0 : N_MODES, 3); }
@@ -1042,7 +1042,7 @@ typedef struct { const char *name; recomp_func_t fn; } method;
  * the run with the method's name, since it cannot know how many arguments to
  * take off the stack. */
 static uint32_t vtable(const char *iface, const method *m, int n) {
-    uint32_t vt = hle_guest_alloc(4u * (uint32_t)n);
+    uint32_t vt = hle_va(hle_heap_alloc(4u * (uint32_t)n, 1));
     for (int i = 0; i < n; i++) {
         size_t len = strlen(iface) + strlen(m[i].name) + 3;
         char *full = malloc(len);

@@ -497,7 +497,7 @@ static uint64_t picture_hash(const uint8_t *p, size_t n) {      /* four lanes, s
 static void level_rows(const d3d9_surface *s, int four, int x, int y, int w, int h, uint8_t *px) {
     int bpp = d3d9_fmt_bytes(s->fmt);
     for (int r = 0; r < h; r++) {
-        const uint8_t *row = (const uint8_t *)G2H(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp;
+        const uint8_t *row = (const uint8_t *)hle_ptr(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp;
         if (four) row_to_rgba4(s->fmt, row, (uint16_t *)px + (size_t)r * (size_t)w, w);
         else row_to_rgba(s->fmt, row, px + (size_t)r * (size_t)w * 4, w);
     }
@@ -507,7 +507,7 @@ static d3d9_picture *picture_find(const d3d9_surface *s, uint64_t hash, int four
     for (int i = 0; i < g_npictures; i++) {
         d3d9_picture *p = &g_pictures[i];
         if (p->hash == hash && p->w == s->w && p->h == s->h && p->fmt == s->fmt && p->pitch == s->pitch && p->four == four &&
-            !memcmp(p->bits, G2H(s->bits), n))
+            !memcmp(p->bits, hle_ptr(s->bits), n))
             return p;
     }
     return NULL;
@@ -536,7 +536,7 @@ static d3d9_picture *picture_make(const d3d9_surface *s, uint64_t hash, int four
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         p->samp = (d3d9_sampling){ -1, -1, -1, -1, 1 };
     }
-    memcpy(p->bits, G2H(s->bits), n);
+    memcpy(p->bits, hle_ptr(s->bits), n);
     p->hash = hash, p->w = s->w, p->h = s->h, p->fmt = s->fmt, p->pitch = s->pitch, p->four = four;
     return p;
 }
@@ -550,7 +550,7 @@ static d3d9_picture *picture_for(d3d9_texture *t) {
         t->picture_misses = 0;
     }
     int four = (hle_d3d9_upload & 1) && four_bits(t->fmt);
-    uint64_t hash = picture_hash(G2H(s->bits), (size_t)s->pitch * (size_t)s->h);
+    uint64_t hash = picture_hash(hle_ptr(s->bits), (size_t)s->pitch * (size_t)s->h);
     d3d9_picture *p = picture_find(s, hash, four);
     if (p) hle_perf.textures_seen++, t->picture_misses = 0;
     else if ((p = picture_make(s, hash, four)) != NULL) t->picture_misses++;
@@ -1414,7 +1414,7 @@ static void draw_one(const d3d9_draw *d) {
     int first;                                 /* the first vertex of this draw, or what an index of 0 means */
     if (streamed) {
         const uint8_t *src = d->user_verts ? d->user_verts + (size_t)(d->indexed ? d->min_vertex : 0) * (size_t)stride
-                                           : (const uint8_t *)G2H(vb->data) + d3d9.vb_offset + (size_t)first_vertex * (size_t)stride;
+                                           : (const uint8_t *)hle_ptr(vb->data) + d3d9.vb_offset + (size_t)first_vertex * (size_t)stride;
         size_t bytes = (size_t)d->num_vertices * (size_t)stride;
         if (!d->user_verts && d3d9.vb_offset + (size_t)(first_vertex + d->num_vertices) * (size_t)stride > (size_t)vb->size) return;
         if (g_cur_vb != g_stream_vb) glBindBuffer(GL_ARRAY_BUFFER, g_stream_vb), g_cur_vb = g_stream_vb;
@@ -1423,7 +1423,7 @@ static void draw_one(const d3d9_draw *d) {
     } else {
         if (!vb->gl) glGenBuffers(1, &vb->gl), vb->dirty = 1;
         if (g_cur_vb != vb->gl) glBindBuffer(GL_ARRAY_BUFFER, vb->gl), g_cur_vb = vb->gl;
-        if (vb->dirty) glBufferData(GL_ARRAY_BUFFER, vb->size, G2H(vb->data), GL_STATIC_DRAW), vb->dirty = 0;
+        if (vb->dirty) glBufferData(GL_ARRAY_BUFFER, vb->size, hle_ptr(vb->data), GL_STATIC_DRAW), vb->dirty = 0;
         abuf = vb->gl;
         if (d->indexed) abase = d3d9.vb_offset + (size_t)d->base * (size_t)stride, first = 0;     /* its indices count from there */
         else abase = d3d9.vb_offset, first = d->first;
@@ -1442,7 +1442,7 @@ static void draw_one(const d3d9_draw *d) {
         /* The indices are sent with the draw too: as 32-bit ones, each moved
          * to where this draw's vertices are in the stream. */
         int bytes = d->user_index ? d->index_bytes : ib->fmt == D3DFMT_INDEX32 ? 4 : 2;
-        const uint8_t *src = d->user_index ? d->user_index : (const uint8_t *)G2H(ib->data) + (size_t)d->first * (size_t)bytes;
+        const uint8_t *src = d->user_index ? d->user_index : (const uint8_t *)hle_ptr(ib->data) + (size_t)d->first * (size_t)bytes;
         uint32_t move = (uint32_t)first - (uint32_t)(streamed ? d->min_vertex : 0);
         if (!d->user_index && (size_t)(d->first + nidx) * (size_t)bytes > (size_t)ib->size) return;
         uint32_t *tmp = (uint32_t *)(void *)scratch((size_t)nidx * 4);
@@ -1456,7 +1456,7 @@ static void draw_one(const d3d9_draw *d) {
         int bytes = ib->fmt == D3DFMT_INDEX32 ? 4 : 2;
         if (!ib->gl) glGenBuffers(1, &ib->gl), ib->dirty = 1;
         if (g_cur_ib != ib->gl) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->gl), g_cur_ib = ib->gl;
-        if (ib->dirty) glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, G2H(ib->data), GL_STATIC_DRAW), ib->dirty = 0;
+        if (ib->dirty) glBufferData(GL_ELEMENT_ARRAY_BUFFER, ib->size, hle_ptr(ib->data), GL_STATIC_DRAW), ib->dirty = 0;
         glDrawElements(mode[d->prim], nidx, bytes == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, (const void *)(uintptr_t)((size_t)d->first * (size_t)bytes));
     }
     PHASE(4);
