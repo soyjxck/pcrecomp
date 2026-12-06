@@ -9,8 +9,9 @@
  *
  * What is here: the fixed-function pipeline with its eight texture stages,
  * vertex shaders of models 1.1 to 3.0 and pixel shaders of models 2.0 to
- * 3.0 (d3d9_sm.c) with their float, integer and bool constants, 2D, cube and
- * volume textures, up to four render targets, the stencil buffer, state
+ * 3.0 (d3d9_sm.c) with their float, integer and bool constants, sixteen
+ * pixel samplers and the four vertex samplers of model 3 (vertex texture
+ * fetch), 2D, cube and volume textures, up to four render targets, the stencil buffer, state
  * blocks, queries (events, timestamps, occlusion), one swap chain. Not yet:
  * cube textures drawn into (each face is a target of its own, and the cube
  * reads as black). A method that is not here stops the run with its name
@@ -146,7 +147,7 @@ uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool
     return d3d9_texture_new_kind(D3D9_TEX_2D, w, h, 1, levels, usage, fmt, pool);
 }
 static void texture_free(d3d9_texture *t) {
-    for (int i = 0; i < 8; i++) if (d3d9.tex[i] == t) d3d9.tex[i] = NULL;
+    for (int i = 0; i < D3D9_SAMPLERS; i++) if (d3d9.tex[i] == t) d3d9.tex[i] = NULL;
     sb_forget(t);
     d3d9_draw_forget_texture(t);
     for (int i = 0; i < 6 * D3D9_MAX_LEVELS; i++) if (t->level[i]) surface_free(t->level[i]);
@@ -590,11 +591,12 @@ static void decl_GetDeclaration(void) {        /* (this, elements, &count) */
 typedef struct {
     uint32_t rs[D3DRS_COUNT / 32];
     uint64_t tss[8];
-    uint32_t ss[8];
+    uint32_t ss[D3D9_SAMPLERS];
     uint32_t vsc[256 / 32], psc[224 / 32];
     uint16_t vsci, vscb, psci, pscb;
     uint16_t transforms;                       /* 1 world, 2 view, 4 projection, 8 << i texture matrix i */
-    uint8_t tex, lights;
+    uint32_t tex;                              /* samplers, a bit each */
+    uint8_t lights;
     uint16_t misc;                             /* SB_* */
 } sb_mask;
 enum { SB_VIEWPORT = 1, SB_SCISSOR = 2, SB_MATERIAL = 4, SB_VERTICES = 8 /* FVF and declaration */, SB_VS = 16, SB_PS = 32,
@@ -622,10 +624,12 @@ static void rec_range16(uint16_t *bits, uint32_t first, uint32_t n) {
 /* The parts of `from` the mask holds, into `to`. */
 static void sb_copy(d3d9_state *to, const d3d9_state *from, const sb_mask *m) {
     for (int i = 0; i < D3DRS_COUNT; i++) if (BIT(m->rs, i)) to->rs[i] = from->rs[i];
-    for (int s = 0; s < 8; s++) {
-        for (int i = 0; i < D3DTSS_COUNT; i++) if (m->tss[s] >> i & 1) to->tss[s][i] = from->tss[s][i];
+    for (int s = 0; s < D3D9_SAMPLERS; s++) {
         for (int i = 0; i < D3DSAMP_COUNT; i++) if (m->ss[s] >> i & 1) to->ss[s][i] = from->ss[s][i];
         if (m->tex >> s & 1) to->tex[s] = from->tex[s];
+    }
+    for (int s = 0; s < 8; s++) {
+        for (int i = 0; i < D3DTSS_COUNT; i++) if (m->tss[s] >> i & 1) to->tss[s][i] = from->tss[s][i];
         if (m->lights >> s & 1) to->light[s] = from->light[s];
         if (m->transforms >> (3 + s) & 1) memcpy(to->texm[s], from->texm[s], 64);
     }
@@ -683,18 +687,17 @@ static void sb_mask_of(sb_mask *m, uint32_t type) {
     memset(m, 0, sizeof *m);
     if (type == 1) {
         memset(m->rs, 0xFF, sizeof m->rs);
-        for (int s = 0; s < 8; s++) m->tss[s] = ~0ull, m->ss[s] = ~0u;
+        for (int s = 0; s < 8; s++) m->tss[s] = ~0ull;
+        for (int s = 0; s < D3D9_SAMPLERS; s++) m->ss[s] = ~0u;
         memset(m->vsc, 0xFF, sizeof m->vsc), memset(m->psc, 0xFF, sizeof m->psc);
         m->vsci = m->vscb = m->psci = m->pscb = 0xFFFF;
-        m->transforms = 0x7FF, m->tex = m->lights = 0xFF, m->misc = 0xFFFF;
+        m->transforms = 0x7FF, m->tex = (1u << D3D9_SAMPLERS) - 1, m->lights = 0xFF, m->misc = 0xFFFF;
         return;
     }
     if (type == 2) {
         for (size_t i = 0; i < sizeof pixel_rs; i++) SETBIT(m->rs, pixel_rs[i]);
-        for (int s = 0; s < 8; s++) {
-            for (size_t i = 0; i < sizeof pixel_tss; i++) m->tss[s] |= 1ull << pixel_tss[i];
-            m->ss[s] = 0x1FFE;                 /* D3DSAMP_ADDRESSU .. ELEMENTINDEX */
-        }
+        for (int s = 0; s < 8; s++) for (size_t i = 0; i < sizeof pixel_tss; i++) m->tss[s] |= 1ull << pixel_tss[i];
+        for (int s = 0; s < D3D9_VERTEX_SAMPLER0; s++) m->ss[s] = 0x1FFE;   /* D3DSAMP_ADDRESSU .. ELEMENTINDEX */
         memset(m->psc, 0xFF, sizeof m->psc), m->psci = m->pscb = 0xFFFF, m->misc = SB_PS;
     } else if (type == 3) {
         for (size_t i = 0; i < sizeof vertex_rs; i++) SETBIT(m->rs, vertex_rs[i]);
@@ -772,10 +775,13 @@ static void state_defaults(int depth) {
     memset(d3d9.tss, 0, sizeof d3d9.tss);
     memset(d3d9.ss, 0, sizeof d3d9.ss);
     for (int i = 0; i < 8; i++) {
-        uint32_t *t = d3d9.tss[i], *s = d3d9.ss[i];
+        uint32_t *t = d3d9.tss[i];
         t[D3DTSS_COLOROP] = i ? D3DTOP_DISABLE : D3DTOP_MODULATE, t[D3DTSS_ALPHAOP] = i ? D3DTOP_DISABLE : D3DTOP_SELECTARG1;
         t[D3DTSS_COLORARG1] = t[D3DTSS_ALPHAARG1] = D3DTA_TEXTURE, t[D3DTSS_COLORARG2] = t[D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
         t[D3DTSS_TEXCOORDINDEX] = (uint32_t)i, t[D3DTSS_COLORARG0] = t[D3DTSS_ALPHAARG0] = t[D3DTSS_RESULTARG] = D3DTA_CURRENT;
+    }
+    for (int i = 0; i < D3D9_SAMPLERS; i++) {
+        uint32_t *s = d3d9.ss[i];
         s[D3DSAMP_ADDRESSU] = s[D3DSAMP_ADDRESSV] = s[D3DSAMP_ADDRESSW] = D3DTADDRESS_WRAP;
         s[D3DSAMP_MAGFILTER] = s[D3DSAMP_MINFILTER] = D3DTEXF_POINT, s[D3DSAMP_MAXANISOTROPY] = 1;
     }
@@ -1147,14 +1153,16 @@ static void dv_GetRenderState(void) {
     RET(D3D_OK, 3);
 }
 static void dv_GetTexture(void) {              /* (this, stage, &texture) */
-    if (A32(1) >= 8 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    d3d9_texture *t = d3d9.tex[A32(1)];
+    int s = d3d9_sampler_slot(A32(1));
+    if (s < 0 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    d3d9_texture *t = d3d9.tex[s];
     MEM32(A32(2)) = t ? t->self : 0;
     if (t) COUNT(t->self)++;
     RET(D3D_OK, 3);
 }
-static void dv_SetTexture(void) {
-    if (A32(1) < 8) { REC(m_->tex |= (uint8_t)(1u << A32(1))); d3d9.tex[A32(1)] = d3d9_texture_of(A32(2)); }
+static void dv_SetTexture(void) {              /* (this, stage: 0..15 or D3DVERTEXTEXTURESAMPLER0..3, texture) */
+    int s = d3d9_sampler_slot(A32(1));
+    if (s >= 0) { REC(m_->tex |= 1u << s); d3d9.tex[s] = d3d9_texture_of(A32(2)); }
     RET(D3D_OK, 3);
 }
 static void dv_GetTextureStageState(void) {    /* (this, stage, which, &value) */
@@ -1167,12 +1175,14 @@ static void dv_SetTextureStageState(void) {
     RET(D3D_OK, 4);
 }
 static void dv_GetSamplerState(void) {
-    if (A32(1) >= 8 || A32(2) >= D3DSAMP_COUNT || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
-    MEM32(A32(3)) = d3d9.ss[A32(1)][A32(2)];
+    int s = d3d9_sampler_slot(A32(1));
+    if (s < 0 || A32(2) >= D3DSAMP_COUNT || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
+    MEM32(A32(3)) = d3d9.ss[s][A32(2)];
     RET(D3D_OK, 4);
 }
 static void dv_SetSamplerState(void) {
-    if (A32(1) < 8 && A32(2) < D3DSAMP_COUNT) { REC(m_->ss[A32(1)] |= 1u << A32(2)); d3d9.ss[A32(1)][A32(2)] = A32(3); }
+    int s = d3d9_sampler_slot(A32(1));
+    if (s >= 0 && A32(2) < D3DSAMP_COUNT) { REC(m_->ss[s] |= 1u << A32(2)); d3d9.ss[s][A32(2)] = A32(3); }
     RET(D3D_OK, 4);
 }
 static void dv_ValidateDevice(void) { if (A32(1)) MEM32(A32(1)) = 1; RET(D3D_OK, 2); }
@@ -1478,7 +1488,7 @@ static void d3_CheckDeviceType(void) { RET(A32(1) || A32(2) != 1 ? D3DERR_NOTAVA
 static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapter format, usage, kind, format) */
     int fmt = (int)A32(6), ok = A32(2) == 1;
     uint32_t use = A32(4);
-    if (use & (0x10000 | 0x40000 | 0x100000)) ok = 0;   /* sRGB reads and writes, vertex textures: not here */
+    if (use & (0x10000 | 0x40000)) ok = 0;              /* sRGB reads and writes: not here (vertex textures: as any texture) */
     if (use & D3DUSAGE_DEPTHSTENCIL)                    /* a depth buffer; as a texture, those that can be read */
         ok = ok && is_depth(fmt) && (A32(5) != D3DRTYPE_TEXTURE || d3d9_depth_texture_fmt(fmt));
     else if (use & D3DUSAGE_RENDERTARGET)                                  /* not into cubes or volumes */

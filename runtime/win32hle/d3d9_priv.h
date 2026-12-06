@@ -47,6 +47,13 @@ static inline int d3d9_depth_texture_fmt(int fmt) {
 }
 static inline int d3d9_depth_compared(int fmt) { return fmt == D3DFMT_D16 || fmt == D3DFMT_D24S8 || fmt == D3DFMT_D24X8 || fmt == D3DFMT_D32; }
 enum { D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2, D3DPOOL_SCRATCH = 3 };
+/* Samplers: 0..15 the pixel stage's (and the fixed-function stages' 0..7),
+ * 16..19 the vertex stage's (D3DVERTEXTEXTURESAMPLER0..3, stages 257..260). */
+#define D3D9_SAMPLERS 20
+#define D3D9_VERTEX_SAMPLER0 16
+static inline int d3d9_sampler_slot(uint32_t stage) {
+    return stage < 16 ? (int)stage : stage >= 257 && stage <= 260 ? (int)(stage - 257 + D3D9_VERTEX_SAMPLER0) : -1;
+}
 enum { D3DUSAGE_RENDERTARGET = 1, D3DUSAGE_DEPTHSTENCIL = 2, D3DUSAGE_WRITEONLY = 8, D3DUSAGE_DYNAMIC = 0x200,
        D3DUSAGE_AUTOGENMIPMAP = 0x400 };
 enum { D3DRTYPE_SURFACE = 1, D3DRTYPE_VOLUME = 2, D3DRTYPE_TEXTURE = 3, D3DRTYPE_VOLUMETEXTURE = 4, D3DRTYPE_CUBETEXTURE = 5,
@@ -180,7 +187,7 @@ typedef struct {
     int w, h;                   /* the back buffer */
     uint32_t window;
     uint32_t rs[D3DRS_COUNT];
-    uint32_t ss[8][D3DSAMP_COUNT];
+    uint32_t ss[D3D9_SAMPLERS][D3DSAMP_COUNT];
     uint32_t tss[8][D3DTSS_COUNT];
     float world[16], view[16], proj[16];
     float texm[8][16];          /* the texture stages' matrices (D3DTS_TEXTURE0 to 7) */
@@ -194,7 +201,7 @@ typedef struct {
     d3d9_vdecl *decl;
     struct { d3d9_buffer *vb; uint32_t offset, stride, freq; } stream[16];   /* SetStreamSource, SetStreamSourceFreq */
     d3d9_buffer *ib;
-    d3d9_texture *tex[8];
+    d3d9_texture *tex[D3D9_SAMPLERS];               /* each sampler's (d3d9_sampler_slot) */
     float vsc[256][4];
     int32_t vsci[16][4];
     uint8_t vscb[16];

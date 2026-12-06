@@ -9,7 +9,7 @@
  *
  * Layout of a program's resources, the same for every pipeline (set 0, pushed
  * per draw): binding 0 the vertex constants (u_vc), 1 the pixel constants
- * (u_pc), 2..9 the textures u_t0..u_t7.
+ * (u_pc), 2..21 the textures u_t0..u_t19.
  *
  * Frames: two in flight. Each has a command buffer, a fence and rings of
  * mapped memory for what draws bring with them (vertices, indices, constants,
@@ -38,7 +38,7 @@
 #include "gfx.h"
 
 #define FRAMES 2
-#define SLOTS 8                                /* texture slots */
+#define SLOTS GFX_TEX_SLOTS                    /* texture slots (layout 0, Direct3D 9's) */
 #define CHECK(call, what) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "%s: VkResult %d", what, (int)r_); return -1; } } while (0)
 
 static char g_error[256];
@@ -941,7 +941,9 @@ static gfx_shader vk_shader_create(gfx_stage stage, const char *src) {
         static const char *const kind[4] = { "sampler2D u_t", "samplerCube u_t", "sampler3D u_t", "sampler2DShadow u_t" };
         for (int k = 0; k < 4; k++)
             for (const char *s = src; (s = strstr(s, kind[k])) != NULL; s += strlen(kind[k])) {
-                int n = s[strlen(kind[k])] - '0';
+                const char *d = s + strlen(kind[k]);
+                int n = -1;
+                if (*d >= '0' && *d <= '9') n = (int)strtol(d, NULL, 10);         /* (u_t10..u_t19: two digits) */
                 if (n >= 0 && n < SLOTS) g_shd[i].slot[n] = (uint8_t)(k + 1);
             }
         out = (gfx_shader)(i + 1);

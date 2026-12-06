@@ -77,7 +77,11 @@ static void f_bc(const float c[4]) { (void)c; }
 static void f_setpipe(gfx_pipeline p) { (void)p; }
 static void f_consts(gfx_stage st, const float *v, int n, uint32_t ver) { (void)st, (void)v, (void)n, (void)ver; }
 static gfx_sampler g_last_smp[8];
-static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) { (void)t; if (s >= 0 && s < 8 && sm) g_last_smp[s] = *sm; }
+static gfx_texture g_last_tex[GFX_TEX_SLOTS];
+static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) {
+    if (s >= 0 && s < GFX_TEX_SLOTS) g_last_tex[s] = t;
+    if (s >= 0 && s < 8 && sm) g_last_smp[s] = *sm;
+}
 static gfx_draw_desc g_last_dd;
 static void f_draw(const gfx_draw_desc *d) { g_last_dd = *d; }
 static void f_clear(unsigned f, const float c[4], float z, unsigned s, int x, int y, int w, int h) { (void)f, (void)c, (void)z, (void)s, (void)x, (void)y, (void)w, (void)h; }
@@ -99,7 +103,7 @@ const gfx_backend gfx_gles = {
 static d3d9_vshader *shader(const char *path, int id) {
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "no %s\n", path); exit(1); }
-    static uint32_t buf[8][4096];
+    static uint32_t buf[16][4096];
     static int nb;
     size_t n = fread(buf[nb], 1, sizeof buf[nb], f);
     fclose(f);
@@ -295,6 +299,9 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/ps3_mrt.ps_3_0.cso", cso); d3d9_vshader *mrt3 = shader(p, 16);
     snprintf(p, sizeof p, "%s/ps3_mrt.ps_2_0.cso", cso); d3d9_vshader *mrt2 = shader(p, 17);
     snprintf(p, sizeof p, "%s/ps3_shadow.ps_3_0.cso", cso); d3d9_vshader *shadow3 = shader(p, 18);
+    snprintf(p, sizeof p, "%s/vs3_vtf.vs_3_0.cso", cso); d3d9_vshader *vtf = shader(p, 19);
+    snprintf(p, sizeof p, "%s/ps3_many.ps_3_0.cso", cso); d3d9_vshader *many = shader(p, 20);
+    int samplers_bad = 0;
     static d3d9_vdecl skin = { 0, 1, 6, { { 0, 0, D3DDECLTYPE_FLOAT4, 0, 0, 0 }, { 0, 16, D3DDECLTYPE_FLOAT4, 0, 1, 0 },
                                           { 0, 32, D3DDECLTYPE_D3DCOLOR, 0, 2, 0 }, { 0, 36, D3DDECLTYPE_FLOAT2, 0, 5, 0 } } };
     skin.n = 4;
@@ -431,8 +438,30 @@ int main(int argc, char **argv) {
             if (g_last_smp[0].compare || td->swizzle[3] != GFX_SWZ_R) printf("shadow: INTZ is not read as it is\n"), shadow_bad = 1;
             d3d9.vs = NULL, d3d9.ps = NULL, d3d9.tex[0] = NULL;
         }
+        /* samplers past the eighth: ps3_many's twelve (ten 2D, a cube on s10, a volume on s11),
+         * and vertex texture fetch: vs3_vtf's two vertex samplers, on slots 16 and 17 */
+        {
+            for (int s = 0; s < 10; s++) d3d9.tex[s] = &t2d;
+            d3d9.tex[10] = &tcube, d3d9.tex[11] = &tvol;
+            d3d9.tex[D3D9_VERTEX_SAMPLER0] = d3d9.tex[D3D9_VERTEX_SAMPLER0 + 1] = &t2d;
+            d3d9.vs = vtf, d3d9.ps = many;
+            int before = g_nshader;
+            memset(g_last_tex, 0, sizeof g_last_tex);
+            d3d9_draw_prims(&dr);
+            if (g_nshader == before) printf("samplers: no program for twelve pixel samplers and vertex textures\n"), samplers_bad = 1;
+            int got = 0;
+            for (int s = 0; s < 12; s++) got += g_last_tex[s] != 0;
+            if (got != 12) printf("samplers: %d of the twelve pixel samplers have a texture\n", got), samplers_bad = 1;
+            if (!g_last_tex[D3D9_VERTEX_SAMPLER0] || !g_last_tex[D3D9_VERTEX_SAMPLER0 + 1] || g_last_tex[D3D9_VERTEX_SAMPLER0 + 2])
+                printf("samplers: the vertex samplers' textures are not on slots 16 and 17\n"), samplers_bad = 1;
+            if (d3d9_sampler_slot(257) != D3D9_VERTEX_SAMPLER0 || d3d9_sampler_slot(15) != 15 || d3d9_sampler_slot(16) != -1)
+                printf("samplers: stages are not mapped to slots as Direct3D numbers them\n"), samplers_bad = 1;
+            d3d9.vs = NULL, d3d9.ps = NULL;
+            memset(d3d9.tex, 0, sizeof d3d9.tex);
+        }
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
     printf("shadow test: %s\n", shadow_bad ? "FAILED" : "ok");
-    return shadow_bad | streams_test() | formats_test();
+    printf("sampler test: %s\n", samplers_bad ? "FAILED" : "ok");
+    return shadow_bad | samplers_bad | streams_test() | formats_test();
 }

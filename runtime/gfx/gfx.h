@@ -191,9 +191,11 @@ typedef struct {
 typedef struct { int n; gfx_resource r[GFX_MAX_RESOURCES]; } gfx_layout_desc;
 /* The shader language a backend takes (gfx_caps.lang). In both GLSL ones the
  * vertex constants are u_vc[], the pixel constants u_pc[] and the textures
- * u_t0..u_t7; in GLSL 4.50 (Vulkan) they are set 0, bindings 0 and 1 (uniform
- * blocks) and 2..9 (combined image samplers), and the varyings have
- * locations. */
+ * u_t0..u_t19 (GFX_TEX_SLOTS: Direct3D 9's sixteen pixel samplers, then its
+ * four vertex samplers); in GLSL 4.50 (Vulkan) they are set 0, bindings 0
+ * and 1 (uniform blocks) and 2..21 (combined image samplers), and the
+ * varyings have locations. */
+#define GFX_TEX_SLOTS 20
 typedef enum { GFX_LANG_GLSL_ES300 = 1, GFX_LANG_GLSL_VK450, GFX_LANG_GLSL_ES320 } gfx_lang;   /* (ES 3.20: Direct3D 10/11's on OpenGL ES) */
 
 typedef enum {              /* a vertex attribute in memory */

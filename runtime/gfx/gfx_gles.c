@@ -281,7 +281,7 @@ static struct {
     int scissor, sx, sy, sw, sh;
     float bcolor[4];
     int pipe;                                  /* index + 1 */
-    struct { gfx_texture t; gfx_sampler s; } tex[8];
+    struct { gfx_texture t; gfx_sampler s; } tex[GFX_TEX_SLOTS];
     float consts[GFX_CONST_STAGES][1024][4];
     int nconsts[GFX_CONST_STAGES];
     uint32_t version[GFX_CONST_STAGES];
@@ -688,7 +688,7 @@ static void gl_texture_destroy(gfx_texture h) {
     if (!t) return;
     forget_fbs(h);
     if (t->rb) retire(0, t->name, 0, 0, 0, 0); else retire(t->name, 0, 0, 0, 0, 0);       /* (a texture view's: its own name) */
-    for (int u = 0; u < 8; u++) if (g_want.tex[u].t == h) g_want.tex[u].t = 0;
+    for (int u = 0; u < GFX_TEX_SLOTS; u++) if (g_want.tex[u].t == h) g_want.tex[u].t = 0;
     for (int c = 0; c < g_want.ncolor; c++) if (g_want.color[c] == h) g_want.color[c] = 0;
     if (g_want.depth == h) g_want.depth = 0;
     memset(t, 0, sizeof *t);
@@ -871,7 +871,7 @@ static int program_for(GLuint vs, GLuint gs, GLuint fs) {      /* (a compute pro
     p->used = 1, p->vs = vs, p->gs = gs, p->fs = fs;
     glUseProgram(p->id), g_cur_prog = p->id;
     char name[8];
-    for (int u = 0; u < 8; u++) {
+    for (int u = 0; u < GFX_TEX_SLOTS; u++) {
         snprintf(name, sizeof name, "u_t%d", u);
         GLint loc = glGetUniformLocation(p->id, name);
         if (loc >= 0) glUniform1i(loc, u);
@@ -930,7 +930,7 @@ static void gl_set_constants(gfx_stage st, const float *v, int n, uint32_t versi
     g_want.nconsts[st] = n, g_want.version[st] = version;
 }
 static void gl_set_texture(int slot, gfx_texture t, const gfx_sampler *s) {
-    if (slot < 0 || slot >= 8) return;
+    if (slot < 0 || slot >= GFX_TEX_SLOTS) return;
     g_want.tex[slot].t = t;
     if (s) g_want.tex[slot].s = *s;
 }
@@ -1391,7 +1391,7 @@ static void gl_draw(const gfx_draw_desc *dd) {
     if (p->d.layout) bind_resources(p->d.layout);
     /* textures first: binding one may disturb nothing else, but a target
      * made for it does (target_storage) */
-    for (int u = 0; !p->d.layout && u < 8; u++) {
+    for (int u = 0; !p->d.layout && u < GFX_TEX_SLOTS; u++) {
         /* Every kind on every unit: the texture where the draw has one, else
          * none, which reads as black (not a texture left there by a draw
          * before, which a shader's other samplers would see). */
