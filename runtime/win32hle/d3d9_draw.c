@@ -578,6 +578,7 @@ typedef struct {
     uint8_t nstages;                                   /* those before the first disabled one */
     uint8_t atest, spec_add;
     uint8_t targets;                                   /* colour targets a pixel shader writes (oC0 to oC3) */
+    uint8_t clip;                                      /* the user clip planes on, a bit each */
     int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
     uint32_t colors;                                   /* shader inputs that are D3DCOLOR, a bit each */
 } prog_key;
@@ -587,6 +588,7 @@ typedef struct {
     int nconst;                                        /* a vertex shader's float constants */
     int vc_ci, vc_cb, nvc;                             /* where its integer and bool constants are in u_vc, and its size */
     int npc, pc_fog, pc_aref, pc_ci, pc_cb;            /* a pixel shader's: float constants, then the rest, in u_pc */
+    int vc_clip;                                       /* where a vertex shader's clip planes are in u_vc */
 } prog;
 static prog g_prog[512];
 static int g_nprog;
@@ -597,17 +599,18 @@ enum { VC_VIEW = 0, VC_FOG, VC_WVP, VC_WV = VC_WVP + 4, VC_MAT = VC_WV + 4, VC_A
        VC_LDIF = VC_LDIR + 4, VC_LAMB = VC_LDIF + 4, VC_LATT = VC_LAMB + 4, VC_LSPOT = VC_LATT + 4, VC_LIT = VC_LSPOT + 4 };
 #define VC_RHW   2          /* view, fog */
 #define VC_UNLIT VC_MAT     /* and the two matrices */
-#define VC_FFP_MAX (VC_LIT + 32)   /* and after all of those, the stages' texture matrices when one is used */
+#define VC_FFP_MAX (VC_LIT + 32 + 6)   /* and after all of those, the stages' texture matrices when one is used, then the clip planes */
 /* A vertex shader's: its own constants first, then view and fog. The pixel
  * constants (u_pc): the texture factor, the fog colour, the alpha reference,
  * each stage's constant (D3DTSS_CONSTANT). */
 enum { PC_TFACTOR = 0, PC_FOGCOLOR, PC_AREF, PC_CONST0, PC_COUNT = PC_CONST0 + 8 };
 /* where a fixed-function program's texture matrices start in u_vc (4 vec4s a stage), and its block's size */
 static int ffp_vc_base(const prog_key *k) { return k->mode == MODE_RHW ? VC_RHW : k->lighting ? VC_LIT : VC_UNLIT; }
-static int ffp_vc_size(const prog_key *k) {
+static int ffp_vc_clip(const prog_key *k) {         /* where its clip planes are */
     for (int i = 0; i < 8; i++) if (k->st[i].xform & 7) return ffp_vc_base(k) + 32;
     return ffp_vc_base(k);
 }
+static int ffp_vc_size(const prog_key *k) { return ffp_vc_clip(k) + (k->clip ? 6 : 0); }
 
 typedef struct { char *s; size_t n, cap; } sbuf;
 static void sb(sbuf *b, const char *fmt, ...) {
@@ -701,15 +704,19 @@ static void stage_op(sbuf *b, const char *dst, int op, int a0, int a1, int a2, i
 static int vk_lang(void) { return g_caps.lang == GFX_LANG_GLSL_VK450; }
 
 /* What passes from the vertex stage to the pixel stage, a bit each: the two
- * colours, eight texture coordinates, the fog factor, and eight more for what
- * a model 3 shader names otherwise (normals, tangents, binormals, positions
- * past the first). A program declares only those its pixel stage reads; in
- * Vulkan each has the location of its number, so the two stages agree. */
-enum { VARY_D0 = 0, VARY_D1 = 1, VARY_T0 = 2, VARY_FOG = 10, VARY_X0 = 11, VARY_COUNT = 19 };
+ * colours, eight texture coordinates, the fog factor, eight more for what a
+ * model 3 shader names otherwise (normals, tangents, binormals, positions
+ * past the first), and the distances to the user clip planes (OpenGL ES 3.0
+ * has no gl_ClipDistance: a pixel on the wrong side of one is discarded).
+ * A program declares only those its pixel stage reads; in Vulkan each has
+ * the location of its number, so the two stages agree. */
+enum { VARY_D0 = 0, VARY_D1 = 1, VARY_T0 = 2, VARY_FOG = 10, VARY_X0 = 11, VARY_CLIP0 = 19, VARY_CLIP1 = 20, VARY_COUNT = 21 };
 static const char *vary_name(int v, char *buf, size_t cap) {
     if (v == VARY_D0) return "v_d0";
     if (v == VARY_D1) return "v_d1";
     if (v == VARY_FOG) return "v_fog";
+    if (v == VARY_CLIP0) return "v_clip0";
+    if (v == VARY_CLIP1) return "v_clip1";
     if (v >= VARY_T0 && v < VARY_T0 + 8) snprintf(buf, cap, "v_t%d", v - VARY_T0);
     else snprintf(buf, cap, "v_x%d", v - VARY_X0);
     return buf;
@@ -728,9 +735,9 @@ static int vary_of_usage(int usage, int index) {
     return -1;
 }
 static uint32_t varyings_read(const prog_key *k, const d3d9_vshader *ps) {
-    uint32_t v = 0;
+    uint32_t v = (k->clip & 15 ? 1u << VARY_CLIP0 : 0) | (k->clip & 0x30 ? 1u << VARY_CLIP1 : 0);
     if (!ps) {
-        v = 1u << VARY_D0 | 1u << VARY_D1;
+        v |= 1u << VARY_D0 | 1u << VARY_D1;
         for (int i = 0; i < k->nstages; i++) if (k->st[i].kind) v |= 1u << (VARY_T0 + i);
         if (k->fog) v |= 1u << VARY_FOG;
         return v;
@@ -784,6 +791,8 @@ static void sampler_decl(sbuf *b, int slot, int type) {
  * against u_aref, and below model 3 the fog (u_fogcolor, v_fog). */
 static void fragment_end(sbuf *b, const prog_key *k, int fog) {
     static const char *const cmp[] = { "", "false", "a8 < u_aref", "a8 == u_aref", "a8 <= u_aref", "a8 > u_aref", "a8 != u_aref", "a8 >= u_aref", "true" };
+    for (int i = 0; i < 6; i++)                /* the user clip planes: a pixel behind one goes */
+        if (k->clip >> i & 1) sb(b, "  if (v_clip%d.%c < 0.0) discard;\n", i >> 2, "xyzw"[i & 3]);
     if (k->atest) sb(b, "  float a8 = floor(cur.a * 255.0 + 0.5);\n  if (!(%s)) discard;\n", cmp[k->atest]);
     if (fog) sb(b, "  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(v_fog, 0.0, 1.0));\n");
     sb(b, "  o_color = cur;\n}\n");
@@ -892,7 +901,18 @@ static void fog_lines(sbuf *b, const prog_key *k, uint32_t set, const char *own,
 /* The last line: Direct3D's clip-space p, moved half a pixel to where the
  * backend's pixel centres are (u_view.xy: 1 / the viewport's size), then as
  * the backend's clip space wants it. */
-static void tail(sbuf *b) {
+static void tail(sbuf *b, const prog_key *k, int planes) {
+    /* the distances to the user clip planes (u_vc[planes + i], in Direct3D's clip space) */
+    for (int h = 0; h < 2; h++) {
+        if (!(k->clip >> (4 * h) & 15)) continue;
+        sb(b, "  v_clip%d = vec4(", h);
+        for (int j = 0; j < 4; j++) {
+            int i = 4 * h + j;
+            if (i < 6 && (k->clip >> i & 1)) sb(b, "dot(u_vc[%d], p)%s", planes + i, j < 3 ? ", " : "");
+            else sb(b, "1.0%s", j < 3 ? ", " : "");
+        }
+        sb(b, ");\n");
+    }
     sb(b, "  gl_Position = vec4(p.x + p.w * u_view.x, %s, %s, p.w);\n}\n",
        g_caps.flip_y ? "p.w * u_view.y - p.y" : "p.y - p.w * u_view.y", g_caps.z_minus1 ? "2.0 * p.z - p.w" : "p.z");
 }
@@ -907,8 +927,8 @@ static char *vertex_shader(const prog_key *k, const d3d9_vshader *vs, uint32_t s
     const d3d9_sm_info *in = &vs->info;
     for (int s = 0; s < 16; s++) if (in->sampler[s]) return NULL;          /* vertex texture fetch: not yet */
     int n;
-    p->nvc = block_layout(in, 256, 2, &n, &p->vc_ci, &p->vc_cb);
-    p->nconst = n;
+    p->nvc = block_layout(in, 256, 2 + (k->clip ? 6 : 0), &n, &p->vc_ci, &p->vc_cb);
+    p->nconst = n, p->vc_clip = n + 2;
     sbuf b = { 0 };
     vertex_head(&b, p->nvc, set);
     for (int i = 0; i < 16; i++) if (in->in[i].declared) sb(&b, "layout(location = %d) in vec4 a_v%d;\nvec4 v%d;\n", i, i, i);
@@ -941,9 +961,9 @@ static char *vertex_shader(const prog_key *k, const d3d9_vshader *vs, uint32_t s
     static const char *const ot[8] = { "oT0", "oT1", "oT2", "oT3", "oT4", "oT5", "oT6", "oT7" };
     sb(&b, "  vec4 p = oPos;\n");
     vertex_outputs(&b, set, "clamp(oD0, 0.0, 1.0)", "clamp(oD1, 0.0, 1.0)", ot);
-    if (in->major < 3) for (int s = VARY_X0; s < VARY_COUNT; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
+    if (in->major < 3) for (int s = VARY_X0; s < VARY_X0 + 8; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
     fog_lines(&b, k, set, "oFog.x", "p.w", "p.z / p.w", "p.w");
-    tail(&b);
+    tail(&b, k, p->vc_clip);
     return b.s;
 }
 
@@ -1040,9 +1060,9 @@ static char *vertex_ffp(const prog_key *k, uint32_t set) {
         }
         vertex_outputs(&b, set, "clamp(vec4(col, dsrc.a), 0.0, 1.0)", "vec4(0.0, 0.0, 0.0, 1.0)", t);
     }
-    for (int s = VARY_X0; s < VARY_COUNT; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
+    for (int s = VARY_X0; s < VARY_X0 + 8; s++) if (set >> s & 1) sb(&b, "  v_x%d = vec4(0.0);\n", s - VARY_X0);
     fog_lines(&b, k, set, k->specular && !k->lighting ? "a_d1.w" : "1.0", "p.w", "p.z / p.w", "abs(eye.z)");
-    tail(&b);
+    tail(&b, k, ffp_vc_clip(k));
     return b.s;
 }
 
@@ -1178,6 +1198,37 @@ static void constants(gfx_stage st, const float *v, int n) {
         last_n[st] = n, version[st] = ++g_cversion[st];
     }
     g_gfx->set_constants(st, &last[st][0][0], n, version[st]);
+}
+
+/* Fixed function's user clip planes are in world space: as planes in clip
+ * space, where p_clip = p_world * view * projection, they are the inverse of
+ * view * projection times each (as a column). None if it has no inverse. */
+static int invert4(const float *m, float *r) {
+    float a[4][8];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0f : 0.0f);
+    for (int c = 0; c < 4; c++) {
+        int best = c;
+        for (int i = c + 1; i < 4; i++) if (fabsf(a[i][c]) > fabsf(a[best][c])) best = i;
+        if (fabsf(a[best][c]) < 1e-12f) return 0;
+        if (best != c) for (int j = 0; j < 8; j++) { float t = a[c][j]; a[c][j] = a[best][j], a[best][j] = t; }
+        float d = a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] /= d;
+        for (int i = 0; i < 4; i++) {
+            if (i == c || a[i][c] == 0.0f) continue;
+            float f = a[i][c];
+            for (int j = 0; j < 8; j++) a[i][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r[i * 4 + j] = a[i][4 + j];
+    return 1;
+}
+static void clip_planes(float (*out)[4]) {
+    float vp[16], inv[16];
+    mat_mul(vp, d3d9.view, d3d9.proj);
+    if (!invert4(vp, inv)) { memset(out, 0, 6 * 16); for (int i = 0; i < 6; i++) out[i][3] = 1.0f; return; }    /* nothing clipped */
+    for (int i = 0; i < 6; i++)
+        for (int r = 0; r < 4; r++)
+            out[i][r] = inv[r * 4] * d3d9.clip[i][0] + inv[r * 4 + 1] * d3d9.clip[i][1] + inv[r * 4 + 2] * d3d9.clip[i][2] + inv[r * 4 + 3] * d3d9.clip[i][3];
 }
 
 /* A shader's integer and bool registers, the device's with the shader's own
@@ -1363,6 +1414,7 @@ static void draw_one(const d3d9_draw *d) {
         k.fog_by = (uint8_t)(table ? (perspective ? FOG_BY_W : FOG_BY_Z) : FOG_BY_EYE);
         if (vs && !table) k.fog = FOG_OWN;     /* a vertex shader's fog is the number it writes */
     }
+    if (rs[D3DRS_CLIPPING]) k.clip = (uint8_t)(rs[D3DRS_CLIPPLANEENABLE] & 63);
     k.atest = (uint8_t)(rs[D3DRS_ALPHATESTENABLE] ? (rs[D3DRS_ALPHAFUNC] >= 1 && rs[D3DRS_ALPHAFUNC] <= 7 ? rs[D3DRS_ALPHAFUNC] : 0) : 0);
     k.spec_add = (uint8_t)(rs[D3DRS_SPECULARENABLE] != 0);
     if (vs) {
@@ -1371,6 +1423,7 @@ static void draw_one(const d3d9_draw *d) {
     } else {
         if (!e_pos && !e_post) return;
         k.mode = (uint8_t)(e_post ? MODE_RHW : MODE_FIXED);
+        if (k.mode == MODE_RHW) k.clip = 0;    /* transformed vertices are not clipped */
         k.diffuse = e_d0 != NULL, k.specular = e_d1 != NULL, k.normal = e_n != NULL;
         for (int i = 0; i < 8; i++) if (lay->arr[4 + i]) k.tex |= (uint8_t)(1u << i);
         /* each stage's coordinate the pixel stage reads: a sampling stage's, or a pixel shader's tN */
@@ -1469,17 +1522,21 @@ static void draw_one(const d3d9_draw *d) {
          * bursts: it is made again only when they, the shader, the view or
          * the fog have moved. Constants the shader defines itself win over
          * the device's. */
-        static float c[258 + 32][4];
+        static float c[258 + 6 + 32][4];
         static int32_t made_vs = -1;
         static unsigned made_serial;
-        static float made_view[4], made_fog[4];
+        static float made_view[4], made_fog[4], made_clip[6][4];
+        static uint8_t made_clipon;
         static uint32_t made_version;
         int n = p->nconst;
-        if (made_vs != vs->id || made_serial != d3d9.vsc_serial || memcmp(made_view, view, 16) || memcmp(made_fog, fog, 16)) {
+        if (made_vs != vs->id || made_serial != d3d9.vsc_serial || memcmp(made_view, view, 16) || memcmp(made_fog, fog, 16) ||
+            made_clipon != k.clip || (k.clip && memcmp(made_clip, d3d9.clip, sizeof made_clip))) {
             memcpy(c, d3d9.vsc, (size_t)n * 16);
             for (int i = 0; i < vs->info.ndefs; i++)
                 if (vs->info.def[i].reg >= 0 && vs->info.def[i].reg < n) memcpy(c[vs->info.def[i].reg], vs->info.def[i].v, 16);
             memcpy(c[n], view, 16), memcpy(c[n + 1], fog, 16);
+            if (k.clip) memcpy(c[p->vc_clip], d3d9.clip, sizeof d3d9.clip);      /* a shader's planes are in clip space already */
+            memcpy(made_clip, d3d9.clip, sizeof made_clip), made_clipon = k.clip;
             int_bool_block(c, p->vc_ci, p->vc_cb, d3d9.vsci, d3d9.vscb, &vs->info);
             made_vs = vs->id, made_serial = d3d9.vsc_serial;
             memcpy(made_view, view, 16), memcpy(made_fog, fog, 16);
@@ -1518,9 +1575,13 @@ static void draw_one(const d3d9_draw *d) {
                 n = VC_LIT;
             }
         }
-        if (ffp_vc_size(&k) > n)                /* the stages' texture matrices, a row a vec4 (the vector on the left) */
+        if (ffp_vc_clip(&k) > n)                /* the stages' texture matrices, a row a vec4 (the vector on the left) */
             for (int i = 0; i < 8; i++) memcpy(b[n + 4 * i], d3d9.texm[i], 64);
-        n = ffp_vc_size(&k);
+        n = ffp_vc_clip(&k);
+        if (k.clip) {                           /* the planes, from world space into clip space */
+            clip_planes(b + n);
+            n += 6;
+        }
         constants(GFX_STAGE_VERTEX, &b[0][0], n);
     }
     if (ps) {

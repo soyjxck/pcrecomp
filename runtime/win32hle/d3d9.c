@@ -656,7 +656,7 @@ typedef struct {
     uint16_t misc;                             /* SB_* */
 } sb_mask;
 enum { SB_VIEWPORT = 1, SB_SCISSOR = 2, SB_MATERIAL = 4, SB_VERTICES = 8 /* FVF and declaration */, SB_VS = 16, SB_PS = 32,
-       SB_STREAM = 64, SB_INDICES = 128 };
+       SB_STREAM = 64, SB_INDICES = 128, SB_CLIP = 256 };
 typedef struct d3d9_sblock {
     uint32_t self;
     sb_mask m;
@@ -698,6 +698,7 @@ static void sb_copy(d3d9_state *to, const d3d9_state *from, const sb_mask *m) {
     if (m->misc & SB_PS) to->ps = from->ps;
     if (m->misc & SB_STREAM) memcpy(to->stream, from->stream, sizeof to->stream);
     if (m->misc & SB_INDICES) to->ib = from->ib;
+    if (m->misc & SB_CLIP) memcpy(to->clip, from->clip, sizeof to->clip);
     int vsc = 0, psc = 0;
     for (int i = 0; i < 256; i++) if (BIT(m->vsc, i)) memcpy(to->vsc[i], from->vsc[i], 16), vsc = 1;
     for (int i = 0; i < 224; i++) if (BIT(m->psc, i)) memcpy(to->psc[i], from->psc[i], 16), psc = 1;
@@ -840,6 +841,7 @@ static void state_defaults(int depth) {
     for (int i = 0; i < 8; i++) identity(d3d9.texm[i]);
     memset(d3d9.material, 0, sizeof d3d9.material);
     memset(d3d9.light, 0, sizeof d3d9.light);
+    memset(d3d9.clip, 0, sizeof d3d9.clip);
     memset(d3d9.vsc, 0, sizeof d3d9.vsc);
     memset(d3d9.tex, 0, sizeof d3d9.tex);
     d3d9.fvf = 0, d3d9.vs = NULL, d3d9.ps = NULL, d3d9.decl = NULL, d3d9.ib = NULL;
@@ -1181,7 +1183,17 @@ static void dv_LightEnable(void) {
     RET(D3D_OK, 3);
 }
 static void dv_GetLightEnable(void) { if (A32(1) < 8 && A32(2)) MEM32(A32(2)) = (uint32_t)d3d9.light[A32(1)].enabled; RET(D3D_OK, 3); }
-static void dv_SetClipPlane(void) { once("clip planes"); RET(D3D_OK, 3); }
+static void dv_SetClipPlane(void) {            /* (this, number, plane: a, b, c, d) */
+    if (A32(1) >= 6 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    REC(m_->misc |= SB_CLIP);
+    memcpy(d3d9.clip[A32(1)], hle_ptr(A32(2)), 16);
+    RET(D3D_OK, 3);
+}
+static void dv_GetClipPlane(void) {
+    if (A32(1) >= 6 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    memcpy(hle_ptr(A32(2)), d3d9.clip[A32(1)], 16);
+    RET(D3D_OK, 3);
+}
 static void dv_SetRenderState(void) {
     if (A32(1) < D3DRS_COUNT) { REC(SETBIT(m_->rs, A32(1))); d3d9.rs[A32(1)] = A32(2); }
     RET(D3D_OK, 3);
@@ -1614,7 +1626,7 @@ static void make_vtables(void) {
         { "MultiplyTransform", dv_MultiplyTransform }, { "SetViewport", dv_SetViewport }, { "GetViewport", dv_GetViewport },
         { "SetMaterial", dv_SetMaterial }, { "GetMaterial", dv_GetMaterial }, { "SetLight", dv_SetLight },
         { "GetLight", dv_GetLight }, { "LightEnable", dv_LightEnable }, { "GetLightEnable", dv_GetLightEnable },
-        { "SetClipPlane", dv_SetClipPlane }, { "GetClipPlane", NULL }, { "SetRenderState", dv_SetRenderState },
+        { "SetClipPlane", dv_SetClipPlane }, { "GetClipPlane", dv_GetClipPlane }, { "SetRenderState", dv_SetRenderState },
         { "GetRenderState", dv_GetRenderState }, { "CreateStateBlock", dv_CreateStateBlock }, { "BeginStateBlock", dv_BeginStateBlock },
         { "EndStateBlock", dv_EndStateBlock }, { "SetClipStatus", NULL }, { "GetClipStatus", NULL }, { "GetTexture", dv_GetTexture },
         { "SetTexture", dv_SetTexture }, { "GetTextureStageState", dv_GetTextureStageState },

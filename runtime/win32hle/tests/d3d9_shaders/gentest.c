@@ -304,6 +304,13 @@ int main(int argc, char **argv) {
         d3d9_draw_prims(&dr);
         d3d9.ps = NULL;
         for (int i = 0; i < 8; i++) d3d9.tex[i] = NULL;
+        /* user clip planes 0 and 5: fixed function, and shaders of model 3 */
+        d3d9.rs[D3DRS_CLIPPING] = 1, d3d9.rs[D3DRS_CLIPPLANEENABLE] = 0x21, d3d9.rs[D3DRS_LIGHTING] = 1;
+        for (int i = 0; i < 6; i++) d3d9.clip[i][1] = 1.0f, d3d9.clip[i][3] = -0.5f;
+        d3d9_draw_prims(&dr);
+        d3d9.vs = vs3, d3d9.ps = ps3;
+        d3d9_draw_prims(&dr);
+        d3d9.vs = NULL, d3d9.ps = NULL, d3d9.rs[D3DRS_CLIPPLANEENABLE] = 0;
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
     return streams_test();

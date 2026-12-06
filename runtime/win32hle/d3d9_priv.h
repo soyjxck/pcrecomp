@@ -58,7 +58,7 @@ enum {                          /* D3DRENDERSTATETYPE, those the layer acts on *
     D3DRS_STENCILPASS = 55, D3DRS_STENCILFUNC = 56, D3DRS_STENCILREF = 57, D3DRS_STENCILMASK = 58,
     D3DRS_STENCILWRITEMASK = 59, D3DRS_TEXTUREFACTOR = 60, D3DRS_CLIPPING = 136, D3DRS_LIGHTING = 137,
     D3DRS_AMBIENT = 139, D3DRS_FOGVERTEXMODE = 140, D3DRS_COLORVERTEX = 141, D3DRS_LOCALVIEWER = 142,
-    D3DRS_NORMALIZENORMALS = 143, D3DRS_DIFFUSEMATERIALSOURCE = 145, D3DRS_SPECULARMATERIALSOURCE = 146,
+    D3DRS_NORMALIZENORMALS = 143, D3DRS_CLIPPLANEENABLE = 152, D3DRS_DIFFUSEMATERIALSOURCE = 145, D3DRS_SPECULARMATERIALSOURCE = 146,
     D3DRS_AMBIENTMATERIALSOURCE = 147, D3DRS_EMISSIVEMATERIALSOURCE = 148, D3DRS_POINTSIZE = 154,
     D3DRS_MULTISAMPLEANTIALIAS = 161, D3DRS_COLORWRITEENABLE = 168, D3DRS_BLENDOP = 171,
     D3DRS_SCISSORTESTENABLE = 174, D3DRS_SLOPESCALEDEPTHBIAS = 175, D3DRS_BLENDFACTOR = 193,
@@ -169,6 +169,7 @@ typedef struct {
     uint32_t tss[8][D3DTSS_COUNT];
     float world[16], view[16], proj[16];
     float texm[8][16];          /* the texture stages' matrices (D3DTS_TEXTURE0 to 7) */
+    float clip[6][4];           /* the user clip planes: in world space for fixed function, clip space for shaders */
     struct { uint32_t x, y, w, h; float minz, maxz; } vp;
     int scissor[4];             /* left, top, right, bottom */
     float material[17];         /* D3DMATERIAL9: diffuse, ambient, specular, emissive, power */
