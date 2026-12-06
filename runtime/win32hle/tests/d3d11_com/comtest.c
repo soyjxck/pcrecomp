@@ -285,6 +285,48 @@ int main(int argc, char **argv) {
     VC(ctx, ID3D11DeviceContext, "IASetVertexBuffers", 6, 0, 1, zero, zero, zero);
     VC(sc, IDXGISwapChain, "Present", 3, 0, 0);
     ok("unbound: freed at the present", g_nbufdel == dels + 1);
+
+    /* a deferred context: recorded, then played on the immediate context */
+    ok("CreateDeferredContext", VC(dev, ID3D11Device, "CreateDeferredContext", 3, 0, p) == 0 && MEM32(p));
+    uint32_t dc = MEM32(p);
+    ok("a deferred context's type", VC0(dc, ID3D11DeviceContext, "GetType") == 1);
+    VC(dc, ID3D11DeviceContext, "IASetInputLayout", 2, il);
+    VC(dc, ID3D11DeviceContext, "IASetVertexBuffers", 6, 0, 1, zero, stride, zero);
+    VC(dc, ID3D11DeviceContext, "IASetPrimitiveTopology", 2, 4);
+    VC(dc, ID3D11DeviceContext, "VSSetShader", 4, vs, 0, 0);
+    VC(dc, ID3D11DeviceContext, "PSSetShader", 4, ps, 0, 0);
+    VC(dc, ID3D11DeviceContext, "PSSetConstantBuffers", 4, 2, 1, gcopy(&cb, 4));
+    VC(dc, ID3D11DeviceContext, "PSSetShaderResources", 4, 0, 1, gcopy(&srv, 4));
+    VC(dc, ID3D11DeviceContext, "PSSetSamplers", 4, 0, 1, gcopy(&smp, 4));
+    VC(dc, ID3D11DeviceContext, "OMSetRenderTargets", 4, 1, gcopy(&rtv, 4), 0);
+    VC(dc, ID3D11DeviceContext, "RSSetViewports", 3, 1, gcopy(vp, 24));
+    uint32_t dmapped = gmem(12);
+    ok("Map on a deferred context", VC(dc, ID3D11DeviceContext, "Map", 6, cb, 0, 4, 0, dmapped) == 0 && MEM32(dmapped));
+    float quarter = 0.25f;
+    memcpy(hle_ptr(MEM32(dmapped)), &quarter, 4);
+    VC(dc, ID3D11DeviceContext, "Unmap", 3, cb, 0);
+    int draws = g_ndraw;
+    VC(dc, ID3D11DeviceContext, "Draw", 3, 3, 0);
+    ok("a deferred draw is recorded, not drawn", g_ndraw == draws);
+    ok("the deferred context's own state", (VC(dc, ID3D11DeviceContext, "VSGetShader", 4, p, 0, 0), MEM32(p) == vs));
+    VC0(vs, ID3D11VertexShader, "Release");
+    VC0(ctx, ID3D11DeviceContext, "ClearState");
+    ok("the immediate context's is its own", (VC(ctx, ID3D11DeviceContext, "VSGetShader", 4, p, 0, 0), MEM32(p) == 0));
+    ok("FinishCommandList", VC(dc, ID3D11DeviceContext, "FinishCommandList", 3, 0, p) == 0 && MEM32(p));
+    uint32_t cl = MEM32(p);
+    ok("the deferred state cleared", (VC(dc, ID3D11DeviceContext, "VSGetShader", 4, p, 0, 0), MEM32(p) == 0));
+    VC(ctx, ID3D11DeviceContext, "ExecuteCommandList", 3, cl, 0);
+    ok("the command list's draw, drawn", g_ndraw == draws + 1);
+    uint32_t cmapped = gmem(12);
+    VC(ctx, ID3D11DeviceContext, "Map", 6, cb, 0, 4, 0, cmapped);
+    float got;
+    memcpy(&got, hle_ptr(MEM32(cmapped)), 4);
+    VC(ctx, ID3D11DeviceContext, "Unmap", 3, cb, 0);
+    ok("the deferred Map's bytes in the buffer", got == 0.25f);
+    ok("the immediate state cleared after", (VC(ctx, ID3D11DeviceContext, "VSGetShader", 4, p, 0, 0), MEM32(p) == 0));
+    VC(ctx, ID3D11DeviceContext, "ExecuteCommandList", 3, cl, 0);
+    ok("played again", g_ndraw == draws + 2);
+
     ok("ClearState", (VC0(ctx, ID3D11DeviceContext, "ClearState"), 1));
 
     /* every method of every kind of object */
@@ -293,6 +335,7 @@ int main(int argc, char **argv) {
     SWEEP(ps, ID3D11PixelShader), SWEEP(il, ID3D11InputLayout), SWEEP(smp, ID3D11SamplerState);
     SWEEP(MEM32(b1), ID3D11BlendState), SWEEP(q, ID3D11Query), SWEEP(dxdev, IDXGIDevice1), SWEEP(adapter, IDXGIAdapter1);
     SWEEP(factory, IDXGIFactory1), SWEEP(output, IDXGIOutput), SWEEP(sc, IDXGISwapChain);
+    SWEEP(dc, ID3D11DeviceContext), SWEEP(cl, ID3D11CommandList);
 
     printf("%s   Direct3D 11 and DXGI through their vtables, %d methods swept (%d checks failed)\n", fails ? "FAIL" : "ok", g_swept, fails);
     return fails != 0;

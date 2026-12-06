@@ -10,9 +10,10 @@
  * resources) lives in guest memory, as the guest writes it.
  *
  * Vtables come from the SDK's method order (d3d11_vtables.h); a method not
- * done here says its name once and returns E_NOTIMPL (d3d11_com.h). Not done
- * yet: deferred contexts, class linkage, counters, shared resources, stream
- * output, tessellation, multisampling (one sample is made). A copy from the
+ * done here says its name once and returns E_NOTIMPL (d3d11_com.h). Deferred
+ * contexts record and command lists play back (below). Not done yet: class
+ * linkage, counters, shared resources, stream output, tessellation,
+ * multisampling (one sample is made). A copy from the
  * GPU into a staging resource reads back at once, waiting for the GPU.
  *
  * Built only with HLE_WITH_D3D11 (it needs d3d11_draw.c and a gfx backend).
@@ -166,7 +167,7 @@ void com_GetPrivateData(void) {                /* (this, guid, &size, data) */
 
 /* ---- the records ------------------------------------------------------------------- */
 enum { K_DEVICE = 1, K_CONTEXT, K_BUFFER, K_TEX1D, K_TEX2D, K_TEX3D, K_SRV, K_RTV, K_DSV, K_UAV, K_VS, K_PS, K_GS, K_HS, K_DS,
-       K_CS, K_IL, K_BLEND, K_DEPTH, K_RASTER, K_SAMPLER, K_QUERY, K_PREDICATE };
+       K_CS, K_IL, K_BLEND, K_DEPTH, K_RASTER, K_SAMPLER, K_QUERY, K_PREDICATE, K_DEFCTX = 29, K_CMDLIST };   /* (24..28: dxgi.c's) */
 #define KM(k) (1u << (k))
 #define K_RESOURCES (KM(K_BUFFER) | KM(K_TEX1D) | KM(K_TEX2D) | KM(K_TEX3D))
 #define K_SHADERS (KM(K_VS) | KM(K_PS) | KM(K_GS) | KM(K_HS) | KM(K_DS) | KM(K_CS))
@@ -185,7 +186,9 @@ typedef struct { com_head h; uint32_t type, misc; uint32_t q; int begun; uint64_
 static uint32_t g_vt_dev, g_vt_ctx, g_vt_buf, g_vt_tex[3], g_vt_view[4], g_vt_sh[6], g_vt_il, g_vt_state[4], g_vt_query[2];
 static com_head g_dev_head, g_ctx_head;
 static uint32_t g_dev, g_ctx, g_level, g_flags;
-static d3d11_state g_bound;
+static d3d11_state g_imm;                      /* the immediate context's bound state */
+static d3d11_state *g_ctx_st = &g_imm;         /* the state a context method works on: a deferred context's while it records */
+#define g_bound (*g_ctx_st)
 
 /* ---- the backend ---- */
 static const gfx_backend *g_backend;
@@ -216,8 +219,8 @@ int d3d11_open(void) {
     return 0;
 }
 
-/* ---- what the immediate context holds ---- */
-static int bound(const com_head *h) {
+/* ---- what the contexts hold ---- */
+static int bound_now(const com_head *h) {     /* (in the state g_bound names) */
     for (int s = 0; s < D3D11_STAGES; s++) {
         if (g_bound.sh[s] && &HOST_OF(shader_t, g_bound.sh[s], s)->h == h) return 1;
         for (int i = 0; i < 14; i++) if (g_bound.cb[s][i].b && &HOST_OF(res_t, g_bound.cb[s][i].b, r)->h == h) return 1;
@@ -238,6 +241,8 @@ static int bound(const com_head *h) {
     if (g_bound.ds && &HOST_OF(state_t, g_bound.ds, u.z)->h == h) return 1;
     return 0;
 }
+static int held_by_deferred(const com_head *h);   /* (deferred contexts and command lists, below) */
+static int bound(const com_head *h) { return bound_now(h) || held_by_deferred(h); }
 void d3d11_frame_done(void) { com_free_dead(bound); }
 uint32_t d3d11_device(void) { return g_dev; }
 
@@ -725,7 +730,8 @@ static void any_QueryInterface(void) {         /* (this, iid, &out) */
     if (!out) RET(E_POINTER_, 3);
     const uint8_t *own = NULL, *base = NULL;
     switch (h ? h->kind : 0) {
-    case K_CONTEXT: own = iid_ID3D11DeviceContext; break;
+    case K_CONTEXT: case K_DEFCTX: own = iid_ID3D11DeviceContext; break;
+    case K_CMDLIST: own = iid_ID3D11CommandList; break;
     case K_BUFFER: own = iid_ID3D11Buffer, base = iid_ID3D11Resource; break;
     case K_TEX1D: own = iid_ID3D11Texture1D, base = iid_ID3D11Resource; break;
     case K_TEX2D: own = iid_ID3D11Texture2D, base = iid_ID3D11Resource; break;
@@ -1142,32 +1148,13 @@ static void cx_GetData(void) {                 /* (this, query, data, size, flag
     { "QueryInterface", any_QueryInterface }, { "AddRef", com_AddRef }, { "Release", com_Release }, \
     { "GetDevice", r_GetDevice }, { "GetPrivateData", com_GetPrivateData }, { "SetPrivateData", com_SetPrivateData }, \
     { "SetPrivateDataInterface", com_SetPrivateDataInterface }
-static void make_vtables(void) {
-    static const com_method dev[] = {
-        { "QueryInterface", dv_QueryInterface }, { "AddRef", com_AddRef }, { "Release", dv_Release },
-        { "CreateBuffer", dv_CreateBuffer }, { "CreateTexture1D", dv_CreateTexture1D }, { "CreateTexture2D", dv_CreateTexture2D },
-        { "CreateTexture3D", dv_CreateTexture3D }, { "CreateShaderResourceView", dv_CreateShaderResourceView },
-        { "CreateUnorderedAccessView", dv_CreateUnorderedAccessView }, { "CreateRenderTargetView", dv_CreateRenderTargetView },
-        { "CreateDepthStencilView", dv_CreateDepthStencilView }, { "CreateInputLayout", dv_CreateInputLayout },
-        { "CreateVertexShader", dv_CreateVertexShader }, { "CreateGeometryShader", dv_CreateGeometryShader },
-        { "CreateGeometryShaderWithStreamOutput", dv_CreateGeometryShaderWithStreamOutput },
-        { "CreatePixelShader", dv_CreatePixelShader }, { "CreateHullShader", dv_CreateHullShader },
-        { "CreateDomainShader", dv_CreateDomainShader }, { "CreateComputeShader", dv_CreateComputeShader },
-        { "CreateBlendState", dv_CreateBlendState }, { "CreateDepthStencilState", dv_CreateDepthStencilState },
-        { "CreateRasterizerState", dv_CreateRasterizerState }, { "CreateSamplerState", dv_CreateSamplerState },
-        { "CreateQuery", dv_CreateQuery }, { "CreatePredicate", dv_CreatePredicate },
-        { "CheckFormatSupport", dv_CheckFormatSupport }, { "CheckMultisampleQualityLevels", dv_CheckMultisampleQualityLevels },
-        { "CheckCounterInfo", dv_CheckCounterInfo }, { "CheckFeatureSupport", dv_CheckFeatureSupport },
-        { "GetPrivateData", com_GetPrivateData }, { "SetPrivateData", com_SetPrivateData },
-        { "SetPrivateDataInterface", com_SetPrivateDataInterface }, { "GetFeatureLevel", dv_GetFeatureLevel },
-        { "GetCreationFlags", dv_GetCreationFlags }, { "GetDeviceRemovedReason", dv_GetDeviceRemovedReason },
-        { "GetImmediateContext", dv_GetImmediateContext }, { "SetExceptionMode", dv_SetExceptionMode },
-        { "GetExceptionMode", dv_GetExceptionMode }, { NULL, NULL } };
+/* ---- the immediate context's methods (deferred contexts replay through them) ---- */
 #define STAGE_METHODS(P) { #P "SetConstantBuffers", cx_##P##SetConstantBuffers }, { #P "SetShaderResources", cx_##P##SetShaderResources }, \
         { #P "SetSamplers", cx_##P##SetSamplers }, { #P "SetShader", cx_##P##SetShader }, \
         { #P "GetConstantBuffers", cx_##P##GetConstantBuffers }, { #P "GetShaderResources", cx_##P##GetShaderResources }, \
         { #P "GetSamplers", cx_##P##GetSamplers }, { #P "GetShader", cx_##P##GetShader }
-    static const com_method ctx[] = {
+static void cx_ExecuteCommandList(void);
+static const com_method g_ctx_methods[] = {
         { "QueryInterface", any_QueryInterface }, { "AddRef", com_AddRef }, { "Release", dv_Release },
         { "GetDevice", cx_GetDevice }, { "GetPrivateData", com_GetPrivateData }, { "SetPrivateData", com_SetPrivateData },
         { "SetPrivateDataInterface", com_SetPrivateDataInterface },
@@ -1196,7 +1183,314 @@ static void make_vtables(void) {
         { "OMGetBlendState", cx_OMGetBlendState }, { "OMGetDepthStencilState", cx_OMGetDepthStencilState },
         { "SOGetTargets", cx_SOGetTargets }, { "RSGetState", cx_RSGetState }, { "RSGetViewports", cx_RSGetViewports },
         { "RSGetScissorRects", cx_RSGetScissorRects }, { "ClearState", cx_ClearState }, { "Flush", cx_Flush },
+        { "ExecuteCommandList", cx_ExecuteCommandList },
         { "GetType", cx_GetType }, { "GetContextFlags", cx_GetContextFlags }, { NULL, NULL } };
+
+/* ---- deferred contexts and command lists ---------------------------------------------
+ * A deferred context's calls are recorded: a call's argument words, and the
+ * arrays and structures they point to copied into guest memory the command
+ * list owns. A call that sets state also runs against the deferred context's
+ * own state (so its Get methods answer); draws, copies, clears and updates
+ * are only recorded. ExecuteCommandList plays the calls back through the
+ * immediate context's methods, on a stack of its own, from the state
+ * ClearState leaves (and puts the immediate state back after, if asked). A
+ * dynamic resource mapped on a deferred context gets memory of its own; at
+ * Unmap its bytes are recorded and written into the resource at playback.
+ * What a recorded call names is not freed while the list exists. */
+enum { DC_STATE = 1, DC_ACTION, DC_GET, DC_WRITE };
+typedef struct { uint16_t slot; uint8_t argc, kind; uint32_t a[12]; } dc_call;
+typedef struct { uint8_t *p; uint32_t size; } dc_mem;
+typedef struct { dc_call *calls; int ncalls, ccap; dc_mem *mem; int nmem, mcap; } dc_list;
+typedef struct { com_head h; d3d11_state st; dc_list l; struct { uint32_t res, sub, va, size; } map[16]; int nmap; } defctx_t;
+typedef struct { com_head h; dc_list l; } cmdlist_t;
+static defctx_t *g_defctx[64];
+static int g_ndefctx;
+static cmdlist_t *g_cmdlist[1024];
+static int g_ncmdlist;
+static uint32_t g_vt_defctx, g_vt_cmdlist;
+static recomp_func_t g_ctx_fn[VT_SLOTS(vt_ID3D11DeviceContext)];
+typedef struct { int8_t arg, count; uint16_t size; } dc_copy;   /* count < 0: size bytes; else count arg's words of size */
+typedef struct { const char *name; uint8_t kind; dc_copy copy[3]; } dc_rule;
+static const dc_rule g_dc_rules[] = {
+    { "IASetInputLayout", DC_STATE }, { "IASetVertexBuffers", DC_STATE, { { 3, 2, 4 }, { 4, 2, 4 }, { 5, 2, 4 } } },
+    { "IASetIndexBuffer", DC_STATE }, { "IASetPrimitiveTopology", DC_STATE }, { "OMSetRenderTargets", DC_STATE, { { 2, 1, 4 } } },
+    { "OMSetRenderTargetsAndUnorderedAccessViews", DC_STATE, { { 2, 1, 4 }, { 6, 5, 4 }, { 7, 5, 4 } } },
+    { "OMSetBlendState", DC_STATE, { { 2, -1, 16 } } }, { "OMSetDepthStencilState", DC_STATE },
+    { "SOSetTargets", DC_STATE, { { 2, 1, 4 }, { 3, 1, 4 } } }, { "RSSetState", DC_STATE },
+    { "RSSetViewports", DC_STATE, { { 2, 1, 24 } } }, { "RSSetScissorRects", DC_STATE, { { 2, 1, 16 } } },
+    { "CSSetUnorderedAccessViews", DC_STATE, { { 3, 2, 4 }, { 4, 2, 4 } } }, { "SetPredication", DC_STATE }, { "ClearState", DC_STATE },
+    { "CopySubresourceRegion", DC_ACTION, { { 8, -1, 24 } } }, { "ClearRenderTargetView", DC_ACTION, { { 2, -1, 16 } } },
+    { "ClearUnorderedAccessViewUint", DC_ACTION, { { 2, -1, 16 } } }, { "ClearUnorderedAccessViewFloat", DC_ACTION, { { 2, -1, 16 } } },
+    { "UpdateSubresource", DC_ACTION, { { 3, -1, 24 } } },
+};
+static const dc_rule *dc_rule_of(const char *m, dc_rule *tmp) {
+    for (size_t i = 0; i < sizeof g_dc_rules / sizeof g_dc_rules[0]; i++) if (!strcmp(g_dc_rules[i].name, m)) return &g_dc_rules[i];
+    memset(tmp, 0, sizeof *tmp);
+    size_t n = strlen(m);
+    if (strstr(m, "SetConstantBuffers") || strstr(m, "SetShaderResources") || strstr(m, "SetSamplers"))
+        tmp->kind = DC_STATE, tmp->copy[0] = (dc_copy){ 3, 2, 4 };
+    else if (n > 9 && !strcmp(m + n - 9, "SetShader")) tmp->kind = DC_STATE, tmp->copy[0] = (dc_copy){ 2, 3, 4 };
+    else if (strstr(m, "Get")) tmp->kind = DC_GET;
+    else tmp->kind = DC_ACTION;
+    return tmp;
+}
+static int vt_slot(const com_slot *t, int n, const char *m) {
+    for (int i = 0; i < n; i++) if (!strcmp(t[i].name, m)) return i;
+    return -1;
+}
+static uint32_t dc_keep(dc_list *l, const void *from, uint32_t size) {   /* guest memory of the list's own */
+    if (!size || !from) return 0;
+    if (size > (64u << 20)) size = 64u << 20;
+    uint8_t *p = hle_heap_alloc(size, 0);
+    if (!p) return 0;
+    memcpy(p, from, size);
+    if (l->nmem == l->mcap) l->mcap = l->mcap ? 2 * l->mcap : 64, l->mem = realloc(l->mem, (size_t)l->mcap * sizeof *l->mem);
+    l->mem[l->nmem].p = p, l->mem[l->nmem++].size = size;
+    return hle_va(p);
+}
+static dc_call *dc_add(dc_list *l) {
+    if (l->ncalls == l->ccap) l->ccap = l->ccap ? 2 * l->ccap : 256, l->calls = realloc(l->calls, (size_t)l->ccap * sizeof *l->calls);
+    dc_call *c = &l->calls[l->ncalls++];
+    memset(c, 0, sizeof *c);
+    return c;
+}
+static void dc_list_free(dc_list *l) {
+    for (int i = 0; i < l->nmem; i++) hle_heap_free(l->mem[i].p);
+    free(l->mem), free(l->calls);
+    memset(l, 0, sizeof *l);
+}
+/* An UpdateSubresource's bytes: as many as its box (or subresource) reaches in the source's pitches. */
+static uint32_t update_size(uint32_t res, uint32_t sub, uint32_t box, uint32_t row, uint32_t slice) {
+    res_t *r = res_of(res);
+    if (!r) return 0;
+    if (r->r.dim == D3D11_DIM_BUFFER) return box ? MEM32(box + 12) - MEM32(box) : r->r.size;
+    uint32_t levels = r->r.levels ? r->r.levels : 1, l = sub % levels;
+    const d3d11_fmt *f = d3d11_format(r->r.fmt);
+    uint32_t block = f ? f->block : 1;
+    uint32_t h = box ? MEM32(box + 16) - MEM32(box + 4) : (r->r.h >> l ? r->r.h >> l : 1);
+    uint32_t d = box ? MEM32(box + 20) - MEM32(box + 8) : r->r.dim == D3D11_DIM_TEXTURE3D ? (r->r.depth >> l ? r->r.depth >> l : 1) : 1;
+    uint32_t rows = (h + block - 1) / block;
+    return d > 1 ? d * slice : rows * row;
+}
+/* Every deferred context method but those of its own: recorded, and run against its state when it sets or gets state. */
+static void dc_any(void) {
+    const char *nm = g_cur_import ? strstr(g_cur_import, "::") : NULL;
+    nm = nm ? nm + 2 : "";
+    int slot = vt_slot(vt_ID3D11DeviceContext, VT_SLOTS(vt_ID3D11DeviceContext), nm);
+    int argc = slot >= 0 ? vt_ID3D11DeviceContext[slot].slots : 1;
+    defctx_t *dc = (defctx_t *)com_of(A32(0), KM(K_DEFCTX));
+    if (!dc || slot < 0 || !g_ctx_fn[slot]) RET(E_INVALIDARG_, argc);
+    dc_rule tmp;
+    const dc_rule *r = dc_rule_of(nm, &tmp);
+    if (r->kind != DC_GET) {
+        dc_call *c = dc_add(&dc->l);
+        c->slot = (uint16_t)slot, c->argc = (uint8_t)argc, c->kind = r->kind;
+        for (int i = 1; i < argc && i < 12; i++) c->a[i] = A32(i);
+        for (int k = 0; k < 3; k++) {
+            const dc_copy *cp = &r->copy[k];
+            if (!cp->arg || !c->a[cp->arg]) continue;
+            uint32_t n = cp->count < 0 ? cp->size : (c->a[cp->count] == 0xFFFFFFFFu ? 0 : c->a[cp->count] * cp->size);
+            if (n) c->a[cp->arg] = dc_keep(&dc->l, hle_ptr(c->a[cp->arg]), n);
+        }
+        if (!strcmp(nm, "UpdateSubresource") && c->a[4])        /* its bytes */
+            c->a[4] = dc_keep(&dc->l, hle_ptr(c->a[4]), update_size(c->a[1], c->a[2], A32(3), c->a[5], c->a[6]));
+    }
+    if (r->kind == DC_STATE || r->kind == DC_GET) {          /* the method itself, on the deferred context's state */
+        d3d11_state *was = g_ctx_st;
+        g_ctx_st = &dc->st;
+        g_ctx_fn[slot]();
+        g_ctx_st = was;
+        return;
+    }
+    RET(0, argc);
+}
+static void dc_GetType(void) { RET(1, 1); }                /* D3D11_DEVICE_CONTEXT_DEFERRED */
+static void dc_GetData(void) { RET(0x887A0001u, 5); }       /* DXGI_ERROR_INVALID_CALL: queries are read on the immediate context */
+static void dc_Map(void) {                     /* (this, resource, sub, type, flags, &mapped): memory of the list's own */
+    defctx_t *dc = (defctx_t *)com_of(A32(0), KM(K_DEFCTX));
+    res_t *r = res_of(A32(1));
+    uint32_t m = A32(5);
+    if (m) memset(hle_ptr(m), 0, 12);
+    if (!dc || !r || !r->r.mem || !m || dc->nmap >= 16) RET(E_INVALIDARG_, 6);
+    uint32_t row = r->r.size, slice = r->r.size, size = r->r.size;
+    if (r->r.dim != D3D11_DIM_BUFFER) {
+        sub_layout(&r->r, A32(2), &row, &slice);
+        size = slice * (r->r.dim == D3D11_DIM_TEXTURE3D ? (r->r.depth >> (A32(2) % r->r.levels) ? r->r.depth >> (A32(2) % r->r.levels) : 1) : 1);
+    }
+    uint32_t va = dc_keep(&dc->l, r->r.mem, size);         /* (starting as the resource's CPU copy) */
+    if (!va) RET(E_OUTOFMEMORY_, 6);
+    dc->map[dc->nmap].res = A32(1), dc->map[dc->nmap].sub = A32(2), dc->map[dc->nmap].va = va, dc->map[dc->nmap++].size = size;
+    MEM32(m) = va, MEM32(m + 4) = row, MEM32(m + 8) = slice;
+    RET(S_OK_, 6);
+}
+static void dc_Unmap(void) {                   /* (this, resource, sub): the bytes, recorded */
+    defctx_t *dc = (defctx_t *)com_of(A32(0), KM(K_DEFCTX));
+    for (int i = 0; dc && i < dc->nmap; i++)
+        if (dc->map[i].res == A32(1) && dc->map[i].sub == A32(2)) {
+            dc_call *c = dc_add(&dc->l);
+            c->kind = DC_WRITE, c->argc = 5, c->a[1] = A32(1), c->a[2] = A32(2), c->a[3] = dc->map[i].va, c->a[4] = dc->map[i].size;
+            dc->map[i] = dc->map[--dc->nmap];
+            break;
+        }
+    RET(0, 3);
+}
+static void state_defaults(d3d11_state *st) {
+    memset(st, 0, sizeof *st);
+    st->blend_factor[0] = st->blend_factor[1] = st->blend_factor[2] = st->blend_factor[3] = 1.0f;
+    st->sample_mask = 0xFFFFFFFFu;
+}
+static void cmdlist_free(com_head *h) {
+    cmdlist_t *cl = (cmdlist_t *)h;
+    for (int i = 0; i < g_ncmdlist; i++) if (g_cmdlist[i] == cl) { g_cmdlist[i] = g_cmdlist[--g_ncmdlist]; break; }
+    dc_list_free(&cl->l);
+    free(cl);
+}
+static void dc_FinishCommandList(void) {       /* (this, restore the deferred state, &command list) */
+    defctx_t *dc = (defctx_t *)com_of(A32(0), KM(K_DEFCTX));
+    if (!dc || !A32(2) || g_ncmdlist >= 1024) RET(E_INVALIDARG_, 3);
+    cmdlist_t *cl = calloc(1, sizeof *cl);
+    cl->l = dc->l, memset(&dc->l, 0, sizeof dc->l), dc->nmap = 0;
+    if (!A32(1)) state_defaults(&dc->st);
+    cl->h.free = cmdlist_free;
+    if (!com_new(g_vt_cmdlist, &cl->h, K_CMDLIST)) { dc_list_free(&cl->l); free(cl); RET(E_OUTOFMEMORY_, 3); }
+    g_cmdlist[g_ncmdlist++] = cl;
+    MEM32(A32(2)) = cl->h.self;
+    RET(S_OK_, 3);
+}
+static void defctx_free(com_head *h) {
+    defctx_t *dc = (defctx_t *)h;
+    for (int i = 0; i < g_ndefctx; i++) if (g_defctx[i] == dc) { g_defctx[i] = g_defctx[--g_ndefctx]; break; }
+    dc_list_free(&dc->l);
+    free(dc);
+}
+static void dv_CreateDeferredContext(void) {   /* (this, flags, &context) */
+    if (!A32(2)) RET(E_INVALIDARG_, 3);
+    if (g_ndefctx >= 64) RET(E_OUTOFMEMORY_, 3);
+    defctx_t *dc = calloc(1, sizeof *dc);
+    state_defaults(&dc->st);
+    dc->h.free = defctx_free;
+    if (!com_new(g_vt_defctx, &dc->h, K_DEFCTX)) { free(dc); RET(E_OUTOFMEMORY_, 3); }
+    g_defctx[g_ndefctx++] = dc;
+    MEM32(A32(2)) = dc->h.self;
+    RET(S_OK_, 3);
+}
+/* Playback: each call through the immediate context's method, on a stack of its own. */
+static void play(const dc_list *l) {
+    static uint32_t stack;
+    if (!stack) stack = hle_va(hle_heap_alloc(1u << 16, 1));
+    uint32_t esp = g_esp;
+    for (int i = 0; i < l->ncalls; i++) {
+        const dc_call *c = &l->calls[i];
+        if (c->kind == DC_WRITE) {             /* a deferred Map's bytes into the resource, as an Unmap would send them */
+            res_t *r = res_of(c->a[1]);
+            if (!r || !r->r.mem) continue;
+            uint32_t row = 0, slice = 0, off = r->r.dim == D3D11_DIM_BUFFER ? 0 : sub_layout(&r->r, c->a[2], &row, &slice);
+            memcpy(r->r.mem + off, hle_ptr(c->a[3]), c->a[4]);
+            if (r->r.dim == D3D11_DIM_BUFFER) d3d11d_buffer_mapped(&r->r);
+            else d3d11d_texture_write(&r->r, c->a[2], NULL, r->r.mem + off, row, slice);
+            continue;
+        }
+        if (!g_ctx_fn[c->slot]) continue;
+        g_esp = stack + (1u << 16) - 64;       /* (an ExecuteCommandList in the list reads its arguments before it plays) */
+        for (int k = c->argc - 1; k >= 1; k--) PUSH32(g_esp, c->a[k]);
+        PUSH32(g_esp, g_ctx);
+        PUSH32(g_esp, 0xDEAD0000u);
+        g_ctx_fn[c->slot]();
+    }
+    g_esp = esp;
+}
+static void cx_ExecuteCommandList(void) {      /* (this, command list, restore the immediate state) */
+    cmdlist_t *cl = (cmdlist_t *)com_of(A32(1), KM(K_CMDLIST));
+    int restore = A32(2) != 0;
+    if (!cl) RET(0, 3);
+    d3d11_state *saved = restore ? malloc(sizeof *saved) : NULL;
+    if (saved) *saved = g_imm;
+    d3d11_state *was = g_ctx_st;
+    g_ctx_st = &g_imm;
+    state_defaults(&g_imm);                    /* a command list starts from the state ClearState leaves */
+    play(&cl->l);
+    if (saved) g_imm = *saved, free(saved);
+    else state_defaults(&g_imm);
+    g_ctx_st = was;
+    RET(0, 3);
+}
+/* Deferred contexts' states and the command lists' words name what they hold. */
+static int held_by_deferred(const com_head *h) {
+    for (int i = 0; i < g_ndefctx; i++) {
+        d3d11_state *was = g_ctx_st;
+        g_ctx_st = &g_defctx[i]->st;
+        int b = bound_now(h);
+        g_ctx_st = was;
+        if (b) return 1;
+    }
+    const dc_list *ls[1024 + 64];
+    int n = 0;
+    for (int i = 0; i < g_ncmdlist; i++) ls[n++] = &g_cmdlist[i]->l;
+    for (int i = 0; i < g_ndefctx; i++) ls[n++] = &g_defctx[i]->l;
+    for (int k = 0; k < n; k++) {
+        for (int i = 0; i < ls[k]->ncalls; i++)
+            for (int j = 1; j < 12; j++) if (ls[k]->calls[i].a[j] == h->self) return 1;
+        for (int i = 0; i < ls[k]->nmem; i++)
+            for (uint32_t j = 0; j + 4 <= ls[k]->mem[i].size && j < 4096; j += 4)
+                if (*(const uint32_t *)(const void *)(ls[k]->mem[i].p + j) == h->self) return 1;
+    }
+    return 0;
+}
+static void cl_GetContextFlags(void) { RET(0, 1); }
+static void deferred_vtables(void) {
+    for (const com_method *m = g_ctx_methods; m->name; m++) {
+        int s = vt_slot(vt_ID3D11DeviceContext, VT_SLOTS(vt_ID3D11DeviceContext), m->name);
+        if (s >= 0) g_ctx_fn[s] = m->fn;
+    }
+    static com_method dc[VT_SLOTS(vt_ID3D11DeviceContext) + 1];
+    int n = 0;
+    for (int s = 0; s < VT_SLOTS(vt_ID3D11DeviceContext); s++) {
+        const char *m = vt_ID3D11DeviceContext[s].name;
+        recomp_func_t fn = dc_any;
+        if (!strcmp(m, "QueryInterface")) fn = any_QueryInterface;
+        else if (!strcmp(m, "AddRef")) fn = com_AddRef;
+        else if (!strcmp(m, "Release")) fn = com_Release;
+        else if (!strcmp(m, "GetDevice")) fn = cx_GetDevice;
+        else if (!strcmp(m, "GetPrivateData")) fn = com_GetPrivateData;
+        else if (!strcmp(m, "SetPrivateData")) fn = com_SetPrivateData;
+        else if (!strcmp(m, "SetPrivateDataInterface")) fn = com_SetPrivateDataInterface;
+        else if (!strcmp(m, "GetType")) fn = dc_GetType;
+        else if (!strcmp(m, "GetContextFlags")) fn = cx_GetContextFlags;
+        else if (!strcmp(m, "Flush")) fn = cx_Flush;
+        else if (!strcmp(m, "GetData")) fn = dc_GetData;
+        else if (!strcmp(m, "Map")) fn = dc_Map;
+        else if (!strcmp(m, "Unmap")) fn = dc_Unmap;
+        else if (!strcmp(m, "FinishCommandList")) fn = dc_FinishCommandList;
+        dc[n].name = m, dc[n++].fn = fn;
+    }
+    dc[n].name = NULL;
+    g_vt_defctx = com_vtable("ID3D11DeviceContext(deferred)", vt_ID3D11DeviceContext, VT_SLOTS(vt_ID3D11DeviceContext), dc);
+    static const com_method cl[] = { CHILD_METHODS, { "GetContextFlags", cl_GetContextFlags }, { NULL, NULL } };
+    g_vt_cmdlist = COM_VT(ID3D11CommandList, cl);
+}
+
+static void make_vtables(void) {
+    static const com_method dev[] = {
+        { "QueryInterface", dv_QueryInterface }, { "AddRef", com_AddRef }, { "Release", dv_Release },
+        { "CreateBuffer", dv_CreateBuffer }, { "CreateTexture1D", dv_CreateTexture1D }, { "CreateTexture2D", dv_CreateTexture2D },
+        { "CreateTexture3D", dv_CreateTexture3D }, { "CreateShaderResourceView", dv_CreateShaderResourceView },
+        { "CreateUnorderedAccessView", dv_CreateUnorderedAccessView }, { "CreateRenderTargetView", dv_CreateRenderTargetView },
+        { "CreateDepthStencilView", dv_CreateDepthStencilView }, { "CreateInputLayout", dv_CreateInputLayout },
+        { "CreateVertexShader", dv_CreateVertexShader }, { "CreateGeometryShader", dv_CreateGeometryShader },
+        { "CreateGeometryShaderWithStreamOutput", dv_CreateGeometryShaderWithStreamOutput },
+        { "CreatePixelShader", dv_CreatePixelShader }, { "CreateHullShader", dv_CreateHullShader },
+        { "CreateDomainShader", dv_CreateDomainShader }, { "CreateComputeShader", dv_CreateComputeShader },
+        { "CreateBlendState", dv_CreateBlendState }, { "CreateDepthStencilState", dv_CreateDepthStencilState },
+        { "CreateRasterizerState", dv_CreateRasterizerState }, { "CreateSamplerState", dv_CreateSamplerState },
+        { "CreateQuery", dv_CreateQuery }, { "CreatePredicate", dv_CreatePredicate },
+        { "CheckFormatSupport", dv_CheckFormatSupport }, { "CheckMultisampleQualityLevels", dv_CheckMultisampleQualityLevels },
+        { "CheckCounterInfo", dv_CheckCounterInfo }, { "CheckFeatureSupport", dv_CheckFeatureSupport },
+        { "GetPrivateData", com_GetPrivateData }, { "SetPrivateData", com_SetPrivateData },
+        { "SetPrivateDataInterface", com_SetPrivateDataInterface }, { "GetFeatureLevel", dv_GetFeatureLevel },
+        { "GetCreationFlags", dv_GetCreationFlags }, { "GetDeviceRemovedReason", dv_GetDeviceRemovedReason },
+        { "GetImmediateContext", dv_GetImmediateContext }, { "SetExceptionMode", dv_SetExceptionMode },
+        { "GetExceptionMode", dv_GetExceptionMode }, { "CreateDeferredContext", dv_CreateDeferredContext }, { NULL, NULL } };
+    static const com_method *const ctx = g_ctx_methods;
     static const com_method buf[] = { RES_METHODS(r_GetDesc), { NULL, NULL } };
     static const com_method view[] = { CHILD_METHODS, { "GetResource", v_GetResource }, { "GetDesc", v_GetDesc }, { NULL, NULL } };
     static const com_method child[] = { CHILD_METHODS, { NULL, NULL } };
@@ -1213,6 +1507,7 @@ static void make_vtables(void) {
     g_vt_state[0] = COM_VT(ID3D11BlendState, state), g_vt_state[1] = COM_VT(ID3D11DepthStencilState, state);
     g_vt_state[2] = COM_VT(ID3D11RasterizerState, state), g_vt_state[3] = COM_VT(ID3D11SamplerState, state);
     g_vt_query[0] = COM_VT(ID3D11Query, query), g_vt_query[1] = COM_VT(ID3D11Predicate, query);
+    deferred_vtables();
 }
 
 /* The feature level this backend reaches: 11_0 with compute and storage, else 10_1 or 9_3. */
