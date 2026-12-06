@@ -552,6 +552,15 @@ static gfx_sampler sampler_now(int stage) {
     s.w = wrap[ss[D3DSAMP_ADDRESSW] < 6 ? ss[D3DSAMP_ADDRESSW] : 0];
     s.aniso = (uint8_t)(ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC && ss[D3DSAMP_MAXANISOTROPY] > 1
                         ? (ss[D3DSAMP_MAXANISOTROPY] > 16 ? 16 : ss[D3DSAMP_MAXANISOTROPY]) : 1);
+    /* MAXMIPLEVEL: the largest level it may read (0 the first); MIPMAPLODBIAS a float */
+    if (ss[D3DSAMP_MAXMIPLEVEL]) s.lod_limits = 1, s.min_lod = (float)(ss[D3DSAMP_MAXMIPLEVEL] > 15 ? 15 : ss[D3DSAMP_MAXMIPLEVEL]), s.max_lod = 1000.0f;
+    memcpy(&s.lod_bias, &ss[D3DSAMP_MIPMAPLODBIAS], 4);
+    if (s.lod_bias != s.lod_bias) s.lod_bias = 0.0f;
+    /* the border: the nearest of clear, black and white */
+    uint32_t bc = ss[D3DSAMP_BORDERCOLOR];
+    if (s.u == GFX_WRAP_BORDER || s.v == GFX_WRAP_BORDER || s.w == GFX_WRAP_BORDER)
+        s.border = (uint8_t)((bc >> 24) < 128 ? GFX_BORDER_CLEAR
+                             : ((bc >> 16 & 255) + (bc >> 8 & 255) + (bc & 255)) >= 3 * 128 ? GFX_BORDER_WHITE : GFX_BORDER_BLACK);
     return s;
 }
 
@@ -1629,6 +1638,7 @@ static void draw_one(const d3d9_draw *d) {
     }
     pd.topology = d->prim == D3DPT_POINTLIST ? GFX_TOPO_POINTS : d->prim <= D3DPT_LINESTRIP ? GFX_TOPO_LINES : GFX_TOPO_TRIANGLES;
     pd.cull = rs[D3DRS_CULLMODE] == D3DCULL_CW ? GFX_CULL_CW : rs[D3DRS_CULLMODE] == D3DCULL_CCW ? GFX_CULL_CCW : GFX_CULL_NONE;
+    if (rs[D3DRS_FILLMODE] == 2 && g_caps.wireframe) pd.fill = 1;      /* D3DFILL_WIREFRAME */
     if (rs[D3DRS_ZENABLE] && d3d9.ds) {
         pd.depth_test = 1;
         pd.depth_func = (uint8_t)(rs[D3DRS_ZFUNC] >= 1 && rs[D3DRS_ZFUNC] <= 8 ? rs[D3DRS_ZFUNC] - 1 : GFX_CMP_ALWAYS);
@@ -1652,6 +1662,14 @@ static void draw_one(const d3d9_draw *d) {
         pd.color_fmt[i] = (uint8_t)(tf ? tf : GFX_FMT_RGBA8);           /* the target's own (Vulkan checks the two agree) */
     }
     pd.depth_fmt = (uint8_t)(!d3d9.ds ? GFX_FMT_NONE : depth_format(d3d9.ds->fmt));
+    if (pd.depth_test) {
+        /* DEPTHBIAS is a share of the depth range; ours is in the format's steps
+         * (a float format's: as for 23 bits, as DXVK takes it) */
+        float bias = rs_float(D3DRS_DEPTHBIAS), slope = rs_float(D3DRS_SLOPESCALEDEPTHBIAS);
+        float steps = pd.depth_fmt == GFX_FMT_D16 ? 65536.0f : pd.depth_fmt == GFX_FMT_D24S8 ? 16777216.0f : 8388608.0f;
+        if (bias == bias && bias != 0.0f) pd.depth_bias = bias * steps;
+        if (slope == slope && slope != 0.0f) pd.depth_bias_slope = slope;
+    }
     if (rs[D3DRS_STENCILENABLE] && gfx_format_has_stencil((gfx_format)pd.depth_fmt)) {
         /* Clockwise faces take the stencil states; with two-sided stencil the
          * counter-clockwise ones take the CCW_ states, else the same. */

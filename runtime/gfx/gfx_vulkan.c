@@ -58,6 +58,8 @@ static VkPipelineLayout g_pipe_layout;
 static VkCommandPool g_cmd_pool;
 static VkFormat g_depth24;                     /* D24S8, or what the device has instead */
 static int g_rgba4, g_aniso, g_independent_blend, g_max_targets = 1;
+static int g_wireframe, g_depth_clamp, g_depth_bias_clamp;
+static int g_scaled = 1;                       /* USCALED/SSCALED vertex formats (Direct3D 9's UBYTE4, SHORT2, SHORT4) */
 static int g_queries, g_query_precise;         /* occlusion queries (host query reset), and exact counts */
 static int g_geometry;                         /* geometry shaders */
 static uint32_t g_max_push = 32;               /* descriptors a push set may hold */
@@ -221,9 +223,14 @@ static VkSampler sampler_for(const gfx_sampler *s, int levels) {
     si.addressModeU = wrap[k.u & 3], si.addressModeV = wrap[k.v & 3], si.addressModeW = wrap[k.w & 3];
     si.anisotropyEnable = g_aniso && k.aniso > 1;
     si.maxAnisotropy = k.aniso > 1 ? (float)k.aniso : 1.0f;
-    si.minLod = 0.0f;
-    si.maxLod = k.mip == GFX_MIP_NONE ? 0.25f : VK_LOD_CLAMP_NONE;   /* no mips: the first level only, as GL's MAX_LEVEL */
-    si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    si.minLod = k.lod_limits && k.min_lod > 0.0f ? k.min_lod : 0.0f;
+    si.maxLod = k.mip == GFX_MIP_NONE ? si.minLod + 0.25f : k.lod_limits ? (k.max_lod > si.minLod ? k.max_lod : si.minLod) : VK_LOD_CLAMP_NONE;
+    /* (no mips: the one level from min_lod, as GL's MAX_LEVEL) */
+    float most = g_props.limits.maxSamplerLodBias;
+    si.mipLodBias = k.lod_bias > most ? most : k.lod_bias < -most ? -most : k.lod_bias;
+    static const VkBorderColor border[3] = { VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                             VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE };
+    si.borderColor = border[k.border < 3 ? k.border : 0];
     si.compareEnable = k.compare != 0;
     si.compareOp = (VkCompareOp)(k.compare ? k.compare - 1 : 0);
     VkSampler v = VK_NULL_HANDLE;
@@ -470,7 +477,14 @@ static int vk_open(const gfx_open_desc *d) {
     f2.features.geometryShader = have.geometryShader, g_geometry = have.geometryShader;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     f2.features.fillModeNonSolid = have.fillModeNonSolid;
-    f2.features.independentBlend = have.independentBlend;     /* a write mask for each target */
+    f2.features.independentBlend = have.independentBlend;     /* a write mask and a blend for each target */
+    f2.features.depthClamp = have.depthClamp, g_depth_clamp = have.depthClamp;
+    f2.features.depthBiasClamp = have.depthBiasClamp, g_depth_bias_clamp = have.depthBiasClamp;
+    g_wireframe = have.fillModeNonSolid;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R8G8B8A8_USCALED, &fp);
+    g_scaled = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+    if (!g_scaled) fprintf(stderr, "[vulkan] no scaled vertex formats here: UBYTE4 and SHORT2/4 attributes are read as integers\n");
     const char *dexts[] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfamily, 1, &prio };
@@ -617,6 +631,8 @@ static void vk_caps(gfx_caps *c) {
     c->queries = g_queries, c->query_exact = g_query_precise;
     c->sampled = g_sampled, c->target = g_targets;
     c->geometry = g_geometry, c->compute = c->storage = 1, c->views = 1;
+    c->wireframe = g_wireframe, c->depth_clamp = g_depth_clamp, c->blend_each = g_independent_blend;
+    c->depth_bias_clamp = g_depth_bias_clamp;
     c->uniform_align = (int)g_props.limits.minUniformBufferOffsetAlignment;
     c->lang11 = GFX_LANG_GLSL_VK450;
     /* one set: each stage a range of 64 numbers, its kinds within it */
@@ -1108,9 +1124,17 @@ static void vk_dispatch(gfx_pipeline h, uint32_t x, uint32_t y, uint32_t z) {
 static VkFormat attrib_format(int f) {
     static const VkFormat v[GFX_VF_COUNT] = {
         VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
-        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16B16A16_SSCALED,
         VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8_UNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT,
+        VK_FORMAT_R32_SINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32A32_SINT,
+        VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16A16_UINT,
+        VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16A16_SINT,
     };
+    if (!g_scaled && (f == GFX_VF_UBYTE4 || f == GFX_VF_SHORT2 || f == GFX_VF_SHORT4))
+        return f == GFX_VF_UBYTE4 ? VK_FORMAT_R8G8B8A8_UINT : f == GFX_VF_SHORT2 ? VK_FORMAT_R16G16_SINT : VK_FORMAT_R16G16B16A16_SINT;
     return f >= 0 && f < GFX_VF_COUNT ? v[f] : VK_FORMAT_UNDEFINED;
 }
 static VkBlendFactor blend_factor(int f) {
@@ -1148,7 +1172,11 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, topo[d->topology < 3 ? d->topology : 2], VK_FALSE };
     VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
-    rs.polygonMode = VK_POLYGON_MODE_FILL, rs.lineWidth = 1.0f;
+    rs.polygonMode = d->fill == 1 && g_wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, rs.lineWidth = 1.0f;
+    rs.depthClampEnable = d->depth_clamp && g_depth_clamp;
+    rs.depthBiasEnable = d->depth_bias != 0.0f || d->depth_bias_slope != 0.0f;
+    rs.depthBiasConstantFactor = d->depth_bias, rs.depthBiasSlopeFactor = d->depth_bias_slope;
+    rs.depthBiasClamp = g_depth_bias_clamp ? d->depth_bias_clamp : 0.0f;
     /* Clip-space y is negated, so the guest's clockwise is clockwise here too
      * (Vulkan's front face is counter-clockwise unless told). */
     rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
@@ -1174,10 +1202,15 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     VkFormat cf[GFX_MAX_TARGETS];
     for (int c = 0; c < nt; c++) {
         memset(&cb[c], 0, sizeof cb[c]);
-        cb[c].blendEnable = d->blend;
-        cb[c].srcColorBlendFactor = blend_factor(d->src), cb[c].dstColorBlendFactor = blend_factor(d->dst), cb[c].colorBlendOp = ops[d->op < 5 ? d->op : 0];
-        cb[c].srcAlphaBlendFactor = blend_factor(d->src_a), cb[c].dstAlphaBlendFactor = blend_factor(d->dst_a);
-        cb[c].alphaBlendOp = ops[d->op_a < 5 ? d->op_a : 0];
+        /* target 0's blend, or (blend_each, where every target may have its own) the target's */
+        int own = c && d->blend_each && g_independent_blend;
+        uint8_t on = own ? d->more[c - 1].blend : d->blend, src = own ? d->more[c - 1].src : d->src, dst = own ? d->more[c - 1].dst : d->dst;
+        uint8_t op = own ? d->more[c - 1].op : d->op, src_a = own ? d->more[c - 1].src_a : d->src_a;
+        uint8_t dst_a = own ? d->more[c - 1].dst_a : d->dst_a, op_a = own ? d->more[c - 1].op_a : d->op_a;
+        cb[c].blendEnable = on;
+        cb[c].srcColorBlendFactor = blend_factor(src), cb[c].dstColorBlendFactor = blend_factor(dst), cb[c].colorBlendOp = ops[op < 5 ? op : 0];
+        cb[c].srcAlphaBlendFactor = blend_factor(src_a), cb[c].dstAlphaBlendFactor = blend_factor(dst_a);
+        cb[c].alphaBlendOp = ops[op_a < 5 ? op_a : 0];
         /* R 1, G 2, B 4, A 8: Vulkan's bits; one mask for all without independentBlend */
         cb[c].colorWriteMask = d->write_mask[g_independent_blend ? c : 0] & 15;
         cf[c] = vk_format((gfx_format)(d->color_fmt[c] ? d->color_fmt[c] : GFX_FMT_RGBA8));

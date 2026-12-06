@@ -142,12 +142,19 @@ typedef struct {
 enum { GFX_FILTER_NEAREST = 0, GFX_FILTER_LINEAR = 1 };
 enum { GFX_MIP_NONE = 0, GFX_MIP_NEAREST = 1, GFX_MIP_LINEAR = 2 };
 enum { GFX_WRAP_REPEAT = 0, GFX_WRAP_MIRROR, GFX_WRAP_CLAMP, GFX_WRAP_BORDER };
+/* GFX_WRAP_BORDER's colour (the three every API has without an extension). */
+enum { GFX_BORDER_CLEAR = 0, GFX_BORDER_BLACK, GFX_BORDER_WHITE };
 typedef struct {
     uint8_t min, mag, mip;  /* GFX_FILTER_*, GFX_FILTER_*, GFX_MIP_* */
     uint8_t u, v;           /* GFX_WRAP_* */
     uint8_t aniso;          /* 1: off */
     uint8_t w;              /* GFX_WRAP_*: the third coordinate (cube and 3D) */
     uint8_t compare;        /* 0; else 1 + GFX_CMP_*: a depth texture's value compared with the lookup's reference */
+    uint8_t border;         /* GFX_BORDER_* */
+    uint8_t lod_limits;     /* min_lod and max_lod hold (else every level the texture has) */
+    uint8_t unused[2];
+    float lod_bias;         /* added to the level of detail (OpenGL ES: not done) */
+    float min_lod, max_lod; /* the levels it may read, the first 0 (Direct3D 9's MAXMIPLEVEL is min_lod) */
 } gfx_sampler;
 
 /* ---- buffers ---- */
@@ -191,8 +198,18 @@ typedef enum {              /* a vertex attribute in memory */
     GFX_VF_UBYTE4,
     GFX_VF_SHORT2, GFX_VF_SHORT4, GFX_VF_SHORT2N, GFX_VF_SHORT4N,
     GFX_VF_USHORT2N, GFX_VF_USHORT4N,
+    /* Direct3D 10/11's besides */
+    GFX_VF_HALF2, GFX_VF_HALF4,
+    GFX_VF_BYTE4N,          /* signed bytes as -1..1 */
+    GFX_VF_UBYTE2N,
+    GFX_VF_RGB10A2N,        /* 32 bits: R in bits 0..9 to A in 30..31, as 0..1 */
+    /* integers, read as such: the shader's input is an ivec or a uvec (gfx_vertex_format_integer) */
+    GFX_VF_UINT1, GFX_VF_UINT2, GFX_VF_UINT3, GFX_VF_UINT4,
+    GFX_VF_SINT1, GFX_VF_SINT2, GFX_VF_SINT3, GFX_VF_SINT4,
+    GFX_VF_UBYTE4I, GFX_VF_BYTE4I, GFX_VF_USHORT2I, GFX_VF_USHORT4I, GFX_VF_SHORT2I, GFX_VF_SHORT4I,
     GFX_VF_COUNT
 } gfx_vertex_format;
+static inline int gfx_vertex_format_integer(int f) { return f >= GFX_VF_UINT1 && f < GFX_VF_COUNT; }
 
 enum { GFX_TOPO_POINTS = 0, GFX_TOPO_LINES, GFX_TOPO_TRIANGLES };
 enum { GFX_PRIM_POINTS = 0, GFX_PRIM_LINES, GFX_PRIM_LINE_STRIP, GFX_PRIM_TRIANGLES, GFX_PRIM_TRIANGLE_STRIP,
@@ -241,6 +258,15 @@ typedef struct {
     uint8_t write_mask[GFX_MAX_TARGETS];    /* each target's: 1 R, 2 G, 4 B, 8 A */
     uint8_t color_fmt[GFX_MAX_TARGETS];     /* what it draws into (GFX_FMT_*) */
     uint8_t depth_fmt;                      /* GFX_FMT_*; NONE: no depth */
+    /* Direct3D 10/11's besides (zero: as Direct3D 9 draws) */
+    uint8_t fill;                           /* 1: the edges alone (caps.wireframe) */
+    uint8_t depth_clamp;                    /* depth clamped, not clipped (Direct3D 11's DepthClipEnable off; caps.depth_clamp) */
+    uint8_t blend_each;                     /* targets 1.. blend as more[] says, not as target 0 (caps.blend_each) */
+    uint8_t alpha_to_coverage;              /* (once there is multisampling) */
+    struct { uint8_t blend, src, dst, op, src_a, dst_a, op_a, unused; } more[GFX_MAX_TARGETS - 1];
+    float depth_bias;                       /* added to depth, in the depth format's smallest steps */
+    float depth_bias_slope;                 /* times the primitive's greatest depth slope */
+    float depth_bias_clamp;                 /* the most it adds, as depth (0: no limit; caps.depth_bias_clamp) */
 } gfx_pipeline_desc;
 
 /* ---- draws ---- */
@@ -286,6 +312,7 @@ typedef struct {
     gfx_lang lang11;                        /* the language of those shaders (Vulkan: 4.50; ES: 3.20 or 3.10) */
     uint16_t binding_base[GFX_STAGES][GFX_RES_KINDS - 1];
     int query_exact;                        /* they count samples (else any nonzero count only means some passed) */
+    int wireframe, depth_clamp, blend_each, depth_bias_clamp;   /* gfx_pipeline_desc's of those names are done */
 } gfx_caps;
 
 typedef struct gfx_backend {

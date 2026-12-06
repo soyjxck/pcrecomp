@@ -58,6 +58,18 @@
 #define GL_READ_WRITE 0x88BA
 #endif
 static void (*p_glDispatchCompute)(GLuint, GLuint, GLuint);
+/* each target's blend and write mask (ES 3.2, or OES/EXT_draw_buffers_indexed) */
+static void (*p_glEnablei)(GLenum, GLuint), (*p_glDisablei)(GLenum, GLuint);
+static void (*p_glBlendFuncSeparatei)(GLuint, GLenum, GLenum, GLenum, GLenum), (*p_glBlendEquationSeparatei)(GLuint, GLenum, GLenum);
+static void (*p_glColorMaski)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean);
+static void (*p_glPolygonOffsetClampEXT)(GLfloat, GLfloat, GLfloat);     /* EXT_polygon_offset_clamp */
+static void (*p_glPolygonModeNV)(GLenum, GLenum);                         /* NV_polygon_mode: wireframe */
+static int g_have_depth_clamp, g_have_border;                            /* EXT_depth_clamp; CLAMP_TO_BORDER (ES 3.2, *_texture_border_clamp) */
+#define GL_DEPTH_CLAMP_EXT_ 0x864F
+#define GL_CLAMP_TO_BORDER_ 0x812D
+#define GL_TEXTURE_BORDER_COLOR_ 0x1004
+#define GL_LINE_NV_ 0x1B01
+#define GL_FILL_NV_ 0x1B02
 static void (*p_glMemoryBarrier)(GLbitfield);
 static void (*p_glBindImageTexture)(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum);
 static int g_es_minor;                         /* the context's OpenGL ES 3.x */
@@ -145,7 +157,7 @@ typedef struct {
     GLenum target;                             /* GL_TEXTURE_2D, _CUBE_MAP, _3D, _2D_ARRAY, _CUBE_MAP_ARRAY */
     unsigned defined;                          /* levels GL has storage for, a bit each (2D; cube and 3D have it all from the start) */
     int rb;                                    /* a depth buffer that is a renderbuffer (one never sampled) */
-    struct { int min, mag, u, v, w, aniso, cmp; } samp;  /* what GL was last told */
+    struct { int min, mag, u, v, w, aniso, cmp, border; float lmin, lmax; } samp;  /* what GL was last told */
 } tex_t;
 typedef struct { int used; GLuint name; GLenum target; size_t size; } buf_t;
 typedef struct { int used; GLuint name; gfx_stage st; } shd_t;
@@ -243,6 +255,10 @@ static struct {
     int cull;
     GLenum face;
     int mask;
+    int each;                                  /* targets were told their own blend and mask */
+    int poff;                                  /* polygon offset on */
+    float pfactor, punits, pclamp;
+    int dclamp, wire;
     int stencil;
     GLenum sfunc[2], sfail[2], szfail[2], spass[2];   /* front, back */
     unsigned sref, sread, swrite;
@@ -432,7 +448,24 @@ static int gl_open(const gfx_open_desc *d) {
         if (!p_glCopyImageSubData) *(void **)&p_glCopyImageSubData = get("glCopyImageSubDataEXT");
         *(void **)&p_glTextureView = get("glTextureViewOES");
         if (!p_glTextureView) *(void **)&p_glTextureView = get("glTextureViewEXT");
+        static const char *const sfx[3] = { "", "OES", "EXT" };
+        for (int k = 0; k < 3 && !p_glColorMaski; k++) {
+            if (k == 0 && g_es_minor < 2) continue;
+            if (k && !(ext && strstr(ext, k == 1 ? "OES_draw_buffers_indexed" : "EXT_draw_buffers_indexed"))) continue;
+            char nm[48];
+            snprintf(nm, sizeof nm, "glEnablei%s", sfx[k]), *(void **)&p_glEnablei = get(nm);
+            snprintf(nm, sizeof nm, "glDisablei%s", sfx[k]), *(void **)&p_glDisablei = get(nm);
+            snprintf(nm, sizeof nm, "glBlendFuncSeparatei%s", sfx[k]), *(void **)&p_glBlendFuncSeparatei = get(nm);
+            snprintf(nm, sizeof nm, "glBlendEquationSeparatei%s", sfx[k]), *(void **)&p_glBlendEquationSeparatei = get(nm);
+            snprintf(nm, sizeof nm, "glColorMaski%s", sfx[k]), *(void **)&p_glColorMaski = get(nm);
+            if (!p_glEnablei || !p_glDisablei || !p_glBlendFuncSeparatei || !p_glBlendEquationSeparatei || !p_glColorMaski)
+                p_glEnablei = NULL, p_glDisablei = NULL, p_glBlendFuncSeparatei = NULL, p_glBlendEquationSeparatei = NULL, p_glColorMaski = NULL;
+        }
+        if (ext && strstr(ext, "EXT_polygon_offset_clamp")) *(void **)&p_glPolygonOffsetClampEXT = get("glPolygonOffsetClampEXT");
+        if (ext && strstr(ext, "NV_polygon_mode")) *(void **)&p_glPolygonModeNV = get("glPolygonModeNV");
     }
+    g_have_depth_clamp = ext && strstr(ext, "EXT_depth_clamp");
+    g_have_border = g_es_minor >= 2 || (ext && strstr(ext, "texture_border_clamp"));
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &g_uniform_align);
     if (g_es_minor >= 1) glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &g_max_ssbo), glGetIntegerv(GL_MAX_IMAGE_UNITS, &g_max_images);
     if (g_max_targets > GFX_MAX_TARGETS) g_max_targets = GFX_MAX_TARGETS;
@@ -455,7 +488,8 @@ static void gl_caps(gfx_caps *c) {
     c->max_texture = g_max_tex;
     c->rgba4 = 1;
     c->max_targets = g_max_targets;
-    c->write_mask_each = 0;                    /* glColorMaski is OpenGL ES 3.2 */
+    c->write_mask_each = c->blend_each = p_glColorMaski != NULL;     /* ES 3.2 or *_draw_buffers_indexed */
+    c->wireframe = p_glPolygonModeNV != NULL, c->depth_clamp = g_have_depth_clamp, c->depth_bias_clamp = p_glPolygonOffsetClampEXT != NULL;
     c->queries = 1, c->query_exact = 0;        /* GL_ANY_SAMPLES_PASSED_CONSERVATIVE: whether, not how many */
     c->sampled = g_sampled, c->target = g_targets, c->views = g_texture_views && p_glTextureView;
     c->geometry = g_es_minor >= 2, c->compute = c->storage = g_es_minor >= 1 && p_glDispatchCompute && p_glMemoryBarrier;
@@ -487,6 +521,7 @@ static int new_slot(void *table, size_t elem, int *n, int max) {
 }
 /* A target's storage made now: cleared opaque black (a format without alpha
  * keeps its alpha at 1, and nothing writes it: see the pipeline's mask). */
+static void samp_unknown(tex_t *t);
 static void target_storage(tex_t *t) {
     state_forget();                            /* the clear below has a mask and a scissor of its own */
     glGenTextures(1, &t->name);
@@ -498,7 +533,7 @@ static void target_storage(tex_t *t) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = t->samp.w = -1, t->samp.aniso = 1;
+    samp_unknown(t);
     t->defined = 1;
     GLuint f;
     glGenFramebuffers(1, &f);
@@ -522,7 +557,7 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
     t->layers = t->type == GFX_TEX_3D ? 1 : d->layers > 0 ? d->layers : t->type == GFX_TEX_CUBE ? 6 : 1;
     t->kind = t->type == GFX_TEX_CUBE ? (t->layers > 6 ? 4 : 1) : t->type == GFX_TEX_3D ? 2 : t->layers > 1 ? 3 : 0;
     t->target = g_gl_target[t->kind];
-    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = t->samp.w = -1, t->samp.aniso = 1;
+    samp_unknown(t);
     int fixed = t->kind != 0 || (d->use & GFX_USE_VIEWS) || ((d->use & GFX_USE_TARGET) && t->levels > 1);
     if (fixed && !(d->use & GFX_USE_DEPTH)) {
         /* All its storage from the start, every level, face, layer or slice
@@ -898,6 +933,47 @@ static GLenum blend_factor(int f) {
 }
 static const GLenum g_eq[] = { GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX };
 
+/* Each target's own blend and write mask (blend_each, or masks that differ),
+ * where GL has the indexed calls; else, if the last draw told each its own,
+ * the shared state is told again in full. */
+static void each_target(const gfx_pipeline_desc *d, int all) {
+    int nt = d->ntargets < g_max_targets ? d->ntargets : g_max_targets, differ = 0;
+    for (int c = 1; c < nt; c++) differ |= (d->write_mask[c] ^ d->write_mask[0]) & 15;
+    if (!p_glColorMaski || (!(d->blend_each && nt > 1) && !differ)) {
+        if (g_gl.each) {                       /* back to one state for all: told again */
+            g_gl.each = 0, g_gl.mask = -1;
+            if (d->blend) {
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(g_gl.sf, g_gl.df, g_gl.saf, g_gl.daf), glBlendEquationSeparate(g_gl.eq, g_gl.eqa);
+            } else glDisable(GL_BLEND);
+        }
+        return;
+    }
+    int any = 0;
+    for (int c = 0; c < nt; c++) {
+        int own = c && d->blend_each;
+        uint8_t on = own ? d->more[c - 1].blend : d->blend;
+        any |= on;
+        if (on) {
+            p_glEnablei(GL_BLEND, (GLuint)c);
+            uint8_t src = own ? d->more[c - 1].src : d->src, dst = own ? d->more[c - 1].dst : d->dst, op = own ? d->more[c - 1].op : d->op;
+            uint8_t src_a = own ? d->more[c - 1].src_a : d->src_a, dst_a = own ? d->more[c - 1].dst_a : d->dst_a;
+            uint8_t op_a = own ? d->more[c - 1].op_a : d->op_a;
+            p_glBlendFuncSeparatei((GLuint)c, blend_factor(src), blend_factor(dst), blend_factor(src_a), blend_factor(dst_a));
+            p_glBlendEquationSeparatei((GLuint)c, g_eq[op < 5 ? op : 0], g_eq[op_a < 5 ? op_a : 0]);
+        } else p_glDisablei(GL_BLEND, (GLuint)c);
+        int m = d->write_mask[c] & 15;
+        p_glColorMaski((GLuint)c, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
+    }
+    if (any && (all || memcmp(g_want.bcolor, g_gl.bcolor, 16))) {
+        glBlendColor(g_want.bcolor[0], g_want.bcolor[1], g_want.bcolor[2], g_want.bcolor[3]);
+        memcpy(g_gl.bcolor, g_want.bcolor, 16);
+    }
+    /* the shared state is no longer what g_gl says: the next draw that uses it tells it again */
+    g_gl.each = 1, g_gl.blend = -1, g_gl.mask = -1;
+    g_gl.sf = g_gl.df = g_gl.saf = g_gl.daf = g_gl.eq = g_gl.eqa = 0;
+}
+
 /* The targets, viewport, scissor and the pipeline's fixed state, given to
  * GL: only what is not as GL was last told. */
 static const GLenum g_sop[8] = { GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP };
@@ -964,6 +1040,7 @@ static void apply_state(const pipe_t *p) {
         }
     } else if (all || g_gl.blend) glDisable(GL_BLEND);
     g_gl.blend = d->blend != 0;
+    each_target(d, all);
     /* Clockwise on the guest's screen is counter-clockwise on this one, drawn
      * upside down: GL's front faces are the ones the guest calls clockwise. */
     int cull = d->cull == GFX_CULL_CW || d->cull == GFX_CULL_CCW;
@@ -973,22 +1050,57 @@ static void apply_state(const pipe_t *p) {
         if (all || !g_gl.cull || face != g_gl.face) glCullFace(face), g_gl.face = face;
     } else if (all || g_gl.cull) glDisable(GL_CULL_FACE);
     g_gl.cull = cull;
-    int mask = d->write_mask[0] & 15;          /* one mask for all targets in OpenGL ES 3.0 */
-    if (all || mask != g_gl.mask) glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0), g_gl.mask = mask;
+    int mask = d->write_mask[0] & 15;          /* one mask for all targets (OpenGL ES 3.0), unless each_target told each */
+    if (!g_gl.each && (all || mask != g_gl.mask))
+        glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0), g_gl.mask = mask;
+    /* depth bias (GL's factor is the slope's, its units the steps), clamping, edges */
+    int poff = d->depth_bias != 0.0f || d->depth_bias_slope != 0.0f;
+    if (poff) {
+        if (all || !g_gl.poff) glEnable(GL_POLYGON_OFFSET_FILL);
+        if (all || !g_gl.poff || d->depth_bias != g_gl.punits || d->depth_bias_slope != g_gl.pfactor || d->depth_bias_clamp != g_gl.pclamp) {
+            if (p_glPolygonOffsetClampEXT) p_glPolygonOffsetClampEXT(d->depth_bias_slope, d->depth_bias, d->depth_bias_clamp);
+            else glPolygonOffset(d->depth_bias_slope, d->depth_bias);
+            g_gl.punits = d->depth_bias, g_gl.pfactor = d->depth_bias_slope, g_gl.pclamp = d->depth_bias_clamp;
+        }
+    } else if (all || g_gl.poff) glDisable(GL_POLYGON_OFFSET_FILL);
+    g_gl.poff = poff;
+    int dclamp = d->depth_clamp && g_have_depth_clamp;
+    if (g_have_depth_clamp && (all || dclamp != g_gl.dclamp)) {
+        if (dclamp) glEnable(GL_DEPTH_CLAMP_EXT_);
+        else glDisable(GL_DEPTH_CLAMP_EXT_);
+    }
+    g_gl.dclamp = dclamp;
+    int wire = d->fill == 1 && p_glPolygonModeNV;
+    if (p_glPolygonModeNV && (all || wire != g_gl.wire)) p_glPolygonModeNV(GL_FRONT_AND_BACK, wire ? GL_LINE_NV_ : GL_FILL_NV_);
+    g_gl.wire = wire;
     g_gl.known = 1;
 }
 
 /* A texture's sampling, as GL keeps it with the texture: told only what
  * changed, on its unit (which must be the active one when it is told). */
+static void samp_unknown(tex_t *t) {          /* a new GL texture: its sampling GL's defaults, or unknown */
+    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = t->samp.w = -1, t->samp.aniso = 1;
+    t->samp.border = 0, t->samp.lmin = -1000.0f, t->samp.lmax = 1000.0f;
+}
 static void apply_sampler(int unit, tex_t *t, const gfx_sampler *s) {
     GLenum tg = t->target;
+    float lmin = s->lod_limits ? s->min_lod : -1000.0f, lmax = s->lod_limits ? s->max_lod : 1000.0f;   /* (GL's own: all) */
+    int border = s->border < 3 ? s->border : 0;
+    if ((t->samp.lmin != lmin || t->samp.lmax != lmax) && g_active_unit != unit) glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
+    if (t->samp.lmin != lmin) glTexParameterf(tg, GL_TEXTURE_MIN_LOD, lmin), t->samp.lmin = lmin;
+    if (t->samp.lmax != lmax) glTexParameterf(tg, GL_TEXTURE_MAX_LOD, lmax), t->samp.lmax = lmax;
+    if (g_have_border && t->samp.border != border && (s->u == GFX_WRAP_BORDER || s->v == GFX_WRAP_BORDER || s->w == GFX_WRAP_BORDER)) {
+        static const float col[3][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 1 }, { 1, 1, 1, 1 } };
+        if (g_active_unit != unit) glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
+        glTexParameterfv(tg, GL_TEXTURE_BORDER_COLOR_, col[border]), t->samp.border = border;
+    }
     int mips = t->levels > 1 && s->mip != GFX_MIP_NONE;
     int lin = s->min == GFX_FILTER_LINEAR;
     int min = !mips ? (lin ? GL_LINEAR : GL_NEAREST)
             : s->mip == GFX_MIP_LINEAR ? (lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR)
             : (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
     int mag = s->mag == GFX_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
-    static const int wrap[] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
+    const int wrap[] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, g_have_border ? GL_CLAMP_TO_BORDER_ : GL_CLAMP_TO_EDGE };
     int u = wrap[s->u & 3], v = wrap[s->v & 3], w = wrap[s->w & 3];
     int aniso = s->aniso > 1 ? s->aniso : 1, cmp = s->compare;
     if (((t->samp.cmp != cmp && gfx_format_is_depth(t->fmt)) || t->samp.min != min || t->samp.mag != mag || t->samp.u != u ||
@@ -1012,10 +1124,17 @@ static void set_array(unsigned loc, const gfx_attrib *a, int stride, size_t base
         { 1, GL_FLOAT, 0 }, { 2, GL_FLOAT, 0 }, { 3, GL_FLOAT, 0 }, { 4, GL_FLOAT, 0 }, { 4, GL_UNSIGNED_BYTE, 1 },
         { 4, GL_UNSIGNED_BYTE, 0 }, { 2, GL_SHORT, 0 }, { 4, GL_SHORT, 0 }, { 2, GL_SHORT, 1 },
         { 4, GL_SHORT, 1 }, { 2, GL_UNSIGNED_SHORT, 1 }, { 4, GL_UNSIGNED_SHORT, 1 },
+        { 2, GL_HALF_FLOAT, 0 }, { 4, GL_HALF_FLOAT, 0 }, { 4, GL_BYTE, 1 }, { 2, GL_UNSIGNED_BYTE, 1 },
+        { 4, GL_UNSIGNED_INT_2_10_10_10_REV, 1 },
+        { 1, GL_UNSIGNED_INT, 0 }, { 2, GL_UNSIGNED_INT, 0 }, { 3, GL_UNSIGNED_INT, 0 }, { 4, GL_UNSIGNED_INT, 0 },
+        { 1, GL_INT, 0 }, { 2, GL_INT, 0 }, { 3, GL_INT, 0 }, { 4, GL_INT, 0 },
+        { 4, GL_UNSIGNED_BYTE, 0 }, { 4, GL_BYTE, 0 }, { 2, GL_UNSIGNED_SHORT, 0 }, { 4, GL_UNSIGNED_SHORT, 0 },
+        { 2, GL_SHORT, 0 }, { 4, GL_SHORT, 0 },
     };
     if (a->format >= GFX_VF_COUNT) return;
-    glVertexAttribPointer(loc, t[a->format].n, t[a->format].type, (GLboolean)t[a->format].norm, stride,
-                          (const void *)(base + (size_t)a->offset));
+    const void *at = (const void *)(base + (size_t)a->offset);
+    if (gfx_vertex_format_integer(a->format)) glVertexAttribIPointer(loc, t[a->format].n, t[a->format].type, stride, at);
+    else glVertexAttribPointer(loc, t[a->format].n, t[a->format].type, (GLboolean)t[a->format].norm, stride, at);
 }
 static void enable_arrays(unsigned want) {
     if (want == g_enabled) return;
@@ -1074,7 +1193,7 @@ static gfx_view gl_view_create(const gfx_view_desc *d) {
             tex_t *w = &g_tex[j];
             *w = *t;
             w->of = d->texture, w->kind = kind, w->target = g_gl_target[kind], w->fmt = d->fmt ? d->fmt : t->fmt;
-            w->samp.min = w->samp.mag = w->samp.u = w->samp.v = w->samp.w = w->samp.cmp = -1, w->samp.aniso = 1;
+            samp_unknown(w), w->samp.cmp = -1;
             int nl = d->levels > 0 ? d->levels : t->levels - d->first_level;
             int ly = d->layers > 0 ? d->layers : t->layers - d->first_layer;
             if (kind == 0 || kind == 2) ly = 1;
