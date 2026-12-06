@@ -5,14 +5,14 @@
  * surfaces, vertex and index buffers, vertex shaders and declarations) and
  * the device's state. Pixels and vertices live in guest memory, where the
  * game locks and writes them; nothing here calls the graphics library.
- * d3d9_gl.c draws from this state.
+ * d3d9_draw.c draws from this state, through a gfx backend (runtime/gfx).
  *
  * What is here is what games written against the fixed-function pipeline and
  * assembly vertex shaders ask for: one swap chain, no pixel shaders, no
  * volume or cube textures, no state blocks, no queries. A method that is not
  * here stops the run with its name the first time it is called.
  *
- * Built only with HLE_WITH_D3D9 (it needs d3d9_gl.c and OpenGL ES 3).
+ * Built only with HLE_WITH_D3D9 (it needs d3d9_draw.c and a gfx backend).
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -138,7 +138,7 @@ void d3d9_from_bgra(int fmt, const uint8_t *s, void *dst, int n) {
 }
 
 /* ---- surfaces and textures ------------------------------------------------------ */
-static int on_gl(const d3d9_surface *s) {      /* its pixels are GL's, not the guest's */
+static int on_gl(const d3d9_surface *s) {      /* its pixels are the backend's, not the guest's */
     return s->kind == D3D9_SURF_BACK || s->kind == D3D9_SURF_TARGET ||
            (s->kind == D3D9_SURF_LEVEL && (s->usage & D3DUSAGE_RENDERTARGET));
 }
@@ -158,8 +158,7 @@ uint32_t d3d9_surface_bits(d3d9_surface *s) {
 static void surface_free(d3d9_surface *s) {
     if (d3d9.rt == s) d3d9.rt = d3d9.back;
     if (d3d9.ds == s) d3d9.ds = NULL;
-    d3d9_gl_forget_surface(s);
-    d3d9_gl_retire(s->gl_tex, s->gl_rb, s->gl_fbo, 0);
+    d3d9_draw_forget_surface(s);
     if (s->bits) hle_heap_free(hle_ptr(s->bits));
     hle_heap_free(hle_ptr(s->self));
     free(s);
@@ -195,9 +194,8 @@ uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool
 }
 static void texture_free(d3d9_texture *t) {
     for (int i = 0; i < 8; i++) if (d3d9.tex[i] == t) d3d9.tex[i] = NULL;
-    d3d9_gl_forget_texture(t);
+    d3d9_draw_forget_texture(t);
     for (int i = 0; i < t->levels; i++) surface_free(t->level[i]);
-    d3d9_gl_retire(t->gl, 0, 0, 0);
     hle_heap_free(hle_ptr(t->self));
     free(t);
 }
@@ -218,7 +216,7 @@ uint8_t *d3d9_surface_read(d3d9_surface *s, int x, int y, int w, int h) {
     uint8_t *px = calloc((size_t)w * (size_t)h, 4);
     if (!px) return NULL;
     if (on_gl(s)) {
-        d3d9_gl_read(s, x, y, w, h, px);
+        d3d9_draw_read(s, x, y, w, h, px);
         if (hle_d3d9_log) log_read(s, x, y, w, h, px);
         return px;
     }
@@ -230,7 +228,7 @@ uint8_t *d3d9_surface_read(d3d9_surface *s, int x, int y, int w, int h) {
     return px;
 }
 void d3d9_surface_write(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra) {
-    if (on_gl(s)) { d3d9_gl_upload(s, x, y, w, h, bgra); return; }
+    if (on_gl(s)) { d3d9_draw_upload(s, x, y, w, h, bgra); return; }
     if (!d3d9_surface_bits(s)) return;
     int bpp = d3d9_fmt_bytes(s->fmt);
     for (int r = 0; r < h; r++)
@@ -348,7 +346,7 @@ static uint32_t surface_lock(d3d9_surface *s, uint32_t out, uint32_t rect, uint3
     if (!d3d9_surface_bits(s)) return D3DERR_OUTOFVIDEOMEMORY;
     if (s->kind == D3D9_SURF_TARGET) {              /* what has been drawn into it comes back first */
         uint8_t *px = malloc((size_t)s->w * (size_t)s->h * 4);
-        if (px && d3d9_gl_read(s, 0, 0, s->w, s->h, px) == 0)
+        if (px && d3d9_draw_read(s, 0, 0, s->w, s->h, px) == 0)
             for (int r = 0; r < s->h; r++)
                 d3d9_from_bgra(s->fmt, px + (size_t)r * (size_t)s->w * 4, (uint8_t *)hle_ptr(s->bits) + (size_t)r * (size_t)s->pitch, s->w);
         free(px);
@@ -368,7 +366,7 @@ static uint32_t surface_unlock(d3d9_surface *s) {
     if (s->kind == D3D9_SURF_TARGET) {
         uint8_t *px = d3d9_surface_read(&(d3d9_surface){ .kind = D3D9_SURF_PLAIN, .w = s->w, .h = s->h, .fmt = s->fmt,
                                                          .bits = s->bits, .pitch = s->pitch }, 0, 0, s->w, s->h);
-        if (px) d3d9_gl_upload(s, 0, 0, s->w, s->h, px);
+        if (px) d3d9_draw_upload(s, 0, 0, s->w, s->h, px);
         free(px);
         return D3D_OK;
     }
@@ -445,7 +443,7 @@ static void b_Release(void) {
         d3d9_buffer *b = HOSTP(A32(0));
         if (d3d9.vb == b) d3d9.vb = NULL;
         if (d3d9.ib == b) d3d9.ib = NULL;
-        d3d9_gl_retire(0, 0, 0, b->gl);
+        d3d9_draw_forget_buffer(b);
         hle_heap_free(hle_ptr(b->data));
         hle_heap_free(hle_ptr(b->self));
         free(b);
@@ -562,8 +560,8 @@ static uint32_t swap_setup(uint32_t pp) {
     MEM32(pp) = (uint32_t)w, MEM32(pp + 4) = (uint32_t)h;
     if (!MEM32(pp + 8)) MEM32(pp + 8) = D3DFMT_X8R8G8B8;
     if (!MEM32(pp + 12)) MEM32(pp + 12) = 1;
-    if (!d3d9.open) { if (d3d9_gl_open(w, h, hle_d3d9_headless) != 0) return D3DERR_NOTAVAILABLE; d3d9.open = 1; }
-    else d3d9_gl_reset(w, h);
+    if (!d3d9.open) { if (d3d9_draw_open(w, h, hle_d3d9_headless) != 0) return D3DERR_NOTAVAILABLE; d3d9.open = 1; }
+    else d3d9_draw_reset(w, h);
     d3d9.w = w, d3d9.h = h;
     if (!d3d9.back) d3d9.back = surface_new(D3D9_SURF_BACK, w, h, D3DFMT_X8R8G8B8, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT);
     if (!d3d9.back_ds) d3d9.back_ds = surface_new(D3D9_SURF_DEPTH, w, h, D3DFMT_D16, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT);
@@ -610,7 +608,7 @@ static void caps_write(uint32_t p) {
     };
     memset(hle_ptr(p), 0, 304);
     for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) MEM32(p + (uint32_t)c[i].at) = c[i].v;
-    int max = d3d9.open ? d3d9_gl_max_texture() : 4096;
+    int max = d3d9.open ? d3d9_draw_max_texture() : 4096;
     MEM32(p + 88) = MEM32(p + 92) = (uint32_t)(max > 4096 ? 4096 : max);
     MEM32(p + 112) = fbits(1e10f);                                           /* the largest w */
     MEM32(p + 116) = MEM32(p + 120) = fbits(-32768.0f), MEM32(p + 124) = MEM32(p + 128) = fbits(32768.0f);
@@ -630,7 +628,7 @@ static void dv_ShowCursor(void) { RET(0, 2); }
 static void dv_GetNumberOfSwapChains(void) { RET(1, 1); }
 static void dv_Reset(void) { RET(swap_setup(A32(1)), 2); }
 static void dv_Present(void) {                 /* (this, from, to, window, dirty) */
-    d3d9_gl_present();
+    d3d9_draw_present();
     d3d9.frame++;
     if (hle_d3d9_frame_hook) hle_d3d9_frame_hook(d3d9.frame);
     RET(D3D_OK, 5);
@@ -703,7 +701,7 @@ static void dv_StretchRect(void) {             /* (this, from, its rect, to, its
     int fr[4], tr[4];
     if (!from || !to) RET(D3DERR_INVALIDCALL, 6);
     rect_of(A32(2), from, fr), rect_of(A32(4), to, tr);
-    if (on_gl(from) && on_gl(to)) d3d9_gl_blit(from, fr, to, tr, A32(5) >= D3DTEXF_LINEAR);
+    if (on_gl(from) && on_gl(to)) d3d9_draw_blit(from, fr, to, tr, A32(5) >= D3DTEXF_LINEAR);
     else copy_rect(from, fr, to, tr);
     RET(D3D_OK, 6);
 }
@@ -777,7 +775,7 @@ static void dv_BeginScene(void) { RET(D3D_OK, 1); }
 static void dv_EndScene(void) { RET(D3D_OK, 1); }
 static void dv_Clear(void) {                   /* (this, count, rects, flags, colour, z, stencil) */
     if (A32(1)) once("Clear with rectangles (the whole viewport is cleared)");
-    d3d9_gl_clear(A32(3), A32(4), AF(5), A32(6));
+    d3d9_draw_clear(A32(3), A32(4), AF(5), A32(6));
     RET(D3D_OK, 7);
 }
 static float *transform_of(uint32_t which) {
@@ -875,19 +873,19 @@ static int prim_vertices(int prim, int n) {
 static void dv_DrawPrimitive(void) {           /* (this, kind, first vertex, primitives) */
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(3), .first = (int)A32(2) };
     d.num_vertices = prim_vertices(d.prim, d.nprims);
-    if (d.nprims > 0) d3d9_gl_draw(&d);
+    if (d.nprims > 0) d3d9_draw_prims(&d);
     RET(D3D_OK, 4);
 }
 static void dv_DrawIndexedPrimitive(void) {    /* (this, kind, base, lowest vertex, vertices, first index, primitives) */
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(6), .indexed = 1, .base = (int)A32(2),
                     .min_vertex = (int)A32(3), .num_vertices = (int)A32(4), .first = (int)A32(5) };
-    if (d.nprims > 0) d3d9_gl_draw(&d);
+    if (d.nprims > 0) d3d9_draw_prims(&d);
     RET(D3D_OK, 7);
 }
 static void dv_DrawPrimitiveUP(void) {         /* (this, kind, primitives, vertices, stride) */
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(2), .user_verts = hle_ptr(A32(3)), .user_stride = (int)A32(4) };
     d.num_vertices = prim_vertices(d.prim, d.nprims);
-    if (d.nprims > 0 && A32(3)) d3d9_gl_draw(&d);
+    if (d.nprims > 0 && A32(3)) d3d9_draw_prims(&d);
     d3d9.vb = NULL, d3d9.vb_stride = 0;                                  /* as Direct3D leaves the stream */
     RET(D3D_OK, 5);
 }
@@ -895,7 +893,7 @@ static void dv_DrawIndexedPrimitiveUP(void) {  /* (this, kind, lowest vertex, ve
     d3d9_draw d = { .prim = (int)A32(1), .nprims = (int)A32(4), .indexed = 1, .min_vertex = (int)A32(2),
                     .num_vertices = (int)A32(3), .user_index = hle_ptr(A32(5)), .index_bytes = A32(6) == D3DFMT_INDEX32 ? 4 : 2,
                     .user_verts = hle_ptr(A32(7)), .user_stride = (int)A32(8) };
-    if (d.nprims > 0 && A32(5) && A32(7)) d3d9_gl_draw(&d);
+    if (d.nprims > 0 && A32(5) && A32(7)) d3d9_draw_prims(&d);
     d3d9.vb = NULL, d3d9.vb_stride = 0, d3d9.ib = NULL;
     RET(D3D_OK, 9);
 }

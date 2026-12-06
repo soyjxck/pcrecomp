@@ -2,10 +2,11 @@
  * d3d9_priv.h — what the two halves of the Direct3D 9 layer share.
  *
  * d3d9.c is Direct3D as the guest sees it: the COM objects, the device's
- * state, pixels and vertices kept in guest memory. It makes no GL call.
- * d3d9_gl.c draws that state with OpenGL ES 3. Everything GL owns is made
- * late, when a draw first needs it, so the guest may create and fill
- * resources from any thread while one thread draws.
+ * state, pixels and vertices kept in guest memory. It draws nothing itself.
+ * d3d9_draw.c draws that state through a gfx backend (runtime/gfx: OpenGL
+ * ES 3 now), and d3d9_window.c is the window's input. Everything a backend
+ * owns is made late, when a draw first needs it, so the guest may create and
+ * fill resources from any thread while one thread draws.
  */
 #ifndef D3D9_PRIV_H
 #define D3D9_PRIV_H
@@ -14,6 +15,7 @@
 #include <stdint.h>
 #include "win32hle.h"
 #include "d3d9_vs.h"
+#include "gfx.h"
 
 #define D3D_OK                 0u
 #define D3DERR_INVALIDCALL     0x8876086Cu
@@ -96,21 +98,19 @@ typedef struct d3d9_surface {
     int dirty_rect[4];          /* where: left, top, right, bottom of what was written since (d3d9_surface_touched) */
     int locked, lock_write;
     int lock_rect[4];           /* what a write lock covers */
-    unsigned gl_tex, gl_rb, gl_fbo;   /* a target's own texture, a depth buffer, a framebuffer to read or blit it */
+    gfx_texture hw;             /* a target's (or a depth buffer's) own, made when first drawn into; 0 until then */
 } d3d9_surface;
 
 #define D3D9_MAX_LEVELS 14
-typedef struct { int min, mag, u, v, aniso; } d3d9_sampling;   /* a GL texture's sampling, as GL was last told it */
 struct d3d9_picture;
 struct d3d9_texture {
     uint32_t self;
     int w, h, levels, fmt, usage, pool;
     d3d9_surface *level[D3D9_MAX_LEVELS];
     int dirty;                  /* some level is */
-    unsigned gl;                /* 0 until first drawn with */
-    d3d9_sampling gl_samp;
-    int gl_four;                /* GL holds it as four bits a channel */
-    struct d3d9_picture *gl_picture;   /* drawn with a picture GL has already (d3d9_gl.c), not with gl */
+    gfx_texture hw;             /* the backend's copy (a render target's: its level's surface's); 0 until first drawn with */
+    int hw_four;                /* the backend holds it as four bits a channel */
+    struct d3d9_picture *picture;      /* drawn with a picture the backend has already (d3d9_draw.c), not with hw */
     int refills, picture_misses;       /* how often it has been filled again whole; looked up in vain in a row */
 };
 
@@ -120,7 +120,7 @@ typedef struct d3d9_buffer {
     int size, usage, pool, fvf, fmt;
     uint32_t data;              /* the bytes in guest memory */
     int dirty;
-    unsigned gl;
+    gfx_buffer hw;              /* the backend's copy of a buffer it keeps; 0 until first drawn from */
 } d3d9_buffer;
 
 typedef struct d3d9_vshader {
@@ -180,7 +180,7 @@ int      d3d9_surface_copy(d3d9_surface *to, int tx, int ty, d3d9_surface *from,
 void     d3d9_surface_touched(d3d9_surface *s, int x, int y, int w, int h);
 uint32_t d3d9_surface_bits(d3d9_surface *s);                             /* its guest pixels, made if need be */
 
-/* ---- the drawing half (d3d9_gl.c) ---- */
+/* ---- the drawing half (d3d9_draw.c) ---- */
 typedef struct {
     int prim, nprims;
     int indexed;
@@ -193,17 +193,23 @@ typedef struct {
     int min_vertex, num_vertices;   /* the range of vertices an indexed draw uses */
 } d3d9_draw;
 
-int  d3d9_gl_open(int w, int h, int headless);        /* the window, the context, the back buffer: 0 if it worked */
-void d3d9_gl_reset(int w, int h);                     /* a new back buffer size */
-void d3d9_gl_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil);
-void d3d9_gl_draw(const d3d9_draw *d);
-void d3d9_gl_present(void);
-int  d3d9_gl_read(d3d9_surface *s, int x, int y, int w, int h, uint8_t *bgra);    /* a target's pixels */
-void d3d9_gl_upload(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra);   /* into a target */
-void d3d9_gl_blit(d3d9_surface *from, const int *fr, d3d9_surface *to, const int *tr, int linear);
-void d3d9_gl_retire(unsigned tex, unsigned rb, unsigned fbo, unsigned buf);   /* GL names nothing uses any more */
-void d3d9_gl_forget_surface(const d3d9_surface *s);   /* it is going: drop framebuffers made with it */
-void d3d9_gl_forget_texture(d3d9_texture *t);         /* it is going: let go of the picture it is drawn with */
-int  d3d9_gl_max_texture(void);
+int  d3d9_draw_open(int w, int h, int headless);      /* the window, the device, the back buffer: 0 if it worked */
+void d3d9_draw_reset(int w, int h);                   /* a new back buffer size */
+void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil);
+void d3d9_draw_prims(const d3d9_draw *d);
+void d3d9_draw_present(void);
+int  d3d9_draw_read(d3d9_surface *s, int x, int y, int w, int h, uint8_t *bgra);  /* a target's pixels */
+void d3d9_draw_upload(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra);   /* into a target */
+void d3d9_draw_blit(d3d9_surface *from, const int *fr, d3d9_surface *to, const int *tr, int linear);
+void d3d9_draw_forget_surface(d3d9_surface *s);       /* it is going: what the backend holds for it goes */
+void d3d9_draw_forget_texture(d3d9_texture *t);
+void d3d9_draw_forget_buffer(d3d9_buffer *b);
+int  d3d9_draw_max_texture(void);
+const gfx_backend *d3d9_draw_backend(void);           /* NULL before the device is made */
+
+/* ---- the window (d3d9_window.c) ---- */
+void d3d9_window_open(void);                          /* its events pumped from now on (the backend's window) */
+void d3d9_window_due(void);                           /* before a present: touches whose press or release is due */
+void d3d9_window_pump(void);                          /* after a present: the window's events */
 
 #endif /* D3D9_PRIV_H */

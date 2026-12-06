@@ -384,42 +384,39 @@ int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descrip
 extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
 extern const win32hle_shim win32hle_vorbisfile[];     /* vorbisfile.dll's ov_* by name, on stb_vorbis (vorbisfile.c) */
-/* Direct3D 9 on OpenGL ES 3 (d3d9.c, d3d9_gl.c) and the D3DX it is used with
- * (d3dx9.c, d3d9_vs.c): empty tables without HLE_WITH_D3D9. The device opens
- * its own SDL window, or with hle_d3d9_headless set draws with no window. */
+/* Direct3D 9 (d3d9.c, drawn by d3d9_draw.c through a gfx backend: runtime/gfx,
+ * OpenGL ES 3 now) and the D3DX it is used with (d3dx9.c, d3d9_vs.c): empty
+ * tables without HLE_WITH_D3D9. The device opens the backend's window (its
+ * input: d3d9_window.c), or with hle_d3d9_headless set draws with no window. */
 extern const win32hle_shim win32hle_d3d9[];           /* Direct3DCreate9 */
 extern const win32hle_shim win32hle_d3dx9[];          /* d3dx9_NN: maths, textures from files, the shader assembler */
 extern int         hle_d3d9_headless;
 extern int         hle_d3d9_log;                      /* say what is drawn into, through which viewport, and what is read back */
 extern int         hle_d3d9_vsync;                    /* wait for the display at each Present: 1, or for every 2nd refresh, 3rd...; */
                                                       /* a host may change it as it goes, and the next Present waits so */
-/* The short cuts of the drawing half, each of which a host may switch off
- * (to tell which of them a machine does not take): vertices that come with a
- * draw going into one stream (0: a buffer of its own for every draw); and a
- * draw sending only what has changed (hle_d3d9_plain 1: everything, every
- * time). hle_d3d9_watch_picture N has every Nth frame looked at, in the
- * game's own buffer and again in the window's once it has been copied there,
- * and the log told when either turns black and when it is a picture again. */
-extern int         hle_d3d9_stream, hle_d3d9_plain, hle_d3d9_watch_picture;
+/* Vertices that come with a draw going into one stream (0: a buffer of their
+ * own for every draw), read when the device is made. */
+extern int         hle_d3d9_stream;
 /* For tests under an emulator whose glReadPixels fills only the first quarter
  * of each row (Ryujinx): a read-back is put together from several, each
  * asked wide enough for its first quarter to be the next columns wanted. A
  * game that tries its render targets by reading one back then takes the
  * paths it takes on a console. */
 extern int         hle_d3d9_read_quarter;
-/* How a texture the guest has filled again goes to GL: with bit 1 its pixels
- * of four bits a channel as four bits a channel (GL_RGBA4, half the bytes)
- * rather than eight; with bit 2 into the texture GL has (glTexSubImage2D)
- * rather than by making it anew. 2 unless a host says otherwise: Mesa's
+/* How a texture the guest has filled again goes to the backend: with bit 1
+ * its pixels of four bits a channel as four bits a channel (GFX_FMT_RGBA4,
+ * half the bytes) rather than eight, where the backend keeps them so; with
+ * bit 2 only the rectangle written since, into the texture it has. 2 unless
+ * a host says otherwise: Mesa's
  * llvmpipe and the Switch's nouveau both turn four bits a channel into
  * another order pixel by pixel, which costs more than the bytes saved (a
  * 256x256 sprite page 0.25 ms at eight bits against 0.47 at four, Mesa 20.1
  * under Ryujinx). */
 extern int         hle_d3d9_upload;
-/* A texture filled again and again with whole pictures is drawn with a GL
+/* A texture filled again and again with whole pictures is drawn with a
  * texture already holding the same picture when there is one, and nothing is
- * sent (d3d9_gl.c, "pictures GL has already"): how many pictures GL keeps so
- * (512 unless a host says; at most 2048), 0 to send every one. */
+ * sent (d3d9_draw.c, "pictures the backend has already"): how many pictures
+ * are kept so (512 unless a host says; at most 2048), 0 to send every one. */
 extern int         hle_d3d9_pictures;
 extern const char *hle_d3d9_title;
 extern void      (*hle_d3d9_frame_hook)(unsigned frame);   /* after each Present, counted from 1 */

@@ -1,0 +1,203 @@
+/*
+ * gfx.h - one drawing interface for the Direct3D front ends, with a backend
+ * per graphics API behind it (docs/GFX.md).
+ *
+ * A front end (win32hle's Direct3D 9; later Direct3D 10/11 and the DirectX
+ * 3-6 triangles) knows the guest's API and turns its state into the objects
+ * below. A backend knows one host API (OpenGL ES 3 now; Vulkan, Direct3D 12
+ * and Metal next) and nothing about the guest. The split is by what things
+ * are for, not a wrapper over one API's calls: textures (which may be drawn
+ * into), buffers, pipelines (shaders, vertex layout and the fixed state of a
+ * draw), the few states every API sets per draw (viewport, scissor, blend
+ * colour), constants as blocks of vec4s, and draws.
+ *
+ * Conventions, the same for every backend:
+ *   - Handles are small integers the backend owns; 0 is none.
+ *   - Pictures are stored top row first, in the formats below, and clip space
+ *     is Direct3D's (x right, y up, z 0..1). A backend whose API differs (GL:
+ *     rows bottom first, z -1..1) says so in its caps and the front end's
+ *     shaders end with the fix (gfx_caps.flip_y, .z_minus1).
+ *   - One device per process. Calls may come from any thread, one at a time
+ *     (the guest's machine lock): a backend whose context belongs to a thread
+ *     (GL) hands it over itself (leave/enter below).
+ *   - Destroying something still in use by queued work is fine: the backend
+ *     defers it.
+ */
+#ifndef PCRECOMP_GFX_H
+#define PCRECOMP_GFX_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint32_t gfx_texture;
+typedef uint32_t gfx_buffer;
+typedef uint32_t gfx_shader;
+typedef uint32_t gfx_pipeline;
+
+/* ---- formats ---- */
+typedef enum {
+    GFX_FMT_NONE = 0,
+    GFX_FMT_RGBA8,          /* bytes R, G, B, A */
+    GFX_FMT_RGBA4,          /* 16 bits, R in the top nibble to A in the bottom */
+    GFX_FMT_D16,            /* depth */
+    GFX_FMT_D24S8,          /* depth and stencil */
+    GFX_FMT_COUNT
+} gfx_format;
+
+enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4 };
+
+typedef struct {
+    int w, h, levels;
+    gfx_format fmt;
+    unsigned use;           /* GFX_USE_*: a target starts opaque black, a depth buffer cleared */
+} gfx_texture_desc;
+
+/* How a texture is read: Direct3D's sampler states, decoded. */
+enum { GFX_FILTER_NEAREST = 0, GFX_FILTER_LINEAR = 1 };
+enum { GFX_MIP_NONE = 0, GFX_MIP_NEAREST = 1, GFX_MIP_LINEAR = 2 };
+enum { GFX_WRAP_REPEAT = 0, GFX_WRAP_MIRROR, GFX_WRAP_CLAMP, GFX_WRAP_BORDER };
+typedef struct {
+    uint8_t min, mag, mip;  /* GFX_FILTER_*, GFX_FILTER_*, GFX_MIP_* */
+    uint8_t u, v;           /* GFX_WRAP_* */
+    uint8_t aniso;          /* 1: off */
+} gfx_sampler;
+
+/* ---- buffers ---- */
+typedef enum { GFX_BUF_VERTEX = 0, GFX_BUF_INDEX, GFX_BUF_KINDS } gfx_buffer_kind;
+
+/* ---- shaders and pipelines ---- */
+typedef enum { GFX_STAGE_VERTEX = 0, GFX_STAGE_FRAGMENT, GFX_STAGES } gfx_stage;
+/* The shader language a backend takes (gfx_caps.lang). */
+typedef enum { GFX_LANG_GLSL_ES300 = 1 } gfx_lang;
+
+typedef enum {              /* a vertex attribute in memory */
+    GFX_VF_FLOAT1 = 0, GFX_VF_FLOAT2, GFX_VF_FLOAT3, GFX_VF_FLOAT4,
+    GFX_VF_UBYTE4N,         /* four bytes as 0..1, in memory order (a D3DCOLOR is B, G, R, A) */
+    GFX_VF_UBYTE4,
+    GFX_VF_SHORT2, GFX_VF_SHORT4, GFX_VF_SHORT2N, GFX_VF_SHORT4N,
+    GFX_VF_USHORT2N, GFX_VF_USHORT4N,
+    GFX_VF_COUNT
+} gfx_vertex_format;
+
+enum { GFX_TOPO_POINTS = 0, GFX_TOPO_LINES, GFX_TOPO_TRIANGLES };
+enum { GFX_PRIM_POINTS = 0, GFX_PRIM_LINES, GFX_PRIM_LINE_STRIP, GFX_PRIM_TRIANGLES, GFX_PRIM_TRIANGLE_STRIP,
+       GFX_PRIM_TRIANGLE_FAN };
+/* Culling, as the guest's screen shows the winding (Direct3D's D3DCULL). */
+enum { GFX_CULL_NONE = 0, GFX_CULL_CW, GFX_CULL_CCW };
+/* Comparisons in Direct3D's order (D3DCMP_NEVER = 1 is GFX_CMP_NEVER = 0). */
+enum { GFX_CMP_NEVER = 0, GFX_CMP_LESS, GFX_CMP_EQUAL, GFX_CMP_LEQUAL, GFX_CMP_GREATER, GFX_CMP_NOTEQUAL,
+       GFX_CMP_GEQUAL, GFX_CMP_ALWAYS };
+enum {                      /* blend factors */
+    GFX_BLEND_ZERO = 0, GFX_BLEND_ONE, GFX_BLEND_SRC_COLOR, GFX_BLEND_INV_SRC_COLOR, GFX_BLEND_SRC_ALPHA,
+    GFX_BLEND_INV_SRC_ALPHA, GFX_BLEND_DST_ALPHA, GFX_BLEND_INV_DST_ALPHA, GFX_BLEND_DST_COLOR,
+    GFX_BLEND_INV_DST_COLOR, GFX_BLEND_SRC_ALPHA_SAT, GFX_BLEND_CONSTANT, GFX_BLEND_INV_CONSTANT
+};
+enum { GFX_BLENDOP_ADD = 0, GFX_BLENDOP_SUBTRACT, GFX_BLENDOP_REV_SUBTRACT, GFX_BLENDOP_MIN, GFX_BLENDOP_MAX };
+
+#define GFX_MAX_ATTRIBS 16
+typedef struct { uint8_t location, format; uint16_t offset; } gfx_attrib;
+
+/* Everything a draw fixes that pipeline APIs bake in. Compared as bytes:
+ * clear it before filling it. */
+typedef struct {
+    gfx_shader vs, fs;
+    uint16_t stride;
+    uint8_t nattribs;
+    uint8_t topology;                       /* GFX_TOPO_*: the class; the draw names the primitive */
+    gfx_attrib attrib[GFX_MAX_ATTRIBS];
+    uint8_t cull;                           /* GFX_CULL_* */
+    uint8_t depth_test, depth_write, depth_func;
+    uint8_t blend, src, dst, op, src_a, dst_a, op_a;
+    uint8_t write_mask;                     /* 1 R, 2 G, 4 B, 8 A */
+    uint8_t color_fmt, depth_fmt;           /* what it draws into (GFX_FMT_*; NONE: no depth) */
+} gfx_pipeline_desc;
+
+/* ---- draws ---- */
+typedef struct {
+    uint8_t prim;                           /* GFX_PRIM_* */
+    uint8_t index_size;                     /* 0: not indexed; 2 or 4 */
+    gfx_buffer vb;
+    size_t vb_offset;                       /* where vertex 0 is */
+    gfx_buffer ib;
+    size_t ib_offset;                       /* where the first index is */
+    int first;                              /* the first vertex, not indexed */
+    int count;                              /* vertices, or indices */
+} gfx_draw_desc;
+
+enum { GFX_CLEAR_COLOR = 1, GFX_CLEAR_DEPTH = 2, GFX_CLEAR_STENCIL = 4 };
+
+/* ---- the device ---- */
+typedef struct {
+    const char *title;
+    int w, h;
+    int headless;                           /* no window: draw offscreen (test runs) */
+    int stream;                             /* stream per-draw data through one ring (else a buffer each) */
+    int read_quarter;                       /* GL under an emulator that reads back a quarter of each row */
+} gfx_open_desc;
+
+typedef struct {
+    const char *name;                       /* "OpenGL ES 3", ... */
+    gfx_lang lang;
+    int flip_y;                             /* clip-space y must be negated (rows are stored bottom first) */
+    int z_minus1;                           /* clip-space z runs -1..1 */
+    int max_texture;
+    int rgba4;                              /* GFX_FMT_RGBA4 is kept as such (else as RGBA8) */
+} gfx_caps;
+
+typedef struct gfx_backend {
+    int  (*open)(const gfx_open_desc *d);               /* the window too, unless headless: 0 if it worked */
+    void (*caps)(gfx_caps *c);
+    void *(*window)(void);                              /* the SDL_Window, or NULL */
+    void (*drawable_size)(int *w, int *h);              /* the window's pixels */
+
+    gfx_texture (*texture_create)(const gfx_texture_desc *d);
+    void (*texture_upload)(gfx_texture t, int level, int x, int y, int w, int h, const void *px, int row_bytes);
+    int  (*texture_read)(gfx_texture t, int x, int y, int w, int h, uint8_t *rgba);   /* a target's pixels */
+    void (*texture_destroy)(gfx_texture t);
+
+    gfx_buffer (*buffer_create)(gfx_buffer_kind k, size_t size, const void *data);
+    void (*buffer_update)(gfx_buffer b, size_t offset, size_t size, const void *data);
+    void (*buffer_destroy)(gfx_buffer b);
+    /* Data for one draw: copied into a ring; where it went. */
+    void (*stream)(gfx_buffer_kind k, const void *data, size_t size, size_t align, gfx_buffer *b, size_t *offset);
+
+    gfx_shader (*shader_create)(gfx_stage st, const char *source);  /* in caps.lang; 0 if it did not compile */
+    void (*shader_destroy)(gfx_shader s);
+    gfx_pipeline (*pipeline_create)(const gfx_pipeline_desc *d);   /* 0 if the shaders do not link */
+    void (*pipeline_destroy)(gfx_pipeline p);
+
+    void (*set_targets)(gfx_texture color, gfx_texture depth);
+    void (*set_viewport)(int x, int y, int w, int h, float zmin, float zmax);
+    void (*set_scissor)(int on, int x, int y, int w, int h);
+    void (*set_blend_color)(const float rgba[4]);
+    void (*set_pipeline)(gfx_pipeline p);
+    /* A stage's constant block (vec4s): copied; sent to the pipeline's program
+     * before its next draw unless that program already has this version. */
+    void (*set_constants)(gfx_stage st, const float *vec4s, int count, uint32_t version);
+    void (*set_texture)(int slot, gfx_texture t, const gfx_sampler *s);
+    void (*draw)(const gfx_draw_desc *d);
+    void (*clear)(unsigned flags, const float rgba[4], float z, unsigned stencil, int x, int y, int w, int h);
+    /* Copy a rectangle, scaled: from and to are left, top, right, bottom. */
+    void (*blit)(gfx_texture from, const int *fr, gfx_texture to, const int *tr, int linear);
+    /* Show a target in the window, as large as fits, its shape kept. */
+    void (*present)(gfx_texture t, int w, int h, int vsync);
+
+    /* Threads: this one stops drawing for now (waiting: it is about to block). */
+    void (*leave)(int waiting);
+    const char *(*last_error)(void);
+} gfx_backend;
+
+extern const gfx_backend gfx_gles;                     /* gfx_gles.c */
+
+/* The host's yield, for a backend that must wait for a context's owner to
+ * let go (win32hle sets it to hle_yield). */
+extern void (*gfx_yield)(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* PCRECOMP_GFX_H */
