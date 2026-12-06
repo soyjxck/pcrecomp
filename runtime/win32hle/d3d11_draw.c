@@ -19,6 +19,7 @@
  * buffers on the GPU and reads back from it, more than the backend's
  * targets (four), instance step rates above one.
  */
+#ifdef HLE_WITH_D3D11                          /* (it needs a gfx backend: runtime/gfx) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -696,3 +697,4 @@ void d3d11d_present(d3d11_resource *back, int sync_interval) {
     g_frame++;
     if (g_log) fprintf(stderr, "[d3d11] frame %u: %d pipelines\n", g_frame, g_npipes);
 }
+#endif /* HLE_WITH_D3D11 */

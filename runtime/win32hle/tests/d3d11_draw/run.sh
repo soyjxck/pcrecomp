@@ -18,7 +18,7 @@ RT=$(cd "$HERE/../../.." && pwd)
 W=$RT/win32hle
 OUT=${TMPDIR:-/tmp}/d3d11_draw_test
 rm -rf "$OUT"; mkdir -p "$OUT/vk" "$OUT/es"
-CF="-std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$W -I$RT/gfx"
+CF="-std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DHLE_WITH_D3D11 -I$W -I$RT/gfx"
 gcc $CF -o "$OUT/drawtest" "$HERE/drawtest.c" "$W/d3d11_draw.c" "$W/d3d11_format.c" "$W/dxbc.c" "$W/dxbc_glsl.c" || exit 1
 fail=0
 "$OUT/drawtest" "$OUT/vk" "$W/tests/dxbc" "$HERE" 1 || fail=1

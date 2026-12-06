@@ -9,6 +9,7 @@
  * texture for (three-channel 32-bit, signed 16-bit, 5:6:5, ...) are vertex
  * data only, or nothing.
  */
+#ifdef HLE_WITH_D3D11
 #include "d3d11_priv.h"
 
 _Static_assert(DXGI_FMT_R8G8B8A8_UNORM == 28 && DXGI_FMT_D24_UNORM_S8_UINT == 45 && DXGI_FMT_D16_UNORM == 55 &&
@@ -122,3 +123,4 @@ const d3d11_fmt *d3d11_format(uint32_t dxgi) {
     if (dxgi == 0 || dxgi >= DXGI_FMT_COUNT || !g_fmt[dxgi].bytes) return NULL;
     return &g_fmt[dxgi];
 }
+#endif /* HLE_WITH_D3D11 */
