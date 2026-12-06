@@ -36,8 +36,16 @@ enum {                          /* D3DFORMAT */
     D3DFMT_G32R32F = 115, D3DFMT_A32B32G32R32F = 116,
     /* four-character codes: block compressed, 4x4 pixels a block */
     D3DFMT_DXT1 = 0x31545844, D3DFMT_DXT2 = 0x32545844, D3DFMT_DXT3 = 0x33545844, D3DFMT_DXT4 = 0x34545844,
-    D3DFMT_DXT5 = 0x35545844, D3DFMT_ATI1 = 0x31495441, D3DFMT_ATI2 = 0x32495441
+    D3DFMT_DXT5 = 0x35545844, D3DFMT_ATI1 = 0x31495441, D3DFMT_ATI2 = 0x32495441,
+    /* depth textures read as they are (the vendors' four-character codes) */
+    D3DFMT_INTZ = 0x5A544E49, D3DFMT_DF24 = 0x34324644, D3DFMT_DF16 = 0x36314644
 };
+/* A depth format a texture may have (D3DUSAGE_DEPTHSTENCIL); compared: a shadow map read through a comparison. */
+static inline int d3d9_depth_texture_fmt(int fmt) {
+    return fmt == D3DFMT_D16 || fmt == D3DFMT_D24S8 || fmt == D3DFMT_D24X8 || fmt == D3DFMT_D32 || fmt == D3DFMT_INTZ ||
+           fmt == D3DFMT_DF24 || fmt == D3DFMT_DF16;
+}
+static inline int d3d9_depth_compared(int fmt) { return fmt == D3DFMT_D16 || fmt == D3DFMT_D24S8 || fmt == D3DFMT_D24X8 || fmt == D3DFMT_D32; }
 enum { D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2, D3DPOOL_SCRATCH = 3 };
 enum { D3DUSAGE_RENDERTARGET = 1, D3DUSAGE_DEPTHSTENCIL = 2, D3DUSAGE_WRITEONLY = 8, D3DUSAGE_DYNAMIC = 0x200,
        D3DUSAGE_AUTOGENMIPMAP = 0x400 };

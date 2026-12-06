@@ -105,7 +105,7 @@ static const VkDeviceSize g_ring_size[R_KINDS] = { 16u << 20, 4u << 20, 8u << 20
 #define CHUNKS 16
 typedef struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; gfx_buffer h; } chunk_t;
 typedef struct { chunk_t chunk[CHUNKS]; int nchunk, cur; VkDeviceSize at; } ring_t;
-typedef enum { DEAD_IMAGE, DEAD_BUFFER, DEAD_PIPELINE, DEAD_SHADER } dead_kind;
+typedef enum { DEAD_IMAGE, DEAD_BUFFER, DEAD_PIPELINE, DEAD_SHADER, DEAD_VIEW } dead_kind;
 typedef struct { dead_kind kind; uint64_t a, b, c; } dead_t;
 typedef struct {
     VkCommandBuffer cmd;
@@ -145,6 +145,7 @@ static void bury_now(frame_t *f) {
             break;
         case DEAD_PIPELINE: vkDestroyPipeline(g_dev, (VkPipeline)(uintptr_t)d->a, NULL); break;
         case DEAD_SHADER: vkDestroyShaderModule(g_dev, (VkShaderModule)(uintptr_t)d->a, NULL); break;
+        case DEAD_VIEW: vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->a, NULL); break;
         }
     }
     f->ndead = 0;
@@ -156,6 +157,7 @@ typedef struct {
     VkImage img;
     VkDeviceMemory mem;
     VkImageView view;
+    VkImageView view_s;                        /* a depth texture's view for sampling: depth alone */
     VkFormat fmt;
     VkImageAspectFlags aspect;
     VkImageLayout layout;
@@ -216,6 +218,8 @@ static VkSampler sampler_for(const gfx_sampler *s, int levels) {
     si.minLod = 0.0f;
     si.maxLod = k.mip == GFX_MIP_NONE ? 0.25f : VK_LOD_CLAMP_NONE;   /* no mips: the first level only, as GL's MAX_LEVEL */
     si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    si.compareEnable = k.compare != 0;
+    si.compareOp = (VkCompareOp)(k.compare ? k.compare - 1 : 0);
     VkSampler v = VK_NULL_HANDLE;
     vkCreateSampler(g_dev, &si, NULL, &v);
     if (g_nsamplers < 256) g_samplers[g_nsamplers].s = k, g_samplers[g_nsamplers].v = v, g_nsamplers++;
@@ -249,7 +253,7 @@ static struct {
 } g_cur;
 /* 1x1 black, a 2D texture, a cube and a volume: what a shader's sampler
  * reads when the draw gives it nothing, or something of another kind. */
-static gfx_texture g_dummy[3];
+static gfx_texture g_dummy[4];                 /* 2D, cube, 3D, and a depth texture (at 1: lit) for a shadow sampler */
 static int is_target(gfx_texture h) {
     for (int c = 0; c < g_want.ncolor; c++) if (g_want.color[c] == h) return 1;
     return 0;
@@ -515,6 +519,10 @@ static int vk_open(const gfx_open_desc *d) {
         VkQueryPoolCreateInfo qp = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, QSLOTS, 0 };
         if (vkCreateQueryPool(g_dev, &qp, NULL, &g_qpool) != VK_SUCCESS) g_queries = 0;
     }
+    {
+        gfx_texture_desc dd = { 1, 1, 1, GFX_FMT_D16, GFX_USE_DEPTH | GFX_USE_SAMPLED };
+        g_dummy[3] = vk_texture_create(&dd);
+    }
     for (int k = 0; k < 3; k++) {
         static const uint8_t black[4] = { 0, 0, 0, 255 };
         gfx_texture_desc dd = { 1, 1, 1, GFX_FMT_RGBA8, GFX_USE_SAMPLED, k, 1 };
@@ -641,7 +649,8 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
     ii.imageType = t->type == GFX_TEX_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, ii.format = t->fmt;
     ii.extent = (VkExtent3D){ (uint32_t)d->w, (uint32_t)d->h, (uint32_t)t->depth };
     ii.mipLevels = (uint32_t)t->levels, ii.arrayLayers = (uint32_t)t->layers, ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ii.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    ii.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       ((d->use & GFX_USE_SAMPLED) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)
                      : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        ((d->use & GFX_USE_TARGET) && t->type == GFX_TEX_2D ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE, ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -666,6 +675,16 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
         vi.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], vi.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
     }
     vkCreateImageView(g_dev, &vi, NULL, &t->view);
+    if (depth && (d->use & GFX_USE_SAMPLED)) {         /* sampled: through a view of the depth alone, swizzled as asked */
+        static const VkComponentSwizzle sw[7] = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                                  VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO,
+                                                  VK_COMPONENT_SWIZZLE_ONE };
+        VkImageViewCreateInfo sv = vi;
+        sv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        sv.components.r = sw[d->swizzle[0] < 7 ? d->swizzle[0] : 0], sv.components.g = sw[d->swizzle[1] < 7 ? d->swizzle[1] : 0];
+        sv.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], sv.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
+        vkCreateImageView(g_dev, &sv, NULL, &t->view_s);
+    }
     t->used = 1, t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if ((d->use & (GFX_USE_TARGET | GFX_USE_DEPTH)) && t->type == GFX_TEX_2D) {   /* a target starts opaque black, a depth buffer cleared */
         to_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -733,6 +752,7 @@ static void vk_texture_destroy(gfx_texture h) {
     tex_t *t = T(h);
     if (!t) return;
     bury(DEAD_IMAGE, (uint64_t)(uintptr_t)t->img, (uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->view);
+    if (t->view_s) bury(DEAD_VIEW, (uint64_t)(uintptr_t)t->view_s, 0, 0);
     for (int u = 0; u < SLOTS; u++) if (g_want.tex[u].t == h) g_want.tex[u].t = 0;
     for (int c = 0; c < g_want.ncolor; c++) if (g_want.color[c] == h) g_want.color[c] = 0;
     if (g_want.depth == h) g_want.depth = 0;
@@ -813,8 +833,8 @@ static gfx_shader vk_shader_create(gfx_stage stage, const char *src) {
         memset(g_shd[i].slot, 0, sizeof g_shd[i].slot);
         /* What each texture slot is declared as ("uniform samplerCube u_t3"):
          * a draw puts a picture of that kind behind every one. */
-        static const char *const kind[3] = { "sampler2D u_t", "samplerCube u_t", "sampler3D u_t" };
-        for (int k = 0; k < 3; k++)
+        static const char *const kind[4] = { "sampler2D u_t", "samplerCube u_t", "sampler3D u_t", "sampler2DShadow u_t" };
+        for (int k = 0; k < 4; k++)
             for (const char *s = src; (s = strstr(s, kind[k])) != NULL; s += strlen(kind[k])) {
                 int n = s[strlen(kind[k])] - '0';
                 if (n >= 0 && n < SLOTS) g_shd[i].slot[n] = (uint8_t)(k + 1);
@@ -1025,9 +1045,9 @@ static void vk_draw(const gfx_draw_desc *dd) {
     tex_t *bound[SLOTS] = { 0 };
     for (int u = 0; u < SLOTS; u++) {
         if (!p->slot[u]) continue;
-        int kind = p->slot[u] - 1;
+        int kind = p->slot[u] - 1;                 /* 3: a shadow sampler, which wants a depth texture */
         tex_t *t = g_want.tex[u].t ? T(g_want.tex[u].t) : NULL;
-        if (!t || t->type != kind || is_target(g_want.tex[u].t)) t = T(g_dummy[kind]);
+        if (!t || is_target(g_want.tex[u].t) || (kind == 3 ? !t->view_s : t->type != kind)) t = T(g_dummy[kind]);
         if (!t) continue;
         if (t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) to_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         bound[u] = t;
@@ -1056,7 +1076,8 @@ static void vk_draw(const gfx_draw_desc *dd) {
                                           VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &ub[i], NULL };
     for (int u = 0; u < SLOTS; u++) {
         if (!bound[u]) continue;
-        im[u] = (VkDescriptorImageInfo){ sampler_for(&g_want.tex[u].s, bound[u]->levels), bound[u]->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        im[u] = (VkDescriptorImageInfo){ sampler_for(&g_want.tex[u].s, bound[u]->levels), bound[u]->view_s ? bound[u]->view_s : bound[u]->view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, VK_NULL_HANDLE, (uint32_t)(2 + u), 0, 1,
                                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im[u], NULL, NULL };
     }

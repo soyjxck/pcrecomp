@@ -64,7 +64,7 @@ static void once(const char *what) {
 
 static int is_depth(int fmt) {
     return fmt == D3DFMT_D16 || fmt == D3DFMT_D16_LOCKABLE || fmt == D3DFMT_D24S8 || fmt == D3DFMT_D24X8 ||
-           fmt == D3DFMT_D32;
+           fmt == D3DFMT_D32 || fmt == D3DFMT_D32F_LOCKABLE || fmt == D3DFMT_INTZ || fmt == D3DFMT_DF24 || fmt == D3DFMT_DF16;
 }
 
 /* ---- surfaces and textures ------------------------------------------------------ */
@@ -108,7 +108,10 @@ d3d9_texture *d3d9_texture_of(uint32_t obj) {
 uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, int usage, int fmt, int pool) {
     if (type == D3D9_TEX_CUBE) h = w;
     if (type != D3D9_TEX_VOLUME) depth = 1;
-    if (w <= 0 || h <= 0 || depth <= 0 || !d3d9_fmt_known(fmt)) return 0;
+    int dtex = (usage & D3DUSAGE_DEPTHSTENCIL) && d3d9_depth_texture_fmt(fmt);       /* a depth texture: drawn into as depth, read */
+    if (w <= 0 || h <= 0 || depth <= 0 || (!d3d9_fmt_known(fmt) && !dtex)) return 0;
+    if (dtex && type != D3D9_TEX_2D) return 0;
+    if (dtex) levels = 1;
     if (type == D3D9_TEX_VOLUME && (usage & D3DUSAGE_RENDERTARGET)) return 0;
     int full = 1, big = w > h ? w : h;
     if (depth > big) big = depth;
@@ -307,7 +310,7 @@ static void s_GetDesc(void) {
 }
 static uint32_t surface_lock(d3d9_surface *s, uint32_t out, uint32_t rect, uint32_t flags) {
     if (!out || s->kind == D3D9_SURF_BACK || s->kind == D3D9_SURF_DEPTH ||
-        (s->kind == D3D9_SURF_LEVEL && (s->usage & D3DUSAGE_RENDERTARGET)))
+        (s->kind == D3D9_SURF_LEVEL && (s->usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL))))
         return D3DERR_INVALIDCALL;                  /* only a target made lockable can be locked */
     if (!d3d9_surface_bits(s)) return D3DERR_OUTOFVIDEOMEMORY;
     if (s->kind == D3D9_SURF_TARGET) {              /* what has been drawn into it comes back first */
@@ -1476,7 +1479,8 @@ static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapte
     int fmt = (int)A32(6), ok = A32(2) == 1;
     uint32_t use = A32(4);
     if (use & (0x10000 | 0x40000 | 0x100000)) ok = 0;   /* sRGB reads and writes, vertex textures: not here */
-    if (use & D3DUSAGE_DEPTHSTENCIL) ok = ok && is_depth(fmt);
+    if (use & D3DUSAGE_DEPTHSTENCIL)                    /* a depth buffer; as a texture, those that can be read */
+        ok = ok && is_depth(fmt) && (A32(5) != D3DRTYPE_TEXTURE || d3d9_depth_texture_fmt(fmt));
     else if (use & D3DUSAGE_RENDERTARGET)                                  /* not into cubes or volumes */
         ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE && d3d9_draw_format_ok(fmt, 1);
     else ok = ok && d3d9_fmt_known(fmt) && d3d9_draw_format_ok(fmt, 0);

@@ -31,8 +31,14 @@ int main(int argc, char **argv) {
         FILE *f = fopen(out, "w");
         fprintf(f, "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler3D;\nprecision highp samplerCube;\n");
         fprintf(f, "uniform vec4 c[%d];\nuniform ivec4 ci_[16];\nuniform bool cb_[16];\n#define ci(k) ci_[k]\n#define cb(k) cb_[k]\n", in.consts > 0 ? in.consts : 1);
-        for (int s = 0; s < 16; s++)
-            if (in.sampler[s]) fprintf(f, "uniform %s s%d;\n", in.sampler[s] == D3D9_SM_TEX_CUBE ? "samplerCube" : in.sampler[s] == D3D9_SM_TEX_VOLUME ? "sampler3D" : "sampler2D", s);
+        for (int s = 0; s < 16; s++) {
+            if (!in.sampler[s]) continue;
+            fprintf(f, "uniform %s s%d;\n", in.sampler[s] == D3D9_SM_TEX_CUBE ? "samplerCube" : in.sampler[s] == D3D9_SM_TEX_VOLUME ? "sampler3D" : "sampler2D", s);
+            if (in.sampler[s] == D3D9_SM_TEX_2D)          /* the lookups, as plain texture lookups */
+                fprintf(f, "#define TEX2D_s%d(c) texture(s%d, (c).xy)\n#define TEX2DP_s%d(c) textureProj(s%d, (c))\n"
+                           "#define TEX2DB_s%d(c) texture(s%d, (c).xy, (c).w)\n#define TEX2DL_s%d(c) textureLod(s%d, (c).xy, (c).w)\n"
+                           "#define TEX2DD_s%d(c, x, y) textureGrad(s%d, (c).xy, (x).xy, (y).xy)\n", s, s, s, s, s, s, s, s, s, s);
+        }
         if (in.stage == D3D9_SM_VERTEX) {
             for (int i = 0; i < 16; i++) if (in.in[i].declared) fprintf(f, "layout(location = %d) in vec4 v%d;\n", i, i);
             fprintf(f, "vec4 oPos, oD0, oD1, oFog, oPts, oT0, oT1, oT2, oT3, oT4, oT5, oT6, oT7;\n");

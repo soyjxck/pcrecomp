@@ -100,7 +100,8 @@ typedef struct {
     int type;                                  /* GFX_TEX_* */
     GLenum target;                             /* GL_TEXTURE_2D, _CUBE_MAP, _3D */
     unsigned defined;                          /* levels GL has storage for, a bit each (2D; cube and 3D have it all from the start) */
-    struct { int min, mag, u, v, w, aniso; } samp;  /* what GL was last told */
+    int rb;                                    /* a depth buffer that is a renderbuffer (one never sampled) */
+    struct { int min, mag, u, v, w, aniso, cmp; } samp;  /* what GL was last told */
 } tex_t;
 typedef struct { int used; GLuint name; GLenum target; size_t size; } buf_t;
 typedef struct { int used; GLuint name; gfx_stage st; } shd_t;
@@ -430,7 +431,15 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
         if (t->type == GFX_TEX_CUBE) glTexStorage2D(GL_TEXTURE_CUBE_MAP, t->levels, inner, d->w, d->h);
         else glTexStorage3D(GL_TEXTURE_3D, t->levels, inner, d->w, d->h, d->depth > 0 ? d->depth : 1);
         t->defined = ~0u;
+    } else if ((d->use & GFX_USE_DEPTH) && (d->use & GFX_USE_SAMPLED)) {     /* a depth texture */
+        glGenTextures(1, &t->name);
+        bind_tex(0, t->name);
+        glTexStorage2D(GL_TEXTURE_2D, 1, gfx_format_is_depth(d->fmt) ? g_glfmt[d->fmt].inner : GL_DEPTH24_STENCIL8, d->w, d->h);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST), t->samp.min = GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST), t->samp.mag = GL_NEAREST;
+        t->defined = ~0u;
     } else if (d->use & GFX_USE_DEPTH) {
+        t->rb = 1;
         glGenRenderbuffers(1, &t->name);
         glBindRenderbuffer(GL_RENDERBUFFER, t->name);
         glRenderbufferStorage(GL_RENDERBUFFER, gfx_format_is_depth(d->fmt) ? g_glfmt[d->fmt].inner : GL_DEPTH24_STENCIL8, d->w, d->h);
@@ -446,7 +455,7 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
             t->defined = ~0u;
         }
     }
-    if (!(d->use & (GFX_USE_TARGET | GFX_USE_DEPTH)) && (d->swizzle[0] | d->swizzle[1] | d->swizzle[2] | d->swizzle[3])) {
+    if (!(d->use & GFX_USE_TARGET) && !t->rb && (d->swizzle[0] | d->swizzle[1] | d->swizzle[2] | d->swizzle[3])) {
         static const GLint sw[7] = { 0, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE };
         static const GLint self[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
         for (int k = 0; k < 4; k++)
@@ -525,7 +534,7 @@ static void gl_texture_destroy(gfx_texture h) {
     tex_t *t = T(h);
     if (!t) return;
     forget_fbs(h);
-    if (t->use & GFX_USE_DEPTH) retire(0, t->name, 0, 0, 0, 0); else retire(t->name, 0, 0, 0, 0, 0);
+    if (t->rb) retire(0, t->name, 0, 0, 0, 0); else retire(t->name, 0, 0, 0, 0, 0);
     for (int u = 0; u < 8; u++) if (g_want.tex[u].t == h) g_want.tex[u].t = 0;
     for (int c = 0; c < g_want.ncolor; c++) if (g_want.color[c] == h) g_want.color[c] = 0;
     if (g_want.depth == h) g_want.depth = 0;
@@ -552,7 +561,9 @@ static GLuint fbo_for(const gfx_texture *color, int n, gfx_texture depth) {
     if (n > 1) glDrawBuffers(n, bufs);
     if (d) {
         int stencil = gfx_format_has_stencil(d->fmt);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->name);
+        GLenum at = stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+        if (d->rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, at, GL_RENDERBUFFER, d->name);
+        else glFramebufferTexture2D(GL_FRAMEBUFFER, at, GL_TEXTURE_2D, d->name, 0);
     }
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE)
@@ -852,9 +863,9 @@ static void apply_sampler(int unit, tex_t *t, const gfx_sampler *s) {
     int mag = s->mag == GFX_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
     static const int wrap[] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
     int u = wrap[s->u & 3], v = wrap[s->v & 3], w = wrap[s->w & 3];
-    int aniso = s->aniso > 1 ? s->aniso : 1;
-    if ((t->samp.min != min || t->samp.mag != mag || t->samp.u != u || t->samp.v != v ||
-         (t->type != GFX_TEX_2D && t->samp.w != w) || (g_have_aniso && t->samp.aniso != aniso)) && g_active_unit != unit)
+    int aniso = s->aniso > 1 ? s->aniso : 1, cmp = s->compare;
+    if (((t->samp.cmp != cmp && gfx_format_is_depth(t->fmt)) || t->samp.min != min || t->samp.mag != mag || t->samp.u != u ||
+         t->samp.v != v || (t->type != GFX_TEX_2D && t->samp.w != w) || (g_have_aniso && t->samp.aniso != aniso)) && g_active_unit != unit)
         glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
     if (t->samp.min != min) glTexParameteri(tg, GL_TEXTURE_MIN_FILTER, min), t->samp.min = min;
     if (t->samp.mag != mag) glTexParameteri(tg, GL_TEXTURE_MAG_FILTER, mag), t->samp.mag = mag;
@@ -862,6 +873,11 @@ static void apply_sampler(int unit, tex_t *t, const gfx_sampler *s) {
     if (t->samp.v != v) glTexParameteri(tg, GL_TEXTURE_WRAP_T, v), t->samp.v = v;
     if (t->type != GFX_TEX_2D && t->samp.w != w) glTexParameteri(tg, GL_TEXTURE_WRAP_R, w), t->samp.w = w;
     if (g_have_aniso && t->samp.aniso != aniso) glTexParameterf(tg, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso), t->samp.aniso = aniso;
+    if (gfx_format_is_depth(t->fmt) && t->samp.cmp != cmp) {       /* a shadow map: compared, and filtered as such */
+        glTexParameteri(tg, GL_TEXTURE_COMPARE_MODE, cmp ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
+        if (cmp) glTexParameteri(tg, GL_TEXTURE_COMPARE_FUNC, GL_NEVER + (GLenum)(cmp - 1));
+        t->samp.cmp = cmp;
+    }
 }
 
 static void set_array(unsigned loc, const gfx_attrib *a, int stride, size_t base) {

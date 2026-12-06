@@ -180,14 +180,24 @@ static gfx_texture target_of(d3d9_surface *s) {
     }
     return *h;
 }
+static gfx_format depth_format(int fmt) {
+    if (fmt == D3DFMT_D16 || fmt == D3DFMT_D16_LOCKABLE || fmt == D3DFMT_DF16) return GFX_FMT_D16;
+    if (fmt == D3DFMT_D32F_LOCKABLE) return GFX_FMT_D32F;
+    return GFX_FMT_D24S8;
+}
+/* A depth buffer: a surface's own, or a depth texture's level (then the
+ * backend's depth texture, which draws read: INTZ and its kin as the depth
+ * in every channel, the others through a comparison). */
 static gfx_texture depth_of(d3d9_surface *s) {
     if (!s || !g_gfx) return 0;
-    if (!s->hw) {
-        gfx_texture_desc d = { s->w, s->h, 1, s->fmt == D3DFMT_D16 || s->fmt == D3DFMT_D16_LOCKABLE ? GFX_FMT_D16 : GFX_FMT_D24S8,
-                               GFX_USE_DEPTH };
-        s->hw = g_gfx->texture_create(&d);
+    int tex = s->kind == D3D9_SURF_LEVEL && s->tex;
+    gfx_texture *h = tex ? &s->tex->hw : &s->hw;
+    if (!*h) {
+        gfx_texture_desc d = { s->w, s->h, 1, depth_format(s->fmt), GFX_USE_DEPTH | (tex ? GFX_USE_SAMPLED : 0) };
+        if (tex && !d3d9_depth_compared(s->fmt)) d.swizzle[0] = d.swizzle[1] = d.swizzle[2] = d.swizzle[3] = GFX_SWZ_R;
+        *h = g_gfx->texture_create(&d);
     }
-    return s->hw;
+    return *h;
 }
 void d3d9_draw_forget_surface(d3d9_surface *s) {
     if (hw_of(s) == &s->hw && s->hw) {
@@ -474,6 +484,7 @@ static gfx_texture texture_ready_wide(d3d9_texture *t, tex_format tf) {
     return t->hw;
 }
 static gfx_texture texture_ready(d3d9_texture *t) {
+    if (t->usage & D3DUSAGE_DEPTHSTENCIL) return depth_of(t->level[0]);      /* what was drawn into it */
     if (t->usage & D3DUSAGE_RENDERTARGET) return t->type == D3D9_TEX_2D ? target_of(t->level[0]) : 0;
     tex_format tf = tex_format_of(t->fmt);
     if (tf.up != UP_OLD) return texture_ready_wide(t, tf);
@@ -531,6 +542,7 @@ static gfx_texture texture_ready(d3d9_texture *t) {
 static gfx_sampler sampler_now(int stage) {
     const uint32_t *ss = d3d9.ss[stage];
     gfx_sampler s;
+    memset(&s, 0, sizeof s);                   /* (compared as bytes by a backend's cache) */
     s.min = ss[D3DSAMP_MINFILTER] >= D3DTEXF_LINEAR ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST;
     s.mag = ss[D3DSAMP_MAGFILTER] >= D3DTEXF_LINEAR ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST;
     s.mip = ss[D3DSAMP_MIPFILTER] == D3DTEXF_NONE ? GFX_MIP_NONE : ss[D3DSAMP_MIPFILTER] >= D3DTEXF_LINEAR ? GFX_MIP_LINEAR : GFX_MIP_NEAREST;
@@ -702,6 +714,7 @@ typedef struct {
     uint8_t atest, spec_add;
     uint8_t targets;                                   /* colour targets a pixel shader writes (oC0 to oC3) */
     uint8_t clip;                                      /* the user clip planes on, a bit each */
+    uint8_t shadow;                                    /* pixel shader samplers with a depth texture to compare, a bit each */
     int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
     uint32_t colors;                                   /* shader inputs that are D3DCOLOR, a bit each */
 } prog_key;
@@ -982,7 +995,25 @@ static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t
     sbuf b = { 0 };
     fragment_head(&b, p->npc, set);
     for (int i = 1; i < k->targets; i++) sb(&b, "layout(location = %d) out vec4 o_color%d;\n", i, i);
-    for (int s = 0; s < 8; s++) if (in->sampler[s]) sampler_decl(&b, s, in->sampler[s]), sb(&b, "#define s%d u_t%d\n", s, s);
+    for (int s = 0; s < 8; s++) {
+        if (!in->sampler[s]) continue;
+        int shadow = in->sampler[s] == D3D9_SM_TEX_2D && (k->shadow >> s & 1);
+        if (shadow) {
+            if (vk_lang()) sb(&b, "layout(set = 0, binding = %d) uniform sampler2DShadow u_t%d;\n", 2 + s, s);
+            else sb(&b, "uniform highp sampler2DShadow u_t%d;\n", s);
+        } else sampler_decl(&b, s, in->sampler[s]);
+        sb(&b, "#define s%d u_t%d\n", s, s);
+        if (in->sampler[s] != D3D9_SM_TEX_2D) continue;
+        /* the 2D lookups: a texture's, or a depth comparison with the coordinate's z (hardware shadows) */
+        if (shadow)
+            sb(&b, "#define TEX2D_s%d(c) vec4(texture(s%d, (c).xyz))\n#define TEX2DP_s%d(c) vec4(textureProj(s%d, (c)))\n"
+                   "#define TEX2DB_s%d(c) vec4(texture(s%d, (c).xyz))\n#define TEX2DL_s%d(c) vec4(textureLod(s%d, (c).xyz, (c).w))\n"
+                   "#define TEX2DD_s%d(c, x, y) vec4(textureGrad(s%d, (c).xyz, (x).xy, (y).xy))\n", s, s, s, s, s, s, s, s, s, s);
+        else
+            sb(&b, "#define TEX2D_s%d(c) texture(s%d, (c).xy)\n#define TEX2DP_s%d(c) textureProj(s%d, (c))\n"
+                   "#define TEX2DB_s%d(c) texture(s%d, (c).xy, (c).w)\n#define TEX2DL_s%d(c) textureLod(s%d, (c).xy, (c).w)\n"
+                   "#define TEX2DD_s%d(c, x, y) textureGrad(s%d, (c).xy, (x).xy, (y).xy)\n", s, s, s, s, s, s, s, s, s, s);
+    }
     sb(&b, "#define c u_pc\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\n", p->pc_fog, p->pc_aref);
     int_bool_macros(&b, "u_pc", p->pc_ci, p->pc_cb);
     sb(&b, "#define ddx(x) dFdx(x)\n#define ddy(x) dFdy(x)\n");     /* both backends' y runs down the picture */
@@ -1526,7 +1557,13 @@ static void draw_one(const d3d9_draw *d) {
     const elem *e_pos = lay->pos, *e_post = lay->post, *e_d0 = lay->d0, *e_d1 = lay->d1, *e_n = lay->n;
     gfx_texture targets[GFX_MAX_TARGETS];
     int nt = targets_now(targets);
-    if (ps) k.ps = ps->id, k.targets = (uint8_t)nt;
+    if (ps) {
+        k.ps = ps->id, k.targets = (uint8_t)nt;
+        for (int s = 0; s < 8; s++)                  /* hardware shadows: a 2D sampler with a depth texture to compare */
+            if (ps->info.sampler[s] == D3D9_SM_TEX_2D && d3d9.tex[s] && (d3d9.tex[s]->usage & D3DUSAGE_DEPTHSTENCIL) &&
+                d3d9_depth_compared(d3d9.tex[s]->fmt))
+                k.shadow |= (uint8_t)(1u << s);
+    }
     else                                        /* a pixel shader takes the texture stages' place */
         while (k.nstages < 8 && settle_stage(&k.st[k.nstages], k.nstages, d3d9.tex[k.nstages])) k.nstages++;
     int perspective = d3d9.proj[3] != 0.0f || d3d9.proj[7] != 0.0f || d3d9.proj[11] != 0.0f || d3d9.proj[15] != 1.0f;
@@ -1614,7 +1651,7 @@ static void draw_one(const d3d9_draw *d) {
         gfx_format tf = s ? target_format(s->fmt) : GFX_FMT_NONE;
         pd.color_fmt[i] = (uint8_t)(tf ? tf : GFX_FMT_RGBA8);           /* the target's own (Vulkan checks the two agree) */
     }
-    pd.depth_fmt = (uint8_t)(!d3d9.ds ? GFX_FMT_NONE : d3d9.ds->fmt == D3DFMT_D16 || d3d9.ds->fmt == D3DFMT_D16_LOCKABLE ? GFX_FMT_D16 : GFX_FMT_D24S8);
+    pd.depth_fmt = (uint8_t)(!d3d9.ds ? GFX_FMT_NONE : depth_format(d3d9.ds->fmt));
     if (rs[D3DRS_STENCILENABLE] && gfx_format_has_stencil((gfx_format)pd.depth_fmt)) {
         /* Clockwise faces take the stencil states; with two-sided stencil the
          * counter-clockwise ones take the CCW_ states, else the same. */
@@ -1631,6 +1668,7 @@ static void draw_one(const d3d9_draw *d) {
     g_gfx->set_pipeline(pl);
     for (int s = 0; s < 8; s++) {
         gfx_sampler sm = sampler_now(s);
+        if (k.shadow >> s & 1) sm.compare = 1 + GFX_CMP_LEQUAL;     /* lit where the pixel is no farther than what the map saw */
         g_gfx->set_texture(s, hwtex[s], hwtex[s] ? &sm : NULL);
     }
 

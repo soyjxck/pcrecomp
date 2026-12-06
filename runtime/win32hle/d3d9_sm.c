@@ -601,6 +601,19 @@ static void translate(tr_t *t, const ins_t *ins) {
         if (src_text(t, &s[0], a, sizeof a)) return;
         char swz[8] = "";
         if (s[1].swz != 0xE4u) swizzle_text(swz, s[1].swz);
+        if (ty == D3D9_SM_TEX_2D) {
+            /* A 2D lookup is a macro the program defines: a texture lookup, or with a
+             * depth texture bound for hardware shadows a comparison (the reference
+             * in .z), which only the draw knows. */
+            unsigned n = (unsigned)s[1].num;
+            if (ins->op == OP_TEXLDL) snprintf(v, sizeof v, "TEX2DL_s%u(%s)%s", n, a, swz);
+            else if (ins->op == OP_TEXLDD) {
+                if (src_text(t, &s[2], c, sizeof c) || src_text(t, &s[3], d, sizeof d)) return;
+                snprintf(v, sizeof v, "TEX2DD_s%u(%s, %s, %s)%s", n, a, c, d, swz);
+            } else snprintf(v, sizeof v, "%s_s%u(%s)%s", ins->ctrl == 1 ? "TEX2DP" : ins->ctrl == 2 ? "TEX2DB" : "TEX2D", n, a, swz);
+            assign(t, ins, v);
+            return;
+        }
         if (ins->op == OP_TEXLDL) snprintf(v, sizeof v, "textureLod(s%u, (%s).%s, (%s).w)%s", (unsigned)s[1].num, a, cp, a, swz);
         else if (ins->op == OP_TEXLDD) {
             if (src_text(t, &s[2], c, sizeof c) || src_text(t, &s[3], d, sizeof d)) return;

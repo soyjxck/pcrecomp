@@ -24,7 +24,7 @@ void d3d9_window_pump(void) {}
 void d3d9_surface_touched(d3d9_surface *s, int x, int y, int w, int h) { (void)s, (void)x, (void)y, (void)w, (void)h; }
 
 /* ---- the backend that keeps the text ---- */
-static int g_lang, g_nshader;
+static int g_lang, g_nshader, shadow_bad;
 static uint32_t g_sampled = ~0u, g_targets = ~0u;      /* the formats the stub says it samples and draws into */
 static gfx_texture_desc g_tex_desc[256];
 static int g_ntex;
@@ -76,7 +76,8 @@ static void f_sc(int on, int x, int y, int w, int h) { (void)on, (void)x, (void)
 static void f_bc(const float c[4]) { (void)c; }
 static void f_setpipe(gfx_pipeline p) { (void)p; }
 static void f_consts(gfx_stage st, const float *v, int n, uint32_t ver) { (void)st, (void)v, (void)n, (void)ver; }
-static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) { (void)s, (void)t, (void)sm; }
+static gfx_sampler g_last_smp[8];
+static void f_settex(int s, gfx_texture t, const gfx_sampler *sm) { (void)t; if (s >= 0 && s < 8 && sm) g_last_smp[s] = *sm; }
 static gfx_draw_desc g_last_dd;
 static void f_draw(const gfx_draw_desc *d) { g_last_dd = *d; }
 static void f_clear(unsigned f, const float c[4], float z, unsigned s, int x, int y, int w, int h) { (void)f, (void)c, (void)z, (void)s, (void)x, (void)y, (void)w, (void)h; }
@@ -293,6 +294,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/ps3_pred.ps_3_0.cso", cso); d3d9_vshader *ps3b = shader(p, 15);
     snprintf(p, sizeof p, "%s/ps3_mrt.ps_3_0.cso", cso); d3d9_vshader *mrt3 = shader(p, 16);
     snprintf(p, sizeof p, "%s/ps3_mrt.ps_2_0.cso", cso); d3d9_vshader *mrt2 = shader(p, 17);
+    snprintf(p, sizeof p, "%s/ps3_shadow.ps_3_0.cso", cso); d3d9_vshader *shadow3 = shader(p, 18);
     static d3d9_vdecl skin = { 0, 1, 6, { { 0, 0, D3DDECLTYPE_FLOAT4, 0, 0, 0 }, { 0, 16, D3DDECLTYPE_FLOAT4, 0, 1, 0 },
                                           { 0, 32, D3DDECLTYPE_D3DCOLOR, 0, 2, 0 }, { 0, 36, D3DDECLTYPE_FLOAT2, 0, 5, 0 } } };
     skin.n = 4;
@@ -405,7 +407,32 @@ int main(int argc, char **argv) {
         d3d9.vs = vs3, d3d9.ps = ps3;
         d3d9_draw_prims(&dr);
         d3d9.vs = NULL, d3d9.ps = NULL, d3d9.rs[D3DRS_CLIPPLANEENABLE] = 0;
+        /* hardware shadows: a D24S8 depth texture on s0 is read through a comparison; INTZ as it is */
+        {
+            static d3d9_surface dl;
+            static d3d9_texture dt;
+            memset(&dt, 0, sizeof dt), memset(&dl, 0, sizeof dl);
+            dt.type = D3D9_TEX_2D, dt.w = dt.h = 64, dt.depth = 1, dt.levels = 1, dt.faces = 1, dt.fmt = D3DFMT_D24S8;
+            dt.usage = D3DUSAGE_DEPTHSTENCIL, dt.level[0] = &dl;
+            dl.kind = D3D9_SURF_LEVEL, dl.w = dl.h = 64, dl.depth = 1, dl.fmt = D3DFMT_D24S8, dl.tex = &dt, dl.usage = D3DUSAGE_DEPTHSTENCIL;
+            d3d9.tex[0] = &dt;
+            d3d9.vs = vs3, d3d9.ps = shadow3;
+            d3d9_draw_prims(&dr);
+            if (g_last_smp[0].compare != 1 + GFX_CMP_LEQUAL) printf("shadow: s0 is not compared\n"), shadow_bad = 1;
+            if (g_last_smp[1].compare) printf("shadow: s1 is compared\n"), shadow_bad = 1;
+            gfx_texture_desc *td = &g_tex_desc[g_ntex & 255];
+            if (td->fmt != GFX_FMT_D24S8 || td->use != (GFX_USE_DEPTH | GFX_USE_SAMPLED)) printf("shadow: not a sampled depth texture\n"), shadow_bad = 1;
+            static d3d9_surface il;
+            static d3d9_texture it;
+            it = dt, il = dl, it.fmt = il.fmt = D3DFMT_INTZ, it.level[0] = &il, il.tex = &it, it.hw = il.hw = 0;    /* a texture of its own */
+            d3d9.tex[0] = &it;
+            d3d9_draw_prims(&dr);
+            td = &g_tex_desc[g_ntex & 255];
+            if (g_last_smp[0].compare || td->swizzle[3] != GFX_SWZ_R) printf("shadow: INTZ is not read as it is\n"), shadow_bad = 1;
+            d3d9.vs = NULL, d3d9.ps = NULL, d3d9.tex[0] = NULL;
+        }
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
-    return streams_test() | formats_test();
+    printf("shadow test: %s\n", shadow_bad ? "FAILED" : "ok");
+    return shadow_bad | streams_test() | formats_test();
 }

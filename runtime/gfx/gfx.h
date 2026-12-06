@@ -82,6 +82,9 @@ static inline int gfx_format_is_depth(gfx_format f) {
 }
 static inline int gfx_format_has_stencil(gfx_format f) { return f == GFX_FMT_D24S8 || f == GFX_FMT_D32FS8; }
 
+/* A depth buffer (GFX_USE_DEPTH) that is GFX_USE_SAMPLED as well is a depth
+ * texture: drawn into as depth, then read (a sampler that compares makes it
+ * a shadow map; its swizzle can spread the depth over every channel). */
 enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4 };
 enum { GFX_TEX_2D = 0, GFX_TEX_CUBE, GFX_TEX_3D };
 /* What a sampled texture's channel reads, when not itself: 1 + the channel
@@ -106,6 +109,7 @@ typedef struct {
     uint8_t u, v;           /* GFX_WRAP_* */
     uint8_t aniso;          /* 1: off */
     uint8_t w;              /* GFX_WRAP_*: the third coordinate (cube and 3D) */
+    uint8_t compare;        /* 0; else 1 + GFX_CMP_*: a depth texture's value compared with the lookup's reference */
 } gfx_sampler;
 
 /* ---- buffers ---- */

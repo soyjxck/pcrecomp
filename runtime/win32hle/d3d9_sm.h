@@ -17,7 +17,12 @@
  *   constants  c[] (vec4), ci(n) (ivec4), cb(n) (bool): the device's, with the
  *              shader's own def/defi/defb in place (the description lists
  *              them), indexed as the shader indexes them
- *   samplers   s0..s15, of the type the description says
+ *   samplers   s0..s15, of the type the description says; a 2D sampler's lookups
+ *              are macros of the coordinate (vec4): TEX2D_sN(c), TEX2DP_sN(c)
+ *              (projected), TEX2DB_sN(c) (bias in .w), TEX2DL_sN(c) (level in
+ *              .w), TEX2DD_sN(c, dx, dy) (gradients), each a vec4: a texture
+ *              lookup, or with a depth texture for hardware shadows a
+ *              comparison with .z (the wrapper knows which)
  * The text declares its own temporaries (r#, a0, aL, p0) and subroutines.
  */
 #ifndef D3D9_SM_H
