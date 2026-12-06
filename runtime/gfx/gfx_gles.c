@@ -41,6 +41,26 @@
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #endif
+/* OpenGL ES 3.1 and 3.2, which an ES 3.0 header may lack: the names, and the
+ * three functions (loaded when the context has them, so that a build against
+ * an ES 3.0 library links). */
+#ifndef GL_SHADER_STORAGE_BUFFER
+#define GL_SHADER_STORAGE_BUFFER 0x90D2
+#define GL_COMPUTE_SHADER 0x91B9
+#define GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS 0x90DD
+#define GL_MAX_IMAGE_UNITS 0x8F38
+#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
+#endif
+#ifndef GL_GEOMETRY_SHADER
+#define GL_GEOMETRY_SHADER 0x8DD9
+#endif
+#ifndef GL_READ_WRITE
+#define GL_READ_WRITE 0x88BA
+#endif
+static void (*p_glDispatchCompute)(GLuint, GLuint, GLuint);
+static void (*p_glMemoryBarrier)(GLbitfield);
+static void (*p_glBindImageTexture)(GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum);
+static int g_es_minor;                         /* the context's OpenGL ES 3.x */
 
 /* How GL keeps each format: the internal format, and for uploads the format
  * and type (a compressed one: none). Compressed and 16-bit normalised ones
@@ -88,6 +108,7 @@ static pthread_t g_owner;
 static int g_owned;                            /* the context is some thread's: g_owner's */
 static volatile int g_wanted;                  /* another thread is waiting for it */
 static int g_have_aniso, g_max_tex = 4096, g_max_targets = 1, g_trace, g_swap_interval = -1;
+static GLint g_uniform_align = 256, g_max_ssbo, g_max_images;
 static char g_error[256];
 
 /* ---- handles: an index into a table, plus one ---- */
@@ -107,9 +128,9 @@ typedef struct { int used; GLuint name; GLenum target; size_t size; } buf_t;
 typedef struct { int used; GLuint name; gfx_stage st; } shd_t;
 typedef struct {
     int used;
-    GLuint vs, fs, id;
-    GLint loc[GFX_STAGES];                     /* u_vc, u_pc */
-    uint32_t sent[GFX_STAGES];                 /* the constant versions it has, + 1 */
+    GLuint vs, gs, fs, id;
+    GLint loc[GFX_CONST_STAGES];                     /* u_vc, u_pc */
+    uint32_t sent[GFX_CONST_STAGES];                 /* the constant versions it has, + 1 */
 } prog_t;
 typedef struct {
     int used;
@@ -168,7 +189,8 @@ static void forget_fbs(gfx_texture t) {
 }
 
 /* ---- what GL was last told ---- */
-static GLuint g_cur_fbo = ~0u, g_cur_prog, g_cur_tex[8][3];   /* per unit and GFX_TEX_*: the name + 1, 0 unknown */
+#define UNITS 96                               /* texture units this keeps track of */
+static GLuint g_cur_fbo = ~0u, g_cur_prog, g_cur_tex[UNITS][3];   /* per unit and GFX_TEX_*: the name + 1, 0 unknown */
 static int g_active_unit;
 static GLuint g_cur_vb, g_cur_ib;              /* the buffers bound for vertices and for indices */
 /* What the vertex arrays were last pointed at: a buffer, where its first
@@ -210,9 +232,9 @@ static struct {
     float bcolor[4];
     int pipe;                                  /* index + 1 */
     struct { gfx_texture t; gfx_sampler s; } tex[8];
-    float consts[GFX_STAGES][1024][4];
-    int nconsts[GFX_STAGES];
-    uint32_t version[GFX_STAGES];
+    float consts[GFX_CONST_STAGES][1024][4];
+    int nconsts[GFX_CONST_STAGES];
+    uint32_t version[GFX_CONST_STAGES];
 } g_want;
 
 static void bind_fbo(GLuint f) { if (g_cur_fbo != f) glBindFramebuffer(GL_FRAMEBUFFER, f), g_cur_fbo = f; }
@@ -266,7 +288,7 @@ static int enter(void) {
     for (int i = 0; i < g_nretired; i++) {
         if (g_retired[i].tex) {
             glDeleteTextures(1, &g_retired[i].tex);
-            for (int u = 0; u < 8; u++) for (int k = 0; k < 3; k++) if (g_cur_tex[u][k] == g_retired[i].tex + 1) g_cur_tex[u][k] = 0;
+            for (int u = 0; u < UNITS; u++) for (int k = 0; k < 3; k++) if (g_cur_tex[u][k] == g_retired[i].tex + 1) g_cur_tex[u][k] = 0;
         }
         if (g_retired[i].rb) glDeleteRenderbuffers(1, &g_retired[i].rb);
         if (g_retired[i].fbo) { glDeleteFramebuffers(1, &g_retired[i].fbo); if (g_cur_fbo == g_retired[i].fbo) g_cur_fbo = ~0u; }
@@ -291,11 +313,14 @@ static int open_headless(void) {
     EGLint major, minor, n = 0;
     EGLConfig cfg;
     static const EGLint want[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE };
-    static const EGLint version[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
     if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &major, &minor)) return -1;
     eglBindAPI(EGL_OPENGL_ES_API);
     if (!eglChooseConfig(dpy, want, &cfg, 1, &n) || n < 1) return -1;
-    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, version);
+    EGLContext ctx = EGL_NO_CONTEXT;
+    for (int m = 2; m >= 0 && ctx == EGL_NO_CONTEXT; m--) {       /* the highest OpenGL ES 3 there is */
+        const EGLint version[] = { EGL_CONTEXT_MAJOR_VERSION, 3, 0x30FB /* EGL_CONTEXT_MINOR_VERSION */, m, EGL_NONE };
+        ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, version);
+    }
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) return -1;
     g_egl_dpy = dpy, g_egl_ctx = ctx;
     return 0;
@@ -310,7 +335,10 @@ static int open_window(int w, int h) {
     g_win = SDL_CreateWindow(g_cfg.title ? g_cfg.title : "Direct3D", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                              SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!g_win) { snprintf(g_error, sizeof g_error, "no window: %s", SDL_GetError()); return -1; }
-    g_ctx = SDL_GL_CreateContext(g_win);
+    for (int m = 2; m >= 0 && !g_ctx; m--) {         /* the highest OpenGL ES 3 there is */
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, m);
+        g_ctx = SDL_GL_CreateContext(g_win);
+    }
     if (!g_ctx) { snprintf(g_error, sizeof g_error, "no OpenGL ES 3 context: %s", SDL_GetError()); return -1; }
     return 0;
 }
@@ -349,6 +377,19 @@ static int gl_open(const gfx_open_desc *d) {
     g_trace = getenv("HLE_D3D9_TRACE") != NULL;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &g_max_tex);
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &g_max_targets);
+    glGetIntegerv(GL_MINOR_VERSION, &g_es_minor);
+    if (g_es_minor >= 1) {
+#ifdef GLES_HAVE_EGL_HEADLESS
+        void *(*get)(const char *) = g_win ? SDL_GL_GetProcAddress : (void *(*)(const char *))eglGetProcAddress;
+#else
+        void *(*get)(const char *) = SDL_GL_GetProcAddress;
+#endif
+        *(void **)&p_glDispatchCompute = get("glDispatchCompute");
+        *(void **)&p_glMemoryBarrier = get("glMemoryBarrier");
+        *(void **)&p_glBindImageTexture = get("glBindImageTexture");
+    }
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &g_uniform_align);
+    if (g_es_minor >= 1) glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &g_max_ssbo), glGetIntegerv(GL_MAX_IMAGE_UNITS, &g_max_images);
     if (g_max_targets > GFX_MAX_TARGETS) g_max_targets = GFX_MAX_TARGETS;
     if (g_max_targets < 1) g_max_targets = 1;
     fprintf(stderr, "[d3d9] %s, %s (%s)\n", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
@@ -372,6 +413,18 @@ static void gl_caps(gfx_caps *c) {
     c->write_mask_each = 0;                    /* glColorMaski is OpenGL ES 3.2 */
     c->queries = 1, c->query_exact = 0;        /* GL_ANY_SAMPLES_PASSED_CONSERVATIVE: whether, not how many */
     c->sampled = g_sampled, c->target = g_targets;
+    c->geometry = g_es_minor >= 2, c->compute = c->storage = g_es_minor >= 1 && p_glDispatchCompute && p_glMemoryBarrier;
+    c->uniform_align = g_uniform_align > 0 ? g_uniform_align : 256;
+    c->lang11 = g_es_minor >= 2 ? GFX_LANG_GLSL_ES320 : 0;
+    /* Each kind has numbers of its own in GL: uniform buffers 14 a stage, texture
+     * units 16 a stage; storage buffers and images 8 a stage where there are
+     * enough, else every stage from 0 */
+    for (int s = 0; s < GFX_STAGES; s++) {
+        c->binding_base[s][GFX_RES_UNIFORM - 1] = (uint16_t)(14 * s);
+        c->binding_base[s][GFX_RES_SAMPLED - 1] = (uint16_t)(16 * s);
+        c->binding_base[s][GFX_RES_STORAGE - 1] = (uint16_t)(g_max_ssbo >= 32 ? 8 * s : 0);
+        c->binding_base[s][GFX_RES_IMAGE - 1] = (uint16_t)(g_max_images >= 32 ? 8 * s : 0);
+    }
 }
 static void *gl_window(void) { return g_win; }
 static void gl_drawable_size(int *w, int *h) {
@@ -595,7 +648,8 @@ static gfx_buffer gl_buffer_create(gfx_buffer_kind k, size_t size, const void *d
 }
 static void bind_buffer(const buf_t *b) {
     if (b->target == GL_ARRAY_BUFFER) { if (g_cur_vb != b->name) glBindBuffer(GL_ARRAY_BUFFER, b->name), g_cur_vb = b->name; }
-    else if (g_cur_ib != b->name) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->name), g_cur_ib = b->name;
+    else if (b->target == GL_ELEMENT_ARRAY_BUFFER) { if (g_cur_ib != b->name) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b->name), g_cur_ib = b->name; }
+    else glBindBuffer(b->target, b->name);    /* uniforms, storage: a binding of their own, nothing else moved */
 }
 static void gl_buffer_update(gfx_buffer h, size_t offset, size_t size, const void *data) {
     buf_t *b = B(h);
@@ -617,7 +671,8 @@ static void gl_buffer_destroy(gfx_buffer h) {
  * small draws. A range is written through a mapping that asks for no
  * waiting (nothing still being drawn is overwritten). */
 typedef struct { GLenum target; size_t room, cap, at; GLuint name; } stream_t;
-static stream_t g_stream[GFX_BUF_KINDS] = { { GL_ARRAY_BUFFER, 4u << 20, 0, 0, 0 }, { GL_ELEMENT_ARRAY_BUFFER, 1u << 20, 0, 0, 0 } };
+static stream_t g_stream[GFX_BUF_KINDS] = { { GL_ARRAY_BUFFER, 4u << 20, 0, 0, 0 }, { GL_ELEMENT_ARRAY_BUFFER, 1u << 20, 0, 0, 0 },
+                                            { GL_UNIFORM_BUFFER, 2u << 20, 0, 0, 0 } };
 static gfx_buffer g_stream_h[GFX_BUF_KINDS];
 static void gl_stream(gfx_buffer_kind k, const void *src, size_t n, size_t align, gfx_buffer *bh, size_t *offset) {
     *bh = 0, *offset = 0;
@@ -654,7 +709,8 @@ static void gl_stream(gfx_buffer_kind k, const void *src, size_t n, size_t align
 /* ---- shaders and pipelines ---- */
 static gfx_shader gl_shader_create(gfx_stage stage, const char *src) {
     if (!enter()) return 0;
-    GLenum kind = stage == GFX_STAGE_VERTEX ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER;
+    GLenum kind = stage == GFX_STAGE_VERTEX ? GL_VERTEX_SHADER : stage == GFX_STAGE_GEOMETRY ? GL_GEOMETRY_SHADER :
+                  stage == GFX_STAGE_COMPUTE ? GL_COMPUTE_SHADER : GL_FRAGMENT_SHADER;
     GLuint s = glCreateShader(kind);
     GLint ok = 0;
     glShaderSource(s, 1, &src, NULL);
@@ -678,15 +734,17 @@ static void gl_shader_destroy(gfx_shader h) {
     retire(0, 0, 0, 0, 0, s->name);
     memset(s, 0, sizeof *s);
 }
-static int program_for(GLuint vs, GLuint fs) {
-    for (int i = 0; i < g_nprog; i++) if (g_prog[i].used && g_prog[i].vs == vs && g_prog[i].fs == fs) return i;
+static int program_for(GLuint vs, GLuint gs, GLuint fs) {      /* (a compute program: vs alone) */
+    for (int i = 0; i < g_nprog; i++) if (g_prog[i].used && g_prog[i].vs == vs && g_prog[i].gs == gs && g_prog[i].fs == fs) return i;
     int i = new_slot(g_prog, sizeof g_prog[0], &g_nprog, MAX_PROG);
     if (i < 0) return -1;
     prog_t *p = &g_prog[i];
     memset(p, 0, sizeof *p);
     GLint ok = 0;
     p->id = glCreateProgram();
-    glAttachShader(p->id, vs), glAttachShader(p->id, fs);
+    glAttachShader(p->id, vs);
+    if (gs) glAttachShader(p->id, gs);
+    if (fs) glAttachShader(p->id, fs);
     glLinkProgram(p->id);
     glGetProgramiv(p->id, GL_LINK_STATUS, &ok);
     if (!ok) {
@@ -696,7 +754,7 @@ static int program_for(GLuint vs, GLuint fs) {
         glDeleteProgram(p->id);
         return -1;
     }
-    p->used = 1, p->vs = vs, p->fs = fs;
+    p->used = 1, p->vs = vs, p->gs = gs, p->fs = fs;
     glUseProgram(p->id), g_cur_prog = p->id;
     char name[8];
     for (int u = 0; u < 8; u++) {
@@ -711,9 +769,9 @@ static int program_for(GLuint vs, GLuint fs) {
 static uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 1099511628211ull; }
 static gfx_pipeline gl_pipeline_create(const gfx_pipeline_desc *d) {
     for (int i = 0; i < g_npipe; i++) if (g_pipe[i].used && !memcmp(&g_pipe[i].d, d, sizeof *d)) return (gfx_pipeline)(i + 1);
-    shd_t *vs = SLOT(g_shd, g_nshd, d->vs), *fs = SLOT(g_shd, g_nshd, d->fs);
-    if (!vs || !fs || !enter()) return 0;
-    int pr = program_for(vs->name, fs->name);
+    shd_t *vs = SLOT(g_shd, g_nshd, d->vs), *fs = SLOT(g_shd, g_nshd, d->fs), *gs = SLOT(g_shd, g_nshd, d->gs);
+    if (!vs || !fs || (d->gs && !gs) || !enter()) return 0;
+    int pr = program_for(vs->name, gs ? gs->name : 0, fs->name);
     if (pr < 0) return 0;
     int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
     if (i < 0) { fprintf(stderr, "[gles] out of pipelines\n"); return 0; }
@@ -900,15 +958,119 @@ static void enable_arrays(unsigned want) {
     g_enabled = want;
 }
 
+/* ---- Direct3D 10/11's resource model ---- */
+static gfx_buffer gl_buffer_create_use(unsigned use, size_t size, const void *data) {
+    gfx_buffer h = gl_buffer_create(use & GFX_BUFUSE_INDEX ? GFX_BUF_INDEX : GFX_BUF_VERTEX, size, data);
+    buf_t *b = B(h);
+    /* bound where it is wanted at the time; its own target only says where it is filled from */
+    if (b && !(use & (GFX_BUFUSE_VERTEX | GFX_BUFUSE_INDEX))) b->target = use & GFX_BUFUSE_STORAGE ? GL_SHADER_STORAGE_BUFFER : GL_UNIFORM_BUFFER;
+    return h;
+}
+#define MAX_LAYOUTS 256
+static gfx_layout_desc *g_layouts[MAX_LAYOUTS];
+static int g_nlayouts;
+static gfx_layout gl_layout_create(const gfx_layout_desc *d) {
+    size_t n = offsetof(gfx_layout_desc, r) + (size_t)d->n * sizeof d->r[0];
+    for (int i = 0; i < g_nlayouts; i++) if (!memcmp(g_layouts[i], d, n)) return (gfx_layout)(i + 1);
+    if (g_nlayouts >= MAX_LAYOUTS || d->n > GFX_MAX_RESOURCES) return 0;
+    gfx_layout_desc *c = malloc(sizeof *c);
+    if (!c) return 0;
+    memcpy(c, d, n);
+    g_layouts[g_nlayouts] = c;
+    return (gfx_layout)++g_nlayouts;
+}
+/* A view: a texture from a level, so many levels (GL's base and max level, set when it is bound). */
+typedef struct { int used; gfx_texture t; int first, levels; } view_t;
+#define MAX_VIEWS 8192
+static view_t g_views[MAX_VIEWS];
+static int g_nviews;
+static gfx_view gl_view_create(gfx_texture t, int first_level, int levels) {
+    int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS);
+    if (i < 0) return 0;
+    g_views[i].used = 1, g_views[i].t = t, g_views[i].first = first_level, g_views[i].levels = levels;
+    return (gfx_view)(i + 1);
+}
+static void gl_view_destroy(gfx_view v) { view_t *w = SLOT(g_views, g_nviews, v); if (w) memset(w, 0, sizeof *w); }
+#define BINDINGS 192
+static struct { gfx_buffer b; size_t off, size; gfx_view v; gfx_sampler s; } g_bind[GFX_RES_KINDS][BINDINGS];
+static void gl_bind_uniform(int i, gfx_buffer b, size_t off, size_t size) {
+    if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_UNIFORM][i].b = b, g_bind[GFX_RES_UNIFORM][i].off = off, g_bind[GFX_RES_UNIFORM][i].size = size;
+}
+static void gl_bind_storage(int i, gfx_buffer b, size_t off, size_t size) {
+    if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_STORAGE][i].b = b, g_bind[GFX_RES_STORAGE][i].off = off, g_bind[GFX_RES_STORAGE][i].size = size;
+}
+static void gl_bind_sampled(int i, gfx_view v, const gfx_sampler *s) {
+    if (i < 0 || i >= BINDINGS) return;
+    g_bind[GFX_RES_SAMPLED][i].v = v;
+    if (s) g_bind[GFX_RES_SAMPLED][i].s = *s;
+}
+static void gl_bind_image(int i, gfx_view v) { if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_IMAGE][i].v = v; }
+/* Everything a layout names, at its bindings: a texture on the unit of its number. */
+static void bind_resources(gfx_layout l) {
+    if (!l || l > (gfx_layout)g_nlayouts) return;
+    const gfx_layout_desc *d = g_layouts[l - 1];
+    for (int i = 0; i < d->n; i++) {
+        const gfx_resource *r = &d->r[i];
+        int k = r->kind, n = r->binding;
+        if (n >= BINDINGS || k <= 0 || k >= GFX_RES_KINDS) continue;
+        if (k == GFX_RES_UNIFORM || k == GFX_RES_STORAGE) {
+            buf_t *b = B(g_bind[k][n].b);
+            GLenum tg = k == GFX_RES_UNIFORM ? GL_UNIFORM_BUFFER : GL_SHADER_STORAGE_BUFFER;
+            if (b && g_bind[k][n].size) glBindBufferRange(tg, (GLuint)n, b->name, (GLintptr)g_bind[k][n].off, (GLsizeiptr)g_bind[k][n].size);
+            else glBindBufferBase(tg, (GLuint)n, 0);
+            continue;
+        }
+        view_t *v = SLOT(g_views, g_nviews, g_bind[k][n].v);
+        tex_t *t = v ? T(v->t) : NULL;
+        if (k == GFX_RES_IMAGE) {
+            if (t && p_glBindImageTexture) {
+                gfx_format f = t->fmt;
+                p_glBindImageTexture((GLuint)n, t->name, v->first, GL_TRUE, 0, GL_READ_WRITE,
+                                     g_glfmt[f].inner ? g_glfmt[f].inner : GL_RGBA8);
+            }
+            continue;
+        }
+        if (n >= UNITS) continue;
+        for (int kind = 0; kind < 3; kind++) bind_tex_as(n, kind, t && t->type == kind ? t->name : 0);
+        if (!t) continue;
+        apply_sampler(n, t, &g_bind[k][n].s);
+        if (v->first || v->levels) {           /* the view's levels */
+            glTexParameteri(t->target, GL_TEXTURE_BASE_LEVEL, v->first);
+            glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, v->levels ? v->first + v->levels - 1 : t->levels - 1);
+        }
+    }
+}
+static gfx_pipeline gl_compute_create(gfx_shader cs, gfx_layout layout) {
+    shd_t *s = SLOT(g_shd, g_nshd, cs);
+    if (!s || !enter()) return 0;
+    int pr = program_for(s->name, 0, 0);
+    if (pr < 0) return 0;
+    int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
+    if (i < 0) return 0;
+    memset(&g_pipe[i], 0, sizeof g_pipe[i]);
+    g_pipe[i].used = 1, g_pipe[i].prog = pr, g_pipe[i].d.vs = cs, g_pipe[i].d.layout = layout;
+    return (gfx_pipeline)(i + 1);
+}
+static void gl_dispatch(gfx_pipeline h, uint32_t x, uint32_t y, uint32_t z) {
+    pipe_t *p = SLOT(g_pipe, g_npipe, h);
+    if (!p || !p_glDispatchCompute || !enter()) return;
+    bind_resources(p->d.layout);
+    GLuint id = g_prog[p->prog].id;
+    if (g_cur_prog != id) glUseProgram(id), g_cur_prog = id;
+    p_glDispatchCompute(x, y, z);
+    if (p_glMemoryBarrier) p_glMemoryBarrier(GL_ALL_BARRIER_BITS);      /* what it wrote, seen by all that follows */
+}
+
 static void gl_draw(const gfx_draw_desc *dd) {
     static const GLenum mode[] = { GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN };
     pipe_t *p = g_want.pipe ? &g_pipe[g_want.pipe - 1] : NULL;
     if (!p || !p->used || dd->prim > GFX_PRIM_TRIANGLE_FAN || !enter()) return;
     for (int s = 0; s < GFX_MAX_STREAMS; s++) if ((p->streams >> s & 1) && !B(dd->vb[s])) return;
     prog_t *pr = &g_prog[p->prog];
+    if (p->d.layout) bind_resources(p->d.layout);
     /* textures first: binding one may disturb nothing else, but a target
      * made for it does (target_storage) */
-    for (int u = 0; u < 8; u++) {
+    for (int u = 0; !p->d.layout && u < 8; u++) {
         /* Every kind on every unit: the texture where the draw has one, else
          * none, which reads as black (not a texture left there by a draw
          * before, which a shader's other samplers would see). */
@@ -918,7 +1080,7 @@ static void gl_draw(const gfx_draw_desc *dd) {
     }
     apply_state(p);
     if (g_cur_prog != pr->id) glUseProgram(pr->id), g_cur_prog = pr->id;
-    for (int st = 0; st < GFX_STAGES; st++)
+    for (int st = 0; st < GFX_CONST_STAGES; st++)
         if (pr->loc[st] >= 0 && g_want.nconsts[st] && pr->sent[st] != g_want.version[st] + 1) {
             glUniform4fv(pr->loc[st], g_want.nconsts[st], &g_want.consts[st][0][0]);
             pr->sent[st] = g_want.version[st] + 1;
@@ -991,7 +1153,7 @@ static void quad_blit(tex_t *from, const int *fr, const int *tr, int tw, int th,
             "#version 300 es\nprecision mediump float;\nuniform sampler2D u_t0;\nin vec2 v_uv;\nout vec4 o_color;\n"
             "void main() { o_color = vec4(texture(u_t0, v_uv).rgb, 1.0); }\n";
         gfx_shader v = gl_shader_create(GFX_STAGE_VERTEX, vsrc), f = gl_shader_create(GFX_STAGE_FRAGMENT, fsrc);
-        int pr = v && f ? program_for(g_shd[v - 1].name, g_shd[f - 1].name) : -1;
+        int pr = v && f ? program_for(g_shd[v - 1].name, 0, g_shd[f - 1].name) : -1;
         if (pr < 0) return;
         program = g_prog[pr].id;
         u_rect = glGetUniformLocation(program, "u_rect");
@@ -1111,4 +1273,6 @@ const gfx_backend gfx_gles = {
     gl_draw, gl_clear, gl_blit, gl_present,
     gl_query_create, gl_query_begin, gl_query_end, gl_query_result, gl_query_destroy,
     gl_leave, gl_last_error,
+    gl_buffer_create_use, gl_layout_create, gl_view_create, gl_view_destroy, gl_bind_uniform, gl_bind_sampled, gl_bind_storage,
+    gl_bind_image, gl_compute_create, gl_dispatch,
 };

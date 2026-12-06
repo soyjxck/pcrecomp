@@ -1341,11 +1341,11 @@ static void stage_coords(ffp_stage *st, int i, const elem *const *sets) {
 /* A stage's constants, with a version that moves only when they change: the
  * backend sends a program what it does not already have. One counter for
  * every block of a stage, so that two blocks never share a version. */
-static uint32_t g_cversion[GFX_STAGES];
+static uint32_t g_cversion[GFX_CONST_STAGES];
 static void constants(gfx_stage st, const float *v, int n) {
-    static float last[GFX_STAGES][VC_FFP_MAX][4];
-    static int last_n[GFX_STAGES];
-    static uint32_t version[GFX_STAGES];
+    static float last[GFX_CONST_STAGES][VC_FFP_MAX][4];
+    static int last_n[GFX_CONST_STAGES];
+    static uint32_t version[GFX_CONST_STAGES];
     if (n > VC_FFP_MAX) n = VC_FFP_MAX;
     if (n != last_n[st] || version[st] != g_cversion[st] || memcmp(last[st], v, (size_t)n * 16)) {
         memcpy(last[st], v, (size_t)n * 16);

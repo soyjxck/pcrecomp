@@ -59,6 +59,8 @@ static VkCommandPool g_cmd_pool;
 static VkFormat g_depth24;                     /* D24S8, or what the device has instead */
 static int g_rgba4, g_aniso, g_independent_blend, g_max_targets = 1;
 static int g_queries, g_query_precise;         /* occlusion queries (host query reset), and exact counts */
+static int g_geometry;                         /* geometry shaders */
+static uint32_t g_max_push = 32;               /* descriptors a push set may hold */
 static uint32_t g_sampled, g_targets;          /* the formats the device samples and draws into, a bit each */
 static int g_open;
 
@@ -158,6 +160,7 @@ typedef struct {
     VkDeviceMemory mem;
     VkImageView view;
     VkImageView view_s;                        /* a depth texture's view for sampling: depth alone */
+    VkComponentMapping comps;                  /* the swizzle it is sampled through */
     VkFormat fmt;
     VkImageAspectFlags aspect;
     VkImageLayout layout;
@@ -170,7 +173,8 @@ typedef struct {
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize size; int stream; } buf_t;
 /* slot: what each texture slot of a shader is declared as (GFX_TEX_* + 1; 0 unused) */
 typedef struct { int used; VkShaderModule mod; gfx_stage st; uint8_t slot[SLOTS]; } shd_t;
-typedef struct { int used; gfx_pipeline_desc d; VkPipeline pipe; uint8_t slot[SLOTS]; unsigned streams; } pipe_t;
+/* a pipeline: graphics, or compute (then d.vs is its shader); its pipeline layout (Direct3D 9's, or its gfx_layout's) */
+typedef struct { int used, compute; gfx_pipeline_desc d; VkPipeline pipe; VkPipelineLayout pl; uint8_t slot[SLOTS]; unsigned streams; } pipe_t;
 #define MAX_TEX 16384
 #define MAX_BUF 8192
 #define MAX_SHD 2048
@@ -237,9 +241,9 @@ static struct {
     float bcolor[4];
     int pipe;
     struct { gfx_texture t; gfx_sampler s; } tex[SLOTS];
-    float consts[GFX_STAGES][1024][4];
-    int nconsts[GFX_STAGES];
-    uint32_t version[GFX_STAGES];
+    float consts[GFX_CONST_STAGES][1024][4];
+    int nconsts[GFX_CONST_STAGES];
+    uint32_t version[GFX_CONST_STAGES];
 } g_want;
 /* what the command buffer has been told */
 static struct {
@@ -247,9 +251,9 @@ static struct {
     gfx_texture color[GFX_MAX_TARGETS], depth;
     int ncolor;
     VkPipeline pipe;
-    uint32_t sent_version[GFX_STAGES];         /* + 1: 0 none this frame */
-    VkDeviceSize const_at[GFX_STAGES], const_size[GFX_STAGES];
-    VkBuffer const_buf[GFX_STAGES];
+    uint32_t sent_version[GFX_CONST_STAGES];         /* + 1: 0 none this frame */
+    VkDeviceSize const_at[GFX_CONST_STAGES], const_size[GFX_CONST_STAGES];
+    VkBuffer const_buf[GFX_CONST_STAGES];
 } g_cur;
 /* 1x1 black, a 2D texture, a cube and a volume: what a shader's sampler
  * reads when the draw gives it nothing, or something of another kind. */
@@ -337,7 +341,7 @@ static int chunk_make(int k, chunk_t *c) {
     if (make_buffer(g_ring_size[k], g_ring_use[k], VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                     &c->buf, &c->mem, &map) != 0) return -1;
     c->map = (uint8_t *)map;
-    c->h = k == R_VERTEX || k == R_INDEX ? stream_handle(c->buf) : 0;
+    c->h = k == R_VERTEX || k == R_INDEX || k == R_UNIFORM ? stream_handle(c->buf) : 0;
     return 0;
 }
 static VkDeviceSize ring_put(int k, const void *src, VkDeviceSize n, VkDeviceSize align) {
@@ -457,6 +461,7 @@ static int vk_open(const gfx_open_desc *d) {
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13 };
     f2.features.occlusionQueryPrecise = have.occlusionQueryPrecise;
     f2.features.textureCompressionBC = have.textureCompressionBC;      /* DXT and its kin, kept as they come */
+    f2.features.geometryShader = have.geometryShader, g_geometry = have.geometryShader;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     f2.features.fillModeNonSolid = have.fillModeNonSolid;
     f2.features.independentBlend = have.independentBlend;     /* a write mask for each target */
@@ -467,6 +472,12 @@ static int vk_open(const gfx_open_desc *d) {
     if (vkCreateDevice(g_phys, &di, NULL, &g_dev) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan device made (push descriptors?)"); goto fail; }
     vkGetDeviceQueue(g_dev, g_qfamily, 0, &g_queue);
     p_vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
+    {
+        VkPhysicalDevicePushDescriptorPropertiesKHR pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pp };
+        vkGetPhysicalDeviceProperties2(g_phys, &p2);
+        if (pp.maxPushDescriptors) g_max_push = pp.maxPushDescriptors;
+    }
     if (!p_vkCmdPushDescriptorSetKHR) { snprintf(g_error, sizeof g_error, "no vkCmdPushDescriptorSetKHR"); goto fail; }
 
     g_depth24 = format_has(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D24_UNORM_S8_UINT
@@ -595,6 +606,13 @@ static void vk_caps(gfx_caps *c) {
     c->write_mask_each = g_independent_blend;
     c->queries = g_queries, c->query_exact = g_query_precise;
     c->sampled = g_sampled, c->target = g_targets;
+    c->geometry = g_geometry, c->compute = c->storage = 1;
+    c->uniform_align = (int)g_props.limits.minUniformBufferOffsetAlignment;
+    c->lang11 = GFX_LANG_GLSL_VK450;
+    /* one set: each stage a range of 64 numbers, its kinds within it */
+    static const uint16_t within[GFX_RES_KINDS - 1] = { 0, 16, 56, 48 };          /* uniforms, sampled, storage, images */
+    for (int s = 0; s < GFX_STAGES; s++)
+        for (int k = 0; k < GFX_RES_KINDS - 1; k++) c->binding_base[s][k] = (uint16_t)(64 * s + within[k]);
 }
 static void *vk_window(void) { return g_win; }
 static void vk_drawable_size(int *w, int *h) {
@@ -674,6 +692,7 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
         vi.components.r = sw[d->swizzle[0] < 7 ? d->swizzle[0] : 0], vi.components.g = sw[d->swizzle[1] < 7 ? d->swizzle[1] : 0];
         vi.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], vi.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
     }
+    t->comps = vi.components;
     vkCreateImageView(g_dev, &vi, NULL, &t->view);
     if (depth && (d->use & GFX_USE_SAMPLED)) {         /* sampled: through a view of the depth alone, swizzled as asked */
         static const VkComponentSwizzle sw[7] = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
@@ -793,7 +812,7 @@ static void vk_buffer_destroy(gfx_buffer h) {
     memset(b, 0, sizeof *b);
 }
 static void vk_stream(gfx_buffer_kind k, const void *data, size_t size, size_t align, gfx_buffer *bh, size_t *offset) {
-    int r = k == GFX_BUF_INDEX ? R_INDEX : R_VERTEX;
+    int r = k == GFX_BUF_INDEX ? R_INDEX : k == GFX_BUF_UNIFORM ? R_UNIFORM : R_VERTEX;
     *offset = (size_t)ring_put(r, data, size, align ? align : 4);
     *bh = RING(r)->h;
 }
@@ -802,7 +821,8 @@ static void vk_stream(gfx_buffer_kind k, const void *data, size_t size, size_t a
 static gfx_shader vk_shader_create(gfx_stage stage, const char *src) {
     glslang_input_t in = { 0 };
     in.language = GLSLANG_SOURCE_GLSL;
-    in.stage = stage == GFX_STAGE_VERTEX ? GLSLANG_STAGE_VERTEX : GLSLANG_STAGE_FRAGMENT;
+    in.stage = stage == GFX_STAGE_VERTEX ? GLSLANG_STAGE_VERTEX : stage == GFX_STAGE_GEOMETRY ? GLSLANG_STAGE_GEOMETRY :
+               stage == GFX_STAGE_COMPUTE ? GLSLANG_STAGE_COMPUTE : GLSLANG_STAGE_FRAGMENT;
     in.client = GLSLANG_CLIENT_VULKAN, in.client_version = GLSLANG_TARGET_VULKAN_1_3;
     in.target_language = GLSLANG_TARGET_SPV, in.target_language_version = GLSLANG_TARGET_SPV_1_6;
     in.code = src, in.default_version = 450, in.default_profile = GLSLANG_NO_PROFILE;
@@ -853,6 +873,193 @@ static void vk_shader_destroy(gfx_shader h) {
     bury(DEAD_SHADER, (uint64_t)(uintptr_t)s->mod, 0, 0);
     memset(s, 0, sizeof *s);
 }
+/* ---- Direct3D 10/11's resource model: layouts, views, bindings ---- */
+typedef struct { gfx_layout_desc *d; VkDescriptorSetLayout set; VkPipelineLayout pl; } layout_t;
+#define MAX_LAYOUTS 512
+static layout_t g_layouts[MAX_LAYOUTS];
+static int g_nlayouts;
+static gfx_layout vk_layout_create(const gfx_layout_desc *d) {
+    size_t n = offsetof(gfx_layout_desc, r) + (size_t)d->n * sizeof d->r[0];
+    for (int i = 0; i < g_nlayouts; i++) if (!memcmp(g_layouts[i].d, d, n)) return (gfx_layout)(i + 1);
+    if (g_nlayouts >= MAX_LAYOUTS || d->n > GFX_MAX_RESOURCES) return 0;
+    if ((uint32_t)d->n > g_max_push) {
+        fprintf(stderr, "[vulkan] a program names %d resources, more than the %u a push set holds\n", d->n, g_max_push);
+        return 0;
+    }
+    static const VkDescriptorType ty[GFX_RES_KINDS] = { VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
+    static const VkShaderStageFlags sf[GFX_STAGES] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                       VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutBinding b[GFX_MAX_RESOURCES];
+    for (int i = 0; i < d->n; i++) {
+        VkShaderStageFlags st = 0;
+        for (int s = 0; s < GFX_STAGES; s++) if (d->r[i].stages >> s & 1) st |= sf[s];
+        b[i] = (VkDescriptorSetLayoutBinding){ d->r[i].binding, ty[d->r[i].kind < GFX_RES_KINDS ? d->r[i].kind : 0], 1, st, NULL };
+    }
+    layout_t *l = &g_layouts[g_nlayouts];
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
+                                           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)d->n, b };
+    if (vkCreateDescriptorSetLayout(g_dev, &li, NULL, &l->set) != VK_SUCCESS) return 0;
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &l->set, 0, NULL };
+    if (vkCreatePipelineLayout(g_dev, &pli, NULL, &l->pl) != VK_SUCCESS) return 0;
+    if (!(l->d = malloc(sizeof *l->d))) return 0;
+    memcpy(l->d, d, n);
+    return (gfx_layout)++g_nlayouts;
+}
+static VkPipelineLayout layout_pl(gfx_layout l) {
+    if (!l) return g_pipe_layout;
+    return l <= (gfx_layout)g_nlayouts ? g_layouts[l - 1].pl : VK_NULL_HANDLE;
+}
+typedef struct { int used; gfx_texture t; VkImageView view; } view_t;
+#define MAX_VIEWS 8192
+static view_t g_views[MAX_VIEWS];
+static int g_nviews;
+static gfx_view vk_view_create(gfx_texture h, int first_level, int levels) {
+    tex_t *t = T(h);
+    if (!t) return 0;
+    int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS);
+    if (i < 0) return 0;
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = t->img, vi.format = t->fmt, vi.components = t->comps;
+    vi.viewType = t->type == GFX_TEX_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE : t->type == GFX_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+    int first = first_level < t->levels ? first_level : t->levels - 1;
+    int n = levels > 0 && first + levels <= t->levels ? levels : t->levels - first;
+    vi.subresourceRange = (VkImageSubresourceRange){ t->view_s ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, (uint32_t)first, (uint32_t)n, 0,
+                                                     (uint32_t)t->layers };
+    if (vkCreateImageView(g_dev, &vi, NULL, &g_views[i].view) != VK_SUCCESS) return 0;
+    g_views[i].used = 1, g_views[i].t = h;
+    return (gfx_view)(i + 1);
+}
+static void vk_view_destroy(gfx_view h) {
+    view_t *v = SLOT(g_views, g_nviews, h);
+    if (!v) return;
+    bury(DEAD_VIEW, (uint64_t)(uintptr_t)v->view, 0, 0);
+    memset(v, 0, sizeof *v);
+}
+#define BINDINGS 256
+static struct { gfx_buffer b; VkDeviceSize off, size; gfx_view v; gfx_sampler s; } g_bind[GFX_RES_KINDS][BINDINGS];
+static void vk_bind_uniform(int i, gfx_buffer b, size_t off, size_t size) {
+    if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_UNIFORM][i].b = b, g_bind[GFX_RES_UNIFORM][i].off = off, g_bind[GFX_RES_UNIFORM][i].size = size;
+}
+static void vk_bind_storage(int i, gfx_buffer b, size_t off, size_t size) {
+    if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_STORAGE][i].b = b, g_bind[GFX_RES_STORAGE][i].off = off, g_bind[GFX_RES_STORAGE][i].size = size;
+}
+static void vk_bind_sampled(int i, gfx_view v, const gfx_sampler *s) {
+    if (i < 0 || i >= BINDINGS) return;
+    g_bind[GFX_RES_SAMPLED][i].v = v;
+    if (s) g_bind[GFX_RES_SAMPLED][i].s = *s;
+}
+static void vk_bind_image(int i, gfx_view v) { if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_IMAGE][i].v = v; }
+static gfx_buffer vk_buffer_create_use(unsigned use, size_t size, const void *data);
+static gfx_buffer g_null_buf;                  /* 64 KB of zeros: behind a buffer a program names and the draw leaves empty */
+/* The texture behind a sampled or image binding (NULL: none, or not of the kind asked). */
+static tex_t *bound_texture(const gfx_resource *r) {
+    view_t *v = SLOT(g_views, g_nviews, g_bind[r->kind][r->binding < BINDINGS ? r->binding : 0].v);
+    tex_t *t = v ? T(v->t) : NULL;
+    if (t && r->kind == GFX_RES_SAMPLED && (r->shadow ? !t->view_s : t->type != r->dim)) t = NULL;
+    return t;
+}
+/* Before a pass or a dispatch: what is read sampled, what is written as an image. */
+static void prepare_resources(gfx_layout l) {
+    if (!l || l > (gfx_layout)g_nlayouts) return;
+    const gfx_layout_desc *d = g_layouts[l - 1].d;
+    for (int i = 0; i < d->n; i++) {
+        const gfx_resource *r = &d->r[i];
+        if (r->kind != GFX_RES_SAMPLED && r->kind != GFX_RES_IMAGE) continue;
+        tex_t *t = bound_texture(r);
+        if (!t && r->kind == GFX_RES_SAMPLED) t = T(g_dummy[r->shadow ? 3 : r->dim < 3 ? r->dim : 0]);
+        if (!t) continue;
+        VkImageLayout want = r->kind == GFX_RES_IMAGE ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (t->layout != want) to_layout(t, want);
+    }
+}
+static void push_resources(VkCommandBuffer cb, VkPipelineBindPoint at, gfx_layout l) {
+    if (!l || l > (gfx_layout)g_nlayouts) return;
+    const layout_t *lay = &g_layouts[l - 1];
+    const gfx_layout_desc *d = lay->d;
+    if (!g_null_buf) g_null_buf = vk_buffer_create_use(GFX_BUFUSE_UNIFORM | GFX_BUFUSE_STORAGE, 65536, NULL);
+    static VkWriteDescriptorSet w[GFX_MAX_RESOURCES];
+    static VkDescriptorBufferInfo bi[GFX_MAX_RESOURCES];
+    static VkDescriptorImageInfo ii[GFX_MAX_RESOURCES];
+    uint32_t nw = 0;
+    for (int i = 0; i < d->n; i++) {
+        const gfx_resource *r = &d->r[i];
+        int n = r->binding < BINDINGS ? r->binding : 0;
+        VkWriteDescriptorSet *x = &w[nw];
+        memset(x, 0, sizeof *x);
+        x->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x->dstBinding = r->binding, x->descriptorCount = 1;
+        if (r->kind == GFX_RES_UNIFORM || r->kind == GFX_RES_STORAGE) {
+            buf_t *b = B(g_bind[r->kind][n].b);
+            if (b && g_bind[r->kind][n].size) bi[i] = (VkDescriptorBufferInfo){ b->buf, g_bind[r->kind][n].off, g_bind[r->kind][n].size };
+            else if (B(g_null_buf)) bi[i] = (VkDescriptorBufferInfo){ B(g_null_buf)->buf, 0, VK_WHOLE_SIZE };
+            else continue;
+            x->descriptorType = r->kind == GFX_RES_UNIFORM ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            x->pBufferInfo = &bi[i];
+        } else if (r->kind == GFX_RES_SAMPLED) {
+            tex_t *t = bound_texture(r);
+            VkImageView v = VK_NULL_HANDLE;
+            if (t) v = SLOT(g_views, g_nviews, g_bind[r->kind][n].v)->view;
+            else if ((t = T(g_dummy[r->shadow ? 3 : r->dim < 3 ? r->dim : 0])) != NULL) v = t->view_s ? t->view_s : t->view;
+            if (!v) continue;
+            ii[i] = (VkDescriptorImageInfo){ sampler_for(&g_bind[r->kind][n].s, t->levels), v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            x->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, x->pImageInfo = &ii[i];
+        } else if (r->kind == GFX_RES_IMAGE) {
+            tex_t *t = bound_texture(r);
+            if (!t) continue;                      /* (a program writing an image the draw left empty: left unwritten) */
+            ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, SLOT(g_views, g_nviews, g_bind[r->kind][n].v)->view, VK_IMAGE_LAYOUT_GENERAL };
+            x->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, x->pImageInfo = &ii[i];
+        } else continue;
+        nw++;
+    }
+    if (nw) p_vkCmdPushDescriptorSetKHR(cb, at, lay->pl, 0, nw, w);
+}
+static gfx_buffer vk_buffer_create_use(unsigned use, size_t size, const void *data) {
+    int i = new_slot(g_buf, sizeof g_buf[0], &g_nbuf, MAX_BUF);
+    if (i < 0) return 0;
+    buf_t *b = &g_buf[i];
+    memset(b, 0, sizeof *b);
+    VkBufferUsageFlags u = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (use & GFX_BUFUSE_VERTEX) u |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (use & GFX_BUFUSE_INDEX) u |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (use & GFX_BUFUSE_UNIFORM) u |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (use & GFX_BUFUSE_STORAGE) u |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (make_buffer(size ? size : 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b->buf, &b->mem, NULL) != 0) return 0;
+    b->used = 1, b->size = size;
+    if (data && size) copy_into(b, 0, size, data);
+    else if (size) { end_pass(); vkCmdFillBuffer(cmd(), b->buf, 0, VK_WHOLE_SIZE, 0); buffer_barrier(); }   /* zeros, as Direct3D's */
+    return (gfx_buffer)(i + 1);
+}
+static gfx_pipeline vk_compute_create(gfx_shader cs, gfx_layout layout) {
+    shd_t *s = SLOT(g_shd, g_nshd, cs);
+    VkPipelineLayout pl = layout_pl(layout);
+    if (!s || !pl || !layout) return 0;
+    VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    ci.stage = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                  s->mod, "main", NULL };
+    ci.layout = pl, ci.basePipelineIndex = -1;
+    int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
+    if (i < 0) return 0;
+    memset(&g_pipe[i], 0, sizeof g_pipe[i]);
+    if (vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
+        fprintf(stderr, "[vulkan] a compute pipeline was refused\n");
+        return 0;
+    }
+    g_pipe[i].used = 1, g_pipe[i].compute = 1, g_pipe[i].pl = pl, g_pipe[i].d.vs = cs, g_pipe[i].d.layout = layout;
+    return (gfx_pipeline)(i + 1);
+}
+static void vk_dispatch(gfx_pipeline h, uint32_t x, uint32_t y, uint32_t z) {
+    pipe_t *p = SLOT(g_pipe, g_npipe, h);
+    if (!p || !p->compute) return;
+    VkCommandBuffer cb = cmd();
+    end_pass();                                /* (a dispatch is outside any pass) */
+    prepare_resources(p->d.layout);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    push_resources(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->d.layout);
+    vkCmdDispatch(cb, x, y, z);
+    buffer_barrier();                          /* what it wrote, seen by all that follows */
+}
+
 static VkFormat attrib_format(int f) {
     static const VkFormat v[GFX_VF_COUNT] = {
         VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
@@ -870,11 +1077,14 @@ static VkBlendFactor blend_factor(int f) {
 }
 static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     for (int i = 0; i < g_npipe; i++) if (g_pipe[i].used && !memcmp(&g_pipe[i].d, d, sizeof *d)) return (gfx_pipeline)(i + 1);
-    shd_t *vs = SLOT(g_shd, g_nshd, d->vs), *fs = SLOT(g_shd, g_nshd, d->fs);
-    if (!vs || !fs) return 0;
-    VkPipelineShaderStageCreateInfo st[2] = {
+    shd_t *vs = SLOT(g_shd, g_nshd, d->vs), *fs = SLOT(g_shd, g_nshd, d->fs), *gs = SLOT(g_shd, g_nshd, d->gs);
+    if (!vs || !fs || (d->gs && !gs)) return 0;
+    VkPipelineLayout pl = layout_pl(d->layout);
+    if (!pl) return 0;
+    VkPipelineShaderStageCreateInfo st[3] = {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, vs->mod, "main", NULL },
-        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs->mod, "main", NULL } };
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs->mod, "main", NULL },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_GEOMETRY_BIT, gs ? gs->mod : VK_NULL_HANDLE, "main", NULL } };
     /* a binding for each stream the attributes read, at its rate */
     VkVertexInputBindingDescription bind[GFX_MAX_STREAMS];
     VkVertexInputAttributeDescription at[GFX_MAX_ATTRIBS];
@@ -935,15 +1145,15 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     VkFormat df = d->depth_fmt ? vk_format((gfx_format)d->depth_fmt) : VK_FORMAT_UNDEFINED;
     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, (uint32_t)nt, cf, df,
                                          gfx_format_has_stencil((gfx_format)d->depth_fmt) ? df : VK_FORMAT_UNDEFINED };
-    VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, 2, st, &vi, &ia, NULL, &vp, &rs, &ms, &ds, &cbs, &dy,
-                                        g_pipe_layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1 };
+    VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, gs ? 3u : 2u, st, &vi, &ia, NULL, &vp, &rs, &ms,
+                                        &ds, &cbs, &dy, pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1 };
     int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
     if (i < 0) return 0;
     if (vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
         fprintf(stderr, "[vulkan] a pipeline was refused\n");
         return 0;
     }
-    g_pipe[i].used = 1, g_pipe[i].d = *d, g_pipe[i].streams = streams;
+    g_pipe[i].used = 1, g_pipe[i].compute = 0, g_pipe[i].d = *d, g_pipe[i].streams = streams, g_pipe[i].pl = pl;
     for (int s = 0; s < SLOTS; s++) g_pipe[i].slot[s] = fs->slot[s] ? fs->slot[s] : vs->slot[s];
     return (gfx_pipeline)(i + 1);
 }
@@ -1043,7 +1253,8 @@ static void vk_draw(const gfx_draw_desc *dd) {
      * one (a slot with nothing, with another kind, or with a target being
      * drawn into). */
     tex_t *bound[SLOTS] = { 0 };
-    for (int u = 0; u < SLOTS; u++) {
+    if (p->d.layout) prepare_resources(p->d.layout);
+    for (int u = 0; !p->d.layout && u < SLOTS; u++) {
         if (!p->slot[u]) continue;
         int kind = p->slot[u] - 1;                 /* 3: a shadow sampler, which wants a depth texture */
         tex_t *t = g_want.tex[u].t ? T(g_want.tex[u].t) : NULL;
@@ -1053,7 +1264,7 @@ static void vk_draw(const gfx_draw_desc *dd) {
         bound[u] = t;
     }
     /* constants: into the ring when the frame does not have this version */
-    for (int st = 0; st < GFX_STAGES; st++)
+    for (int st = 0; st < GFX_CONST_STAGES; st++)
         if (g_cur.sent_version[st] != g_want.version[st] + 1) {
             VkDeviceSize n = (VkDeviceSize)(g_want.nconsts[st] ? g_want.nconsts[st] : 1) * 16;
             g_cur.const_at[st] = ring_put(R_UNIFORM, g_want.consts[st], n, g_props.limits.minUniformBufferOffsetAlignment);
@@ -1066,6 +1277,10 @@ static void vk_draw(const gfx_draw_desc *dd) {
     if (g_cur.pipe != p->pipe) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe), g_cur.pipe = p->pipe;
     dynamic_state(c);
     vkCmdSetPrimitiveTopology(cb, prim[dd->prim]);
+    if (p->d.layout) {
+        push_resources(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->d.layout);
+        goto vertices;
+    }
     VkDescriptorBufferInfo ub[2] = { { g_cur.const_buf[0], g_cur.const_at[0], g_cur.const_size[0] },
                                      { g_cur.const_buf[1], g_cur.const_at[1], g_cur.const_size[1] } };
     VkDescriptorImageInfo im[SLOTS];
@@ -1082,6 +1297,7 @@ static void vk_draw(const gfx_draw_desc *dd) {
                                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &im[u], NULL, NULL };
     }
     p_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe_layout, 0, (uint32_t)nw, w);
+vertices:
     for (int s = 0; s < GFX_MAX_STREAMS; s++) {
         if (!(p->streams >> s & 1)) continue;
         VkBuffer vbuf = B(dd->vb[s])->buf;
@@ -1240,5 +1456,7 @@ const gfx_backend gfx_vulkan = {
     vk_draw, vk_clear, vk_blit, vk_present,
     vk_query_create, vk_query_begin, vk_query_end, vk_query_result, vk_query_destroy,
     vk_leave, vk_last_error,
+    vk_buffer_create_use, vk_layout_create, vk_view_create, vk_view_destroy, vk_bind_uniform, vk_bind_sampled, vk_bind_storage,
+    vk_bind_image, vk_compute_create, vk_dispatch,
 };
 #endif /* GFX_WITH_VULKAN */

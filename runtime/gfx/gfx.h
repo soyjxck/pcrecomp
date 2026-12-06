@@ -38,6 +38,8 @@ typedef uint32_t gfx_buffer;
 typedef uint32_t gfx_shader;
 typedef uint32_t gfx_pipeline;
 typedef uint32_t gfx_query;
+typedef uint32_t gfx_layout;
+typedef uint32_t gfx_view;
 
 /* ---- formats ----
  * Channels are named in memory order, the first in the lowest bits (as
@@ -113,16 +115,39 @@ typedef struct {
 } gfx_sampler;
 
 /* ---- buffers ---- */
-typedef enum { GFX_BUF_VERTEX = 0, GFX_BUF_INDEX, GFX_BUF_KINDS } gfx_buffer_kind;
+/* What stream() copies into (a ring each) and what buffer_create makes. */
+typedef enum { GFX_BUF_VERTEX = 0, GFX_BUF_INDEX, GFX_BUF_UNIFORM, GFX_BUF_KINDS } gfx_buffer_kind;
+/* What a buffer of buffer_create_use may be, a bit each (a Direct3D 11 buffer may be several). */
+enum { GFX_BUFUSE_VERTEX = 1, GFX_BUFUSE_INDEX = 2, GFX_BUFUSE_UNIFORM = 4, GFX_BUFUSE_STORAGE = 8 };
 
 /* ---- shaders and pipelines ---- */
-typedef enum { GFX_STAGE_VERTEX = 0, GFX_STAGE_FRAGMENT, GFX_STAGES } gfx_stage;
+typedef enum { GFX_STAGE_VERTEX = 0, GFX_STAGE_FRAGMENT, GFX_STAGE_GEOMETRY, GFX_STAGE_COMPUTE, GFX_STAGES } gfx_stage;
+#define GFX_CONST_STAGES 2                  /* the stages set_constants serves: vertex and fragment (Direct3D 9's) */
+
+/* ---- resources a program names (Direct3D 10/11: docs/D3D11.md) ----
+ * A shader of that kind declares each resource at a binding number (from
+ * caps.binding_base: per stage and kind, so stages never share one); a
+ * layout lists them for a pipeline, which takes them by those numbers from
+ * the bind_* calls before a draw or a dispatch. Layout 0 is Direct3D 9's
+ * fixed one (set_constants, set_texture). */
+enum { GFX_RES_UNIFORM = 1, GFX_RES_SAMPLED, GFX_RES_STORAGE, GFX_RES_IMAGE, GFX_RES_KINDS };
+typedef struct {
+    uint16_t binding;
+    uint8_t kind;                           /* GFX_RES_* */
+    uint8_t stages;                         /* 1 << gfx_stage, a bit each */
+    uint8_t dim;                            /* SAMPLED, IMAGE: GFX_TEX_* (what stands in when nothing is bound) */
+    uint8_t shadow;                         /* SAMPLED: compared */
+    uint8_t integer;                        /* SAMPLED, IMAGE: 1 int, 2 uint */
+    uint8_t unused;
+} gfx_resource;
+#define GFX_MAX_RESOURCES 160
+typedef struct { int n; gfx_resource r[GFX_MAX_RESOURCES]; } gfx_layout_desc;
 /* The shader language a backend takes (gfx_caps.lang). In both GLSL ones the
  * vertex constants are u_vc[], the pixel constants u_pc[] and the textures
  * u_t0..u_t7; in GLSL 4.50 (Vulkan) they are set 0, bindings 0 and 1 (uniform
  * blocks) and 2..9 (combined image samplers), and the varyings have
  * locations. */
-typedef enum { GFX_LANG_GLSL_ES300 = 1, GFX_LANG_GLSL_VK450 } gfx_lang;
+typedef enum { GFX_LANG_GLSL_ES300 = 1, GFX_LANG_GLSL_VK450, GFX_LANG_GLSL_ES320 } gfx_lang;   /* (ES 3.20: Direct3D 10/11's on OpenGL ES) */
 
 typedef enum {              /* a vertex attribute in memory */
     GFX_VF_FLOAT1 = 0, GFX_VF_FLOAT2, GFX_VF_FLOAT3, GFX_VF_FLOAT4,
@@ -163,6 +188,8 @@ typedef struct { uint8_t location, format, stream, unused; uint16_t offset; } gf
  * clear it before filling it. */
 typedef struct {
     gfx_shader vs, fs;
+    gfx_shader gs;                          /* a geometry shader, or 0 */
+    gfx_layout layout;                      /* what the shaders name (0: Direct3D 9's) */
     uint16_t stride[GFX_MAX_STREAMS];       /* each stream's element size (0: one element for all) */
     uint16_t per_instance;                  /* streams that advance an element per instance, not per vertex */
     uint8_t nattribs;
@@ -215,6 +242,12 @@ typedef struct {
     int write_mask_each;                    /* each target keeps its own write mask (else the first one's is all's) */
     int queries;                            /* occlusion queries work (else query_create gives 0) */
     uint32_t sampled, target;               /* the formats it can sample and draw into, a bit each (1 << GFX_FMT_*) */
+    /* Direct3D 10/11: what the backend does, and where each stage's resources
+     * of each kind begin (binding_base[stage][GFX_RES_* - 1]) */
+    int geometry, compute, storage;         /* geometry shaders; compute and storage (buffers, images) */
+    int uniform_align;                      /* a uniform buffer range's offset must be a multiple of this */
+    gfx_lang lang11;                        /* the language of those shaders (Vulkan: 4.50; ES: 3.20 or 3.10) */
+    uint16_t binding_base[GFX_STAGES][GFX_RES_KINDS - 1];
     int query_exact;                        /* they count samples (else any nonzero count only means some passed) */
 } gfx_caps;
 
@@ -273,6 +306,19 @@ typedef struct gfx_backend {
     /* Threads: this one stops drawing for now (waiting: it is about to block). */
     void (*leave)(int waiting);
     const char *(*last_error)(void);
+
+    /* ---- Direct3D 10/11's resource model (docs/D3D11.md) ---- */
+    gfx_buffer (*buffer_create_use)(unsigned use, size_t size, const void *data);     /* GFX_BUFUSE_* */
+    gfx_layout (*layout_create)(const gfx_layout_desc *d);                           /* one per content */
+    /* A texture seen as itself (levels from first_level, levels of them; 0: all): what SRVs and UAVs bind. */
+    gfx_view (*view_create)(gfx_texture t, int first_level, int levels);
+    void (*view_destroy)(gfx_view v);
+    void (*bind_uniform)(int binding, gfx_buffer b, size_t offset, size_t size);
+    void (*bind_sampled)(int binding, gfx_view v, const gfx_sampler *s);
+    void (*bind_storage)(int binding, gfx_buffer b, size_t offset, size_t size);
+    void (*bind_image)(int binding, gfx_view v);
+    gfx_pipeline (*compute_create)(gfx_shader cs, gfx_layout layout);
+    void (*dispatch)(gfx_pipeline p, uint32_t x, uint32_t y, uint32_t z);   /* then every write it made is seen */
 } gfx_backend;
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */
