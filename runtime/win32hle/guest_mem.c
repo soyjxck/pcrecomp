@@ -12,6 +12,14 @@
  * classes carved from reservations. Host pages may be larger than the guest's
  * 4 KB (16 KB on Apple silicon), so reservations go in 64 KB units, the
  * Windows allocation granularity.
+ *
+ * Based in an arena (HLE_GUEST_ARENA: a host with no mmap, the Switch, where
+ * a homebrew program cannot reserve address space without committing it):
+ * the guest is ONE ALLOCATED BLOCK of that many bytes instead of a 4 GB
+ * mapping. VAs are offsets into it just the same; the space ends at the
+ * block's size, "anywhere" reservations are placed low (from ARENA_ANY_LO,
+ * after the image), and nothing is inaccessible: a reservation is zeroed
+ * when made, and a guest NULL reads the block's first bytes.
  */
 #define _GNU_SOURCE   /* MAP_ANONYMOUS */
 #include <stdint.h>
@@ -20,7 +28,17 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#if defined(__SWITCH__) && !defined(HLE_GUEST_ARENA)
+#define HLE_GUEST_ARENA 0x20000000u      /* 512 MB */
+#endif
+#ifdef HLE_GUEST_ARENA
+#include <malloc.h>
+#ifndef ARENA_ANY_LO
+#define ARENA_ANY_LO 0x02000000u         /* where reservations without an address go */
+#endif
+#else
 #include <sys/mman.h>
+#endif
 #include "win32hle.h"
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -139,9 +157,15 @@ void *hle_heap_realloc(void *u, uint32_t n, int zero) {
 #else
 /* =============================================================== based */
 
+#ifdef HLE_GUEST_ARENA
+#define SPAN      ((uint64_t)HLE_GUEST_ARENA)   /* the block's end is the guest's */
+#define ANY_LO    ARENA_ANY_LO
+#define ANY_HI    (hle_vm_any_hi < HLE_GUEST_ARENA ? hle_vm_any_hi : HLE_GUEST_ARENA)
+#else
 #define SPAN      0x100000000ull       /* the guest's whole 32-bit space */
 #define ANY_LO    0x10000000u          /* "anywhere" starts above the images */
 #define ANY_HI    hle_vm_any_hi        /* under GetSystemInfo's highest application address */
+#endif
 #define SHIM_LO   0x7F000000u          /* host_lite.c's synthetic import VAs: never mapped */
 #define SHIM_HI   0x80000000u
 #define MAX_RANGES 8192
@@ -157,6 +181,12 @@ uint32_t hle_va_bad(const void *p) {
 }
 
 static void mem_init_once(void) {
+#ifdef HLE_GUEST_ARENA
+    g_host_page = 0x1000;
+    void *block = memalign(GRAN, HLE_GUEST_ARENA);
+    if (!block) hle_fatal("cannot allocate %u MB for the guest", (unsigned)(HLE_GUEST_ARENA >> 20));
+    g_mem_base = (ptrdiff_t)(uintptr_t)block;
+#else
     g_host_page = (size_t)getpagesize();
     /* Nothing is accessible until reserved, page zero included: a guest NULL
      * (or a VA nobody handed out) faults, as it would on Windows. */
@@ -177,6 +207,7 @@ static void mem_init_once(void) {
     if (p == MAP_FAILED) hle_fatal("cannot reserve the guest's 4 GB");
 #endif
     g_mem_base = (ptrdiff_t)p;
+#endif /* HLE_GUEST_ARENA */
 }
 void hle_mem_init(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -187,9 +218,19 @@ static uint8_t *host(uint32_t va) { return (uint8_t *)g_mem_base + va; }
 
 /* Fresh zero pages over [va, va+size), host-page aligned, with prot. */
 static int remap(uint32_t va, uint64_t size, int prot) {
+#ifdef HLE_GUEST_ARENA
+    if (prot) memset(host(va), 0, (size_t)size);      /* reserved: zero; released: left as it is */
+    return 0;
+#else
     void *p = mmap(host(va), (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | (prot ? 0 : MAP_NORESERVE), -1, 0);
     return p == (void *)host(va) ? 0 : -1;
+#endif
 }
+#ifdef HLE_GUEST_ARENA
+#define PROT_READ  1
+#define PROT_WRITE 2
+#define PROT_NONE  0
+#endif
 
 static int overlaps(uint64_t lo, uint64_t hi) {
     for (int i = 0; i < g_nrng; i++)

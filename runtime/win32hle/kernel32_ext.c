@@ -19,7 +19,12 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__SWITCH__)
+#define PROT_READ 1                           /* no mmap there: a view is a copy (below) */
+#define PROT_WRITE 2
+#else
 #include <sys/mman.h>
+#endif
 #include "win32hle.h"
 
 #ifdef __APPLE__                 /* struct stat's times by their BSD names */
@@ -919,12 +924,16 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
      * it (a pagefile mapping is the reservation's own zeroed pages) */
     uint32_t va = hle_vm_reserve(0, (uint32_t)len);
     if (!va) { hle_set_last_error(8); RET(0, 5); }       /* ERROR_NOT_ENOUGH_MEMORY */
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__SWITCH__)
     /* no mmap of a file at an address: the view is a copy (writes to it do
      * not reach the file) */
     (void)prot;
     for (size_t done = 0; m->fd >= 0 && done < len;) {
+#ifdef __SWITCH__
+        ssize_t r = lseek(m->fd, (off_t)(off + done), SEEK_SET) < 0 ? -1 : read(m->fd, (uint8_t *)hle_ptr(va) + done, len - done);
+#else
         ssize_t r = pread(m->fd, (uint8_t *)hle_ptr(va) + done, len - done, (off_t)(off + done));
+#endif
         if (r <= 0) break;
         done += (size_t)r;
     }

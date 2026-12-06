@@ -29,7 +29,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#ifndef __SWITCH__                    /* no interface list there: loopback */
 #include <ifaddrs.h>
+#endif
 #include <net/if.h>
 #include <strings.h>
 #include "win32hle.h"
@@ -306,6 +308,7 @@ static void w_gethostbyname(void) {
     if (!name || gethostname(self, sizeof self) != 0 || strcasecmp(name, self)) { g_wsa_error = WSAHOST_NOT_FOUND; RET(0, 1); }
     snprintf(he->nm, sizeof he->nm, "%s", self);
     int n = 0;
+#ifndef __SWITCH__
     struct ifaddrs *ifs = NULL;
     if (getifaddrs(&ifs) == 0) {
         for (struct ifaddrs *i = ifs; i && n < 8; i = i->ifa_next)
@@ -313,6 +316,7 @@ static void w_gethostbyname(void) {
                 memcpy(&he->addr[n++], &((struct sockaddr_in *)i->ifa_addr)->sin_addr, 4);
         freeifaddrs(ifs);
     }
+#endif
     if (!n) he->addr[n++] = htonl(INADDR_LOOPBACK);
     for (int i = 0; i < n; i++) he->lp[i] = hle_va(&he->addr[i]);
     RETP(he, 1);

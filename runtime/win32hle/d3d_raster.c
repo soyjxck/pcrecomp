@@ -388,6 +388,8 @@ static void pool(void) {
     if (g_nthreads) return;
 #ifdef __EMSCRIPTEN__
     long n = 1;                                          /* a browser's worker pool is fixed at load: draw here */
+#elif defined(__SWITCH__)
+    long n = 3;                                          /* the cores an application has */
 #else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
