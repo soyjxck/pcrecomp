@@ -254,5 +254,10 @@ void d3d11d_clear_dsv(d3d11_view *v, unsigned flags, float depth, uint8_t stenci
 void d3d11d_copy(d3d11_resource *to, uint32_t tsub, uint32_t x, uint32_t y, uint32_t z, d3d11_resource *from, uint32_t fsub,
                  const uint32_t *box);
 void d3d11d_present(d3d11_resource *back, int sync_interval);
+uint32_t d3d11d_query_new(void);                        /* an occlusion query (0: none: everything is seen) */
+void d3d11d_query_begin(uint32_t q);
+void d3d11d_query_end(uint32_t q);
+int  d3d11d_query_result(uint32_t q, uint64_t *samples, int flush);   /* 1 with the count, 0 not yet */
+void d3d11d_query_free(uint32_t q);
 
 #endif /* D3D11_PRIV_H */

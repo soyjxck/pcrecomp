@@ -295,10 +295,15 @@ int d3d11d_shader_create(d3d11_shader *s) {
     s->hash = h, s->nvar = 0;
     return 0;
 }
+static void forget_shader(gfx_shader h);
 void d3d11d_shader_destroy(d3d11_shader *s) {
     if (!s) return;
-    for (int i = 0; i < s->nvar; i++)
-        if (g_gfx && s->var[i].hw) g_gfx->shader_destroy(s->var[i].hw);
+    for (int i = 0; i < s->nvar; i++) {
+        if (!g_gfx || !s->var[i].hw) continue;
+        forget_shader(s->var[i].hw);
+        if (s->var[i].compute) g_gfx->pipeline_destroy(s->var[i].compute);
+        g_gfx->shader_destroy(s->var[i].hw);
+    }
     s->nvar = 0;
 }
 static int typed_buffers(const dxbc_glsl_out *m) {
@@ -384,20 +389,30 @@ static void layout_stage(gfx_layout_desc *d, int stage, const d3d11_var *v) {
     for (int i = 0; i < m->nbufs; i++) layout_add(d, base[GFX_RES_STORAGE - 1] + i, GFX_RES_STORAGE, stage, 0, 0, 0);
 }
 #define LAYOUTS 1024
-static struct { gfx_shader vs, fs, gs; gfx_layout l; } g_layouts[LAYOUTS];
+typedef struct { gfx_shader vs, fs, gs; int cs; gfx_layout l; } layout_key;
+static layout_key g_layouts[LAYOUTS];
+static uint32_t layout_slot(gfx_shader a, gfx_shader b, gfx_shader c, int cs) {
+    return (a * 2654435761u ^ b * 40503u ^ c * 97u ^ (cs ? 0x5bd1e995u : 0)) & (LAYOUTS - 1);
+}
+static void layout_keep(const layout_key *k) {
+    uint32_t at = layout_slot(k->vs, k->fs, k->gs, k->cs);
+    for (int n = 0; n < LAYOUTS; n++, at = (at + 1) & (LAYOUTS - 1))
+        if (!g_layouts[at].l) { g_layouts[at] = *k; return; }
+}
 static gfx_layout layout_for(const d3d11_var *vs, const d3d11_var *ps, const d3d11_var *gs, const d3d11_var *cs) {
     gfx_shader a = vs ? vs->hw : cs ? cs->hw : 0, b = ps ? ps->hw : 0, c = gs ? gs->hw : 0;
-    uint32_t at = (a * 2654435761u ^ b * 40503u ^ c * 97u ^ (cs ? 0x5bd1e995u : 0)) & (LAYOUTS - 1);
+    uint32_t at = layout_slot(a, b, c, cs != NULL);
     for (int k = 0; k < LAYOUTS; k++, at = (at + 1) & (LAYOUTS - 1)) {
-        if (g_layouts[at].l && g_layouts[at].vs == a && g_layouts[at].fs == b && g_layouts[at].gs == c) return g_layouts[at].l;
-        if (!g_layouts[at].l) break;
+        const layout_key *e = &g_layouts[at];
+        if (!e->l) break;
+        if (e->vs == a && e->fs == b && e->gs == c && e->cs == (cs != NULL)) return e->l;
     }
     static gfx_layout_desc d;
     d.n = 0;
     if (cs) layout_stage(&d, GFX_STAGE_COMPUTE, cs);
     layout_stage(&d, GFX_STAGE_VERTEX, vs), layout_stage(&d, GFX_STAGE_FRAGMENT, ps), layout_stage(&d, GFX_STAGE_GEOMETRY, gs);
     gfx_layout l = g_gfx->layout_create(&d);
-    if (l && !g_layouts[at].l) g_layouts[at].vs = a, g_layouts[at].fs = b, g_layouts[at].gs = c, g_layouts[at].l = l;
+    if (l) { layout_key k = { a, b, c, cs != NULL, l }; layout_keep(&k); }
     return l;
 }
 
@@ -411,17 +426,42 @@ static uint64_t desc_hash(const gfx_pipeline_desc *d) {
     for (size_t i = 0; i < sizeof *d; i++) h = (h ^ p[i]) * 1099511628211ull;
     return h;
 }
+static int32_t g_ptable[PIPES * 2];            /* open addressing: index + 1 */
 static gfx_pipeline pipeline_for(const gfx_pipeline_desc *d) {
-    static int32_t table[PIPES * 2];           /* open addressing: index + 1 */
     if (!g_pipes && !(g_pipes = calloc(PIPES, sizeof *g_pipes))) return g_gfx->pipeline_create(d);
     uint32_t at = (uint32_t)desc_hash(d) & (PIPES * 2 - 1);
-    for (; table[at]; at = (at + 1) & (PIPES * 2 - 1))
-        if (!memcmp(&g_pipes[table[at] - 1].d, d, sizeof *d)) return g_pipes[table[at] - 1].h;
+    for (; g_ptable[at]; at = (at + 1) & (PIPES * 2 - 1))
+        if (!memcmp(&g_pipes[g_ptable[at] - 1].d, d, sizeof *d)) return g_pipes[g_ptable[at] - 1].h;
     gfx_pipeline h = g_gfx->pipeline_create(d);
     if (!h) return 0;
-    if (g_npipes < PIPES) g_pipes[g_npipes].d = *d, g_pipes[g_npipes].h = h, table[at] = ++g_npipes;
+    if (g_npipes < PIPES) g_pipes[g_npipes].d = *d, g_pipes[g_npipes].h = h, g_ptable[at] = ++g_npipes;
     else SAID("more than %d pipelines: the rest are looked up by the backend\n", PIPES);
     return h;
+}
+/* A shader that goes takes its pipelines and layouts with it: the backend
+ * may give its handle to another. The tables are made again without them. */
+static void forget_shader(gfx_shader h) {
+    if (!h) return;
+    static layout_key keep[LAYOUTS];
+    int nk = 0;
+    for (int i = 0; i < LAYOUTS; i++)
+        if (g_layouts[i].l && g_layouts[i].vs != h && g_layouts[i].fs != h && g_layouts[i].gs != h) keep[nk++] = g_layouts[i];
+    memset(g_layouts, 0, sizeof g_layouts);
+    for (int i = 0; i < nk; i++) layout_keep(&keep[i]);
+    if (!g_pipes) return;
+    int n = 0;
+    for (int i = 0; i < g_npipes; i++) {
+        const gfx_pipeline_desc *d = &g_pipes[i].d;
+        if (d->vs == h || d->fs == h || d->gs == h) { g_gfx->pipeline_destroy(g_pipes[i].h); continue; }
+        g_pipes[n++] = g_pipes[i];
+    }
+    g_npipes = n;
+    memset(g_ptable, 0, sizeof g_ptable);
+    for (int i = 0; i < n; i++) {
+        uint32_t at = (uint32_t)desc_hash(&g_pipes[i].d) & (PIPES * 2 - 1);
+        while (g_ptable[at]) at = (at + 1) & (PIPES * 2 - 1);
+        g_ptable[at] = i + 1;
+    }
 }
 
 /* ---- binding ---- */
@@ -691,6 +731,19 @@ void d3d11d_copy(d3d11_resource *to, uint32_t tsub, uint32_t x, uint32_t y, uint
         g_gfx->texture_copy(from->tex, (int)fl, (int)(from->dim == D3D11_DIM_TEXTURE3D ? z0 + k : fa), (int)x0, (int)y0, to->tex, (int)tl,
                             (int)(to->dim == D3D11_DIM_TEXTURE3D ? z + k : ta), (int)x, (int)y, (int)w, (int)h);
 }
+/* ---- queries: occlusion counts through the backend ---- */
+uint32_t d3d11d_query_new(void) { return g_gfx && g_caps.queries && g_gfx->query_create ? g_gfx->query_create() : 0; }
+void d3d11d_query_begin(uint32_t q) { if (g_gfx && q) g_gfx->query_begin(q); }
+void d3d11d_query_end(uint32_t q) { if (g_gfx && q) g_gfx->query_end(q); }
+int d3d11d_query_result(uint32_t q, uint64_t *samples, int flush) {
+    *samples = 0;
+    if (!g_gfx || !q) { *samples = 1u << 20; return 1; }       /* (none: everything is seen) */
+    if (!g_gfx->query_result(q, samples, flush)) return 0;
+    if (!g_caps.query_exact && *samples) *samples = 1u << 20;   /* (some passed, not how many) */
+    return 1;
+}
+void d3d11d_query_free(uint32_t q) { if (g_gfx && q) g_gfx->query_destroy(q); }
+
 void d3d11d_present(d3d11_resource *back, int sync_interval) {
     if (!g_gfx) return;
     if (back && back->tex) g_gfx->present(back->tex, (int)back->w, (int)back->h, sync_interval > 0);

@@ -389,6 +389,16 @@ extern const win32hle_shim win32hle_vorbisfile[];     /* vorbisfile.dll's ov_* b
  * tables without HLE_WITH_D3D9. The device opens the backend's window (its
  * input: d3d9_window.c), or with hle_d3d9_headless set draws with no window. */
 extern const win32hle_shim win32hle_d3d9[];           /* Direct3DCreate9 */
+/* Direct3D 11 and DXGI (d3d11.c, dxgi.c; drawn by d3d11_draw.c, docs/D3D11.md):
+ * empty tables without HLE_WITH_D3D11. The device opens the backend (Vulkan
+ * where built, else OpenGL ES 3.2: hle_d3d11_renderer or HLE_D3D11_RENDERER);
+ * hle_d3d11_headless draws with no window. */
+extern const win32hle_shim win32hle_d3d11[];          /* D3D11CreateDevice, D3D11CreateDeviceAndSwapChain */
+extern const win32hle_shim win32hle_dxgi[];           /* CreateDXGIFactory, 1 and 2 */
+extern int         hle_d3d11_headless;
+extern const char *hle_d3d11_renderer;
+extern void      (*hle_d3d11_frame_hook)(unsigned frame);  /* after each Present, counted from 1 */
+void          hle_dxgi_desktop(int w, int h);         /* the desktop DXGI's output tells of (else 1920x1080) */
 extern const win32hle_shim win32hle_d3dx9[];          /* d3dx9_NN: maths, textures from files, the shader assembler */
 extern int         hle_d3d9_headless;
 extern int         hle_d3d9_log;                      /* say what is drawn into, through which viewport, and what is read back */

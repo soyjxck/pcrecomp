@@ -32,6 +32,8 @@ void recomp_host_init(void) {
     win32hle_register(win32hle_dinput);
     win32hle_register(win32hle_bink);
     win32hle_register(win32hle_d3d9);
+    win32hle_register(win32hle_d3d11);
+    win32hle_register(win32hle_dxgi);
     win32hle_register(win32hle_d3dx9);
     win32hle_register(win32hle_vorbisfile);
     win32hle_register(win32hle_mss);
