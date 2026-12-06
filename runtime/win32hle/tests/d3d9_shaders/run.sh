@@ -5,7 +5,9 @@
 #               wrapped as GLSL ES 3.00: every one must validate.
 #   2. gentest: d3d9_draw.c driven with a backend that keeps the text, through fixed function,
 #               fixed function + ps_2_0, vs_3_0 + ps_3_0, vs_2_0 + ps_2_0, and two render targets
-#               with 2D, cube and volume samplers and stencil on, in GLSL ES 3.00 and GLSL 4.50
+#               with 2D, cube and volume samplers and stencil on, the fixed-function texture
+#               stages (seven at once: every kind of texture, generated coordinates, texture
+#               matrices, projection, TEMP, LERP, DOT3, ...), in GLSL ES 3.00 and GLSL 4.50
 #               (to SPIR-V): every program must validate and its two stages link.
 #
 # The fixtures are made on Windows with the Windows SDK's fxc, e.g.

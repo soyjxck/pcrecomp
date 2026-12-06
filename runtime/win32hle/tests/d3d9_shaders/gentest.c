@@ -151,6 +151,59 @@ int main(int argc, char **argv) {
         d3d9.vs = NULL, d3d9.ps = mrt2;
         d3d9_draw_prims(&dr);
         d3d9.rt_more[0] = NULL;
+        d3d9.rs[D3DRS_STENCILENABLE] = 0;
+
+        /* The fixed-function texture stages: textures of each kind for them
+         * (pixels never written: only the programs are looked at here). */
+        static d3d9_surface ts[8];
+        static d3d9_texture t2d, tcube, tvol;
+        for (int i = 0; i < 8; i++) ts[i].kind = D3D9_SURF_LEVEL, ts[i].w = ts[i].h = 4, ts[i].depth = 1, ts[i].fmt = D3DFMT_A8R8G8B8, ts[i].pitch = 16;
+        t2d.type = D3D9_TEX_2D, tcube.type = D3D9_TEX_CUBE, tvol.type = D3D9_TEX_VOLUME;
+        d3d9_texture *all[3] = { &t2d, &tcube, &tvol };
+        for (int j = 0; j < 3; j++) all[j]->w = all[j]->h = 4, all[j]->depth = 1, all[j]->levels = 1, all[j]->faces = 1, all[j]->fmt = D3DFMT_A8R8G8B8;
+        tcube.faces = 6, tvol.depth = 4;
+        t2d.level[0] = &ts[0], ts[0].tex = &t2d;
+        for (int f = 0; f < 6; f++) D3D9_LEVEL(&tcube, f, 0) = &ts[1 + f], ts[1 + f].tex = &tcube, ts[1 + f].face = f;
+        tvol.level[0] = &ts[7], ts[7].tex = &tvol, ts[7].kind = D3D9_SURF_VOLUME, ts[7].depth = 4;
+        d3d9.vs = NULL, d3d9.ps = NULL, d3d9.decl = NULL;
+        d3d9.fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        uint32_t (*ts_)[D3DTSS_COUNT] = d3d9.tss;
+        /* a light map: two textures over two coordinate sets */
+        d3d9.tex[0] = d3d9.tex[1] = &t2d;
+        ts_[1][D3DTSS_COLOROP] = D3DTOP_MODULATE2X, ts_[1][D3DTSS_COLORARG1] = D3DTA_TEXTURE, ts_[1][D3DTSS_COLORARG2] = D3DTA_CURRENT;
+        ts_[1][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG2, ts_[1][D3DTSS_ALPHAARG2] = D3DTA_CURRENT, ts_[1][D3DTSS_TEXCOORDINDEX] = 1;
+        d3d9_draw_prims(&dr);
+        /* seven stages: a cube by the reflection vector through a matrix, TEMP and LERP,
+         * the stage constant, DOT3, a volume projected, a sphere map */
+        d3d9.tex[1] = &tcube;
+        ts_[1][D3DTSS_COLOROP] = D3DTOP_ADD, ts_[1][D3DTSS_TEXCOORDINDEX] = 0x30000, ts_[1][D3DTSS_TEXTURETRANSFORMFLAGS] = 3;
+        ts_[2][D3DTSS_COLOROP] = D3DTOP_LERP, ts_[2][D3DTSS_COLORARG0] = D3DTA_TFACTOR, ts_[2][D3DTSS_COLORARG1] = D3DTA_CURRENT;
+        ts_[2][D3DTSS_COLORARG2] = D3DTA_DIFFUSE | D3DTA_COMPLEMENT, ts_[2][D3DTSS_ALPHAOP] = D3DTOP_MULTIPLYADD;
+        ts_[2][D3DTSS_ALPHAARG0] = D3DTA_SPECULAR, ts_[2][D3DTSS_ALPHAARG1] = D3DTA_CURRENT, ts_[2][D3DTSS_ALPHAARG2] = D3DTA_DIFFUSE;
+        ts_[2][D3DTSS_RESULTARG] = D3DTA_TEMP;
+        ts_[3][D3DTSS_COLOROP] = D3DTOP_MODULATEALPHA_ADDCOLOR, ts_[3][D3DTSS_COLORARG1] = D3DTA_TEMP | D3DTA_ALPHAREPLICATE;
+        ts_[3][D3DTSS_COLORARG2] = D3DTA_CONSTANT, ts_[3][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1, ts_[3][D3DTSS_ALPHAARG1] = D3DTA_TEMP;
+        ts_[4][D3DTSS_COLOROP] = D3DTOP_DOTPRODUCT3, ts_[4][D3DTSS_COLORARG1] = D3DTA_TEXTURE, ts_[4][D3DTSS_COLORARG2] = D3DTA_CURRENT;
+        d3d9.tex[4] = &t2d;
+        ts_[5][D3DTSS_COLOROP] = D3DTOP_BLENDTEXTUREALPHAPM, ts_[5][D3DTSS_COLORARG1] = D3DTA_TEXTURE, ts_[5][D3DTSS_COLORARG2] = D3DTA_CURRENT;
+        ts_[5][D3DTSS_TEXTURETRANSFORMFLAGS] = 4 | D3DTTFF_PROJECTED, ts_[5][D3DTSS_TEXCOORDINDEX] = 0x20000;
+        d3d9.tex[5] = &tvol;
+        ts_[6][D3DTSS_COLOROP] = D3DTOP_BLENDCURRENTALPHA, ts_[6][D3DTSS_COLORARG1] = D3DTA_TEXTURE, ts_[6][D3DTSS_COLORARG2] = D3DTA_CURRENT;
+        ts_[6][D3DTSS_TEXCOORDINDEX] = 0x40000;
+        d3d9.tex[6] = &t2d;
+        d3d9_draw_prims(&dr);
+        /* the same unlit, and pre-transformed with a projected 2D lookup */
+        d3d9.rs[D3DRS_LIGHTING] = 0;
+        d3d9_draw_prims(&dr);
+        d3d9.fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9.tex[1] = &t2d, ts_[1][D3DTSS_TEXCOORDINDEX] = 1, ts_[1][D3DTSS_TEXTURETRANSFORMFLAGS] = 3 | D3DTTFF_PROJECTED;
+        d3d9_draw_prims(&dr);
+        /* fixed-function vertices under a pixel shader: its coordinates come through the stages' matrices */
+        d3d9.fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9.ps = mrt2;
+        d3d9_draw_prims(&dr);
+        d3d9.ps = NULL;
+        for (int i = 0; i < 8; i++) d3d9.tex[i] = NULL;
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
     return 0;

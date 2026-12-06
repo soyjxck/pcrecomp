@@ -659,6 +659,7 @@ static void state_defaults(int depth) {
         s[D3DSAMP_MAGFILTER] = s[D3DSAMP_MINFILTER] = D3DTEXF_POINT, s[D3DSAMP_MAXANISOTROPY] = 1;
     }
     identity(d3d9.world), identity(d3d9.view), identity(d3d9.proj);
+    for (int i = 0; i < 8; i++) identity(d3d9.texm[i]);
     memset(d3d9.material, 0, sizeof d3d9.material);
     memset(d3d9.light, 0, sizeof d3d9.light);
     memset(d3d9.vsc, 0, sizeof d3d9.vsc);
@@ -938,6 +939,7 @@ static void dv_Clear(void) {                   /* (this, count, rects, flags, co
     RET(D3D_OK, 7);
 }
 static float *transform_of(uint32_t which) {
+    if (which >= D3DTS_TEXTURE0 && which < D3DTS_TEXTURE0 + 8) return d3d9.texm[which - D3DTS_TEXTURE0];
     return which == D3DTS_WORLD ? d3d9.world : which == D3DTS_VIEW ? d3d9.view : which == D3DTS_PROJECTION ? d3d9.proj : NULL;
 }
 static void dv_SetTransform(void) {            /* (this, which, &matrix) */

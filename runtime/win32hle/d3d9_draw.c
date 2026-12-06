@@ -1,19 +1,20 @@
 /*
  * d3d9_draw.c — the Direct3D 9 state of d3d9.c, drawn through a gfx backend
- * (runtime/gfx/gfx.h; OpenGL ES 3 now).
+ * (runtime/gfx/gfx.h: OpenGL ES 3 or Vulkan).
  *
- * Fixed-function vertex processing and the one texture stage games of that
- * time used are programs written from the state a draw is made with and kept
- * by that state; an assembly vertex shader is its translation (d3d9_vs.c)
- * between the same head and tail. They are written in the backend's shader
+ * Fixed-function vertex processing and the eight texture stages are
+ * programs written from the state a draw is made with and kept by that
+ * state; a vertex or pixel shader is its translation (d3d9_sm.c) between a
+ * head and a tail written here. They are written in the backend's shader
  * language (gfx_caps.lang), and end with what its clip space needs
  * (gfx_caps.flip_y, .z_minus1) besides the half pixel between Direct3D's
  * pixel centres and everyone else's.
  *
  * A draw's state becomes a pipeline (programs, vertex layout and the fixed
- * state), a few dynamic states (targets, viewport, scissor, blend colour),
- * two blocks of constants (vertex and pixel, as vec4s) and a texture. What
- * did not change since the draw before is not said again.
+ * state), a few dynamic states (targets, viewport, scissor, blend colour,
+ * stencil reference), two blocks of constants (vertex and pixel, as vec4s)
+ * and up to eight textures. What did not change since the draw before is
+ * not said again.
  */
 #ifdef HLE_WITH_D3D9
 #ifndef _GNU_SOURCE
@@ -522,13 +523,26 @@ void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil) 
 enum { MODE_RHW, MODE_FIXED, MODE_SHADER };
 enum { FOG_OFF, FOG_LINEAR, FOG_EXP, FOG_EXP2, FOG_OWN };
 enum { FOG_BY_W, FOG_BY_Z, FOG_BY_EYE };
+/* A fixed-function texture stage as a program needs it: its operations and
+ * arguments (those it does not read as D3DTA_CURRENT, so that they make no
+ * new program), where its result goes, the kind of texture it reads, and
+ * where its coordinate comes from: a set the vertex carries or one made in
+ * camera space (gen: D3DTSS_TCI_* >> 16), the stage's matrix (xform: the
+ * count of coordinates, + 8 projected) and the set's size (for the matrix). */
+typedef struct {
+    uint8_t cop, ca0, ca1, ca2, aop, aa0, aa1, aa2;
+    uint8_t temp;                                      /* the result goes to D3DTA_TEMP, not D3DTA_CURRENT */
+    uint8_t kind;                                      /* 0: no texture read; else 1 + D3D9_TEX_* */
+    uint8_t coord, gen, xform, insize;
+} ffp_stage;
 typedef struct {
     uint8_t mode, diffuse, specular, normal;           /* how vertices come, and what they carry */
     uint8_t tex;                                       /* texture coordinate sets the vertices carry, a bit each */
     uint8_t lighting, light[4];                        /* fixed function: lights on, and the kind of each of four */
     uint8_t dsrc, asrc;                                /* where a lit vertex's diffuse and ambient come from */
     uint8_t fog, fog_by;
-    uint8_t cop, ca1, ca2, aop, aa1, aa2, sample;      /* texture stage 0, settled */
+    ffp_stage st[8];                                   /* the texture stages, settled */
+    uint8_t nstages;                                   /* those before the first disabled one */
     uint8_t atest, spec_add;
     uint8_t targets;                                   /* colour targets a pixel shader writes (oC0 to oC3) */
     int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
@@ -550,9 +564,17 @@ enum { VC_VIEW = 0, VC_FOG, VC_WVP, VC_WV = VC_WVP + 4, VC_MAT = VC_WV + 4, VC_A
        VC_LDIF = VC_LDIR + 4, VC_LAMB = VC_LDIF + 4, VC_LATT = VC_LAMB + 4, VC_LSPOT = VC_LATT + 4, VC_LIT = VC_LSPOT + 4 };
 #define VC_RHW   2          /* view, fog */
 #define VC_UNLIT VC_MAT     /* and the two matrices */
+#define VC_FFP_MAX (VC_LIT + 32)   /* and after all of those, the stages' texture matrices when one is used */
 /* A vertex shader's: its own constants first, then view and fog. The pixel
- * constants (u_pc): the texture factor, the fog colour, the alpha reference. */
-enum { PC_TFACTOR = 0, PC_FOGCOLOR, PC_AREF, PC_COUNT };
+ * constants (u_pc): the texture factor, the fog colour, the alpha reference,
+ * each stage's constant (D3DTSS_CONSTANT). */
+enum { PC_TFACTOR = 0, PC_FOGCOLOR, PC_AREF, PC_CONST0, PC_COUNT = PC_CONST0 + 8 };
+/* where a fixed-function program's texture matrices start in u_vc (4 vec4s a stage), and its block's size */
+static int ffp_vc_base(const prog_key *k) { return k->mode == MODE_RHW ? VC_RHW : k->lighting ? VC_LIT : VC_UNLIT; }
+static int ffp_vc_size(const prog_key *k) {
+    for (int i = 0; i < 8; i++) if (k->st[i].xform & 7) return ffp_vc_base(k) + 32;
+    return ffp_vc_base(k);
+}
 
 typedef struct { char *s; size_t n, cap; } sbuf;
 static void sb(sbuf *b, const char *fmt, ...) {
@@ -594,20 +616,24 @@ static const elem *find_elem(const elem *e, int n, int usage, int index) {
     return NULL;
 }
 
-static const char *stage_arg(int arg, int alpha) {
-    static char out[4][48];
+/* An argument of stage `stage`, its colour (rgb) or alpha (a) or, with
+ * `part` 2, the alpha of a colour argument (the ops that mix the two). */
+static const char *stage_arg(int arg, int part, int stage) {
+    static char out[8][64];
     static int turn;
-    static const char *const base[] = { "dif", "cur", "tex", "u_tfactor", "v_d1" };
-    char *o = out[turn++ & 3];
+    static const char *const base[] = { "dif", "cur", "tex", "u_tfactor", "v_d1", "tmp" };
+    char *o = out[turn++ & 7], cn[16];
     int sel = arg & D3DTA_SELECTMASK;
-    const char *b = sel < 5 ? base[sel] : "cur";
-    const char *part = alpha || (arg & D3DTA_ALPHAREPLICATE) ? (alpha ? ".a" : ".aaa") : ".rgb";
-    if (arg & D3DTA_COMPLEMENT) snprintf(o, 48, "(1.0 - %s%s)", b, part);
-    else snprintf(o, 48, "%s%s", b, part);
+    const char *b = sel <= D3DTA_TEMP ? base[sel] : "cur";
+    if (sel == D3DTA_CONSTANT) snprintf(cn, sizeof cn, "u_pc[%d]", PC_CONST0 + stage), b = cn;
+    const char *sw = part ? ".a" : (arg & D3DTA_ALPHAREPLICATE) ? ".aaa" : ".rgb";
+    if (arg & D3DTA_COMPLEMENT) snprintf(o, 64, "(1.0 - %s%s)", b, sw);
+    else snprintf(o, 64, "%s%s", b, sw);
     return o;
 }
-static void stage_op(sbuf *b, const char *dst, int op, int a1, int a2, int alpha) {
-    const char *x = stage_arg(a1, alpha), *y = stage_arg(a2, alpha);
+static void stage_op(sbuf *b, const char *dst, int op, int a0, int a1, int a2, int alpha, int stage) {
+    const char *x = stage_arg(a1, alpha, stage), *y = stage_arg(a2, alpha, stage), *z = stage_arg(a0, alpha, stage);
+    const char *xa = stage_arg(a1, 1, stage);           /* arg 1's alpha, for the colour ops that read it */
     switch (op) {
     case D3DTOP_SELECTARG1: sb(b, "  %s = %s;\n", dst, x); break;
     case D3DTOP_SELECTARG2: sb(b, "  %s = %s;\n", dst, y); break;
@@ -622,7 +648,19 @@ static void stage_op(sbuf *b, const char *dst, int op, int a1, int a2, int alpha
     case D3DTOP_BLENDDIFFUSEALPHA: sb(b, "  %s = mix(%s, %s, dif.a);\n", dst, y, x); break;
     case D3DTOP_BLENDTEXTUREALPHA: sb(b, "  %s = mix(%s, %s, tex.a);\n", dst, y, x); break;
     case D3DTOP_BLENDFACTORALPHA:  sb(b, "  %s = mix(%s, %s, u_tfactor.a);\n", dst, y, x); break;
-    default: break;                            /* disabled: what came in goes out */
+    case D3DTOP_BLENDTEXTUREALPHAPM: sb(b, "  %s = %s + %s * (1.0 - tex.a);\n", dst, x, y); break;
+    case D3DTOP_BLENDCURRENTALPHA: sb(b, "  %s = mix(%s, %s, cur.a);\n", dst, y, x); break;
+    case D3DTOP_MODULATEALPHA_ADDCOLOR:    if (!alpha) sb(b, "  %s = %s + %s * %s;\n", dst, x, xa, y); break;
+    case D3DTOP_MODULATECOLOR_ADDALPHA:    if (!alpha) sb(b, "  %s = %s * %s + %s;\n", dst, x, y, xa); break;
+    case D3DTOP_MODULATEINVALPHA_ADDCOLOR: if (!alpha) sb(b, "  %s = %s + (1.0 - %s) * %s;\n", dst, x, xa, y); break;
+    case D3DTOP_MODULATEINVCOLOR_ADDALPHA: if (!alpha) sb(b, "  %s = (1.0 - %s) * %s + %s;\n", dst, x, y, xa); break;
+    case D3DTOP_DOTPRODUCT3:               /* signed, times four, in every channel (alpha too: see the caller) */
+        if (alpha) sb(b, "  %s = clamp(4.0 * (%s - 0.5) * (%s - 0.5), 0.0, 1.0);\n", dst, x, y);
+        else sb(b, "  %s = vec3(clamp(4.0 * dot(%s - 0.5, %s - 0.5), 0.0, 1.0));\n", dst, x, y);
+        break;
+    case D3DTOP_MULTIPLYADD: sb(b, "  %s = %s + %s * %s;\n", dst, z, x, y); break;
+    case D3DTOP_LERP:        sb(b, "  %s = mix(%s, %s, %s);\n", dst, y, x, z); break;
+    default: break;                            /* disabled (or not done): what came in goes out */
     }
 }
 /* The heads of the programs, in the backend's language: the constants, the
@@ -660,7 +698,7 @@ static uint32_t varyings_read(const prog_key *k, const d3d9_vshader *ps) {
     uint32_t v = 0;
     if (!ps) {
         v = 1u << VARY_D0 | 1u << VARY_D1;
-        if (k->sample) v |= 1u << VARY_T0;
+        for (int i = 0; i < k->nstages; i++) if (k->st[i].kind) v |= 1u << (VARY_T0 + i);
         if (k->fog) v |= 1u << VARY_FOG;
         return v;
     }
@@ -718,17 +756,37 @@ static void fragment_end(sbuf *b, const prog_key *k, int fog) {
     sb(b, "  o_color = cur;\n}\n");
 }
 
+/* The texture coordinate a stage samples with: two for a 2D texture, three
+ * for a cube or a volume, divided by the last one the matrix made when the
+ * stage asks for projection. */
+static void stage_lookup(sbuf *b, const ffp_stage *s, int i) {
+    static const char last[4] = { 'x', 'y', 'z', 'w' };
+    int count = s->xform & 7, proj = (s->xform & 8) && count >= 2;
+    if (s->kind - 1 == D3D9_TEX_2D) {
+        if (proj) sb(b, "  tex = texture(u_t%d, v_t%d.xy / v_t%d.%c);\n", i, i, i, last[count - 1]);
+        else sb(b, "  tex = texture(u_t%d, v_t%d.xy);\n", i, i);
+    } else if (s->kind - 1 == D3D9_TEX_VOLUME && proj && count == 4) sb(b, "  tex = texture(u_t%d, v_t%d.xyz / v_t%d.w);\n", i, i, i);
+    else sb(b, "  tex = texture(u_t%d, v_t%d.xyz);\n", i, i);
+}
 static char *fragment_ffp(const prog_key *k, uint32_t set) {
     sbuf b = { 0 };
     fragment_head(&b, PC_COUNT, set);
-    sampler_decl(&b, 0, D3D9_SM_TEX_2D);
+    for (int i = 0; i < k->nstages; i++) if (k->st[i].kind) sampler_decl(&b, i, D3D9_SM_TEX_2D + k->st[i].kind - 1);
     sb(&b, "#define u_tfactor u_pc[%d]\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\nvoid main() {\n"
-           "  vec4 dif = v_d0;\n  vec4 cur = dif;\n", PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
-    sb(&b, k->sample ? "  vec4 tex = texture(u_t0, v_t0.xy);\n" : "  vec4 tex = vec4(1.0);\n");
-    sb(&b, "  vec3 rgb = cur.rgb;\n  float a = cur.a;\n");
-    stage_op(&b, "rgb", k->cop, k->ca1, k->ca2, 0);
-    stage_op(&b, "a", k->aop, k->aa1, k->aa2, 1);
-    sb(&b, "  cur = clamp(vec4(rgb, a), 0.0, 1.0);\n");
+           "  vec4 dif = v_d0;\n  vec4 cur = dif;\n  vec4 tmp = vec4(0.0);\n  vec4 tex;\n  vec3 rgb;\n  float a;\n", PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
+    /* Stage by stage, as Direct3D's texture blending: each reads its texture,
+     * works its colour and alpha from its arguments, and leaves the result in
+     * CURRENT (or TEMP). A stage that reads no texture sees white. */
+    for (int i = 0; i < k->nstages; i++) {
+        const ffp_stage *s = &k->st[i];
+        if (s->kind) stage_lookup(&b, s, i);
+        else sb(&b, "  tex = vec4(1.0);\n");
+        sb(&b, "  rgb = cur.rgb;\n  a = cur.a;\n");
+        stage_op(&b, "rgb", s->cop, s->ca0, s->ca1, s->ca2, 0, i);
+        stage_op(&b, "a", s->aop, s->aa0, s->aa1, s->aa2, 1, i);
+        if (s->cop == D3DTOP_DOTPRODUCT3) sb(&b, "  a = rgb.r;\n");
+        sb(&b, "  %s = clamp(vec4(rgb, a), 0.0, 1.0);\n", s->temp ? "tmp" : "cur");
+    }
     if (k->spec_add) sb(&b, "  cur.rgb = min(cur.rgb + v_d1.rgb, 1.0);\n");
     fragment_end(&b, k, k->fog != 0);
     return b.s;
@@ -856,20 +914,55 @@ static char *vertex_shader(const prog_key *k, const d3d9_vshader *vs, uint32_t s
     return b.s;
 }
 
+/* Stage i's texture coordinate (tcN), as Direct3D's fixed function makes it:
+ * a set the vertex carries, or a vector in camera space (the normal, the
+ * position, the reflection of the eye about the normal, or a sphere map
+ * from it), then the stage's matrix. Before the matrix a coordinate is made
+ * four long the way Direct3D does: a 1 after its last component, 0 after
+ * that (so a 2D one's matrix moves it by its third row). */
+static void ffp_coord(sbuf *b, const prog_key *k, int i, int rhw) {
+    const ffp_stage *s = &k->st[i];
+    int gen = rhw ? 0 : s->gen, xf = (s->xform & 7) != 0;
+    switch (gen) {
+    case 1: sb(b, "  vec4 tc%d = vec4(n, 1.0);\n", i); break;
+    case 2: sb(b, "  vec4 tc%d = vec4(eye, 1.0);\n", i); break;
+    case 3: sb(b, "  vec4 tc%d = vec4(reflect(normalize(eye), n), 1.0);\n", i); break;
+    case 4:
+        sb(b, "  vec3 r%d = reflect(normalize(eye), n);\n  float m%d = 2.0 * sqrt(r%d.x * r%d.x + r%d.y * r%d.y + (r%d.z + 1.0) * (r%d.z + 1.0));\n"
+              "  vec4 tc%d = vec4(r%d.xy / max(m%d, 0.000001) + 0.5, %s);\n", i, i, i, i, i, i, i, i, i, i, i, xf ? "1.0, 0.0" : "0.0, 1.0");
+        break;
+    default: {
+        int c = s->coord;
+        if (!(k->tex >> c & 1)) { sb(b, "  vec4 tc%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i); break; }
+        static const char *const pad[5] = { "a_t%d", "vec4(a_t%d.x, 1.0, 0.0, 0.0)", "vec4(a_t%d.xy, 1.0, 0.0)", "vec4(a_t%d.xyz, 1.0)", "a_t%d" };
+        char e[48];
+        snprintf(e, sizeof e, pad[xf && s->insize <= 4 ? s->insize : 0], c);
+        sb(b, "  vec4 tc%d = %s;\n", i, e);
+    } }
+    if (xf) {
+        int m = ffp_vc_base(k) + 4 * i;
+        sb(b, "  tc%d = mat4(u_vc[%d], u_vc[%d], u_vc[%d], u_vc[%d]) * tc%d;\n", i, m, m + 1, m + 2, m + 3, i);
+    }
+}
 static char *vertex_ffp(const prog_key *k, uint32_t set) {
     sbuf b = { 0 };
-    int n = k->mode == MODE_RHW ? VC_RHW : k->lighting ? VC_LIT : VC_UNLIT;
-    vertex_head(&b, n, set);
+    vertex_head(&b, ffp_vc_size(k), set);
     sb(&b, "#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", VC_VIEW, VC_FOG);
     sb(&b, "layout(location = 0) in vec4 a_pos;\nlayout(location = 1) in vec3 a_normal;\nlayout(location = 2) in vec4 a_d0;\n"
            "layout(location = 3) in vec4 a_d1;\n");
-    char tn[8][12];
+    /* the stages whose coordinate the pixel stage reads, and the sets they come from */
+    int rhw = k->mode == MODE_RHW, normal = k->lighting;
+    unsigned sets = 0;
+    for (int i = 0; i < 8; i++) {
+        if (!(set >> (VARY_T0 + i) & 1)) continue;
+        int gen = rhw ? 0 : k->st[i].gen;
+        if (!gen && (k->tex >> k->st[i].coord & 1)) sets |= 1u << k->st[i].coord;
+        if (gen == 1 || gen >= 3) normal = 1;
+    }
+    for (int c = 0; c < 8; c++) if (sets >> c & 1) sb(&b, "layout(location = %d) in vec4 a_t%d;\n", 4 + c, c);
+    char tn[8][8];
     const char *t[8] = { NULL };
-    for (int i = 0; i < 8; i++)
-        if ((k->tex >> i & 1) && (set >> (VARY_T0 + i) & 1)) {
-            sb(&b, "layout(location = %d) in vec4 a_t%d;\n", 4 + i, i);
-            snprintf(tn[i], sizeof tn[i], "a_t%d", i), t[i] = tn[i];
-        }
+    for (int i = 0; i < 8; i++) if (set >> (VARY_T0 + i) & 1) snprintf(tn[i], sizeof tn[i], "tc%d", i), t[i] = tn[i];
     const char *d0 = k->diffuse ? "a_d0.zyxw" : "vec4(1.0)", *d1 = k->specular ? "a_d1.zyxw" : "vec4(0.0, 0.0, 0.0, 1.0)";
     if (k->mode == MODE_RHW) {
         /* Already in pixels: the viewport is undone here so that the
@@ -878,6 +971,7 @@ static char *vertex_ffp(const prog_key *k, uint32_t set) {
          * bottom first (the picture is drawn upside down there), +1 else. */
         sb(&b, "void main() {\n  float w = a_pos.w != 0.0 ? 1.0 / a_pos.w : 1.0;\n"
                "  vec2 q = (a_pos.xy + 0.5 - u_view.zw) * u_view.xy - 1.0;\n%s", g_caps.flip_y ? "" : "  q.y = -q.y;\n");
+        for (int i = 0; i < 8; i++) if (t[i]) ffp_coord(&b, k, i, 1);
         vertex_outputs(&b, set, d0, d1, t);
         fog_lines(&b, k, set, k->specular ? "a_d1.w" : "1.0", "w", "a_pos.z", "w");
         sb(&b, "  gl_Position = vec4(q * w, %s, w);\n}\n", g_caps.z_minus1 ? "(a_pos.z * 2.0 - 1.0) * w" : "a_pos.z * w");
@@ -887,11 +981,12 @@ static char *vertex_ffp(const prog_key *k, uint32_t set) {
            "  mat4 u_wv = mat4(u_vc[%d], u_vc[%d], u_vc[%d], u_vc[%d]);\n"
            "  vec4 pos = vec4(a_pos.xyz, 1.0);\n  vec4 p = u_wvp * pos;\n  vec3 eye = (u_wv * pos).xyz;\n",
        VC_WVP, VC_WVP + 1, VC_WVP + 2, VC_WVP + 3, VC_WV, VC_WV + 1, VC_WV + 2, VC_WV + 3);
+    if (normal) sb(&b, "  vec3 n = %s;\n", k->normal ? "normalize(mat3(u_wv) * a_normal)" : "vec3(0.0)");
+    for (int i = 0; i < 8; i++) if (t[i]) ffp_coord(&b, k, i, 0);
     if (!k->lighting) vertex_outputs(&b, set, d0, d1, t);
     else {
         char mat0[16], mat1[16];
         snprintf(mat0, sizeof mat0, "u_vc[%d]", VC_MAT), snprintf(mat1, sizeof mat1, "u_vc[%d]", VC_MAT + 1);
-        sb(&b, "  vec3 n = %s;\n", k->normal ? "normalize(mat3(u_wv) * a_normal)" : "vec3(0.0)");
         sb(&b, "  vec4 dsrc = %s;\n  vec4 asrc = %s;\n", k->dsrc == D3DMCS_COLOR1 ? d0 : k->dsrc == D3DMCS_COLOR2 ? d1 : mat0,
            k->asrc == D3DMCS_COLOR1 ? d0 : k->asrc == D3DMCS_COLOR2 ? d1 : mat1);
         sb(&b, "  vec3 col = u_vc[%d].rgb + asrc.rgb * u_vc[%d].rgb;\n", VC_MAT + 3, VC_AMB);
@@ -987,27 +1082,53 @@ static void mat_mul(float *r, const float *a, const float *b) {
             r[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] + a[i * 4 + 3] * b[12 + j];
 }
 
-/* Texture stage 0 as it will really be worked: a stage that names a texture
- * when none is set passes on what came in, as Direct3D does. */
-static void settle_stage(prog_key *k, int has_tex) {
-    const uint32_t *t = d3d9.tss[0];
-    int cop = (int)t[D3DTSS_COLOROP], aop = (int)t[D3DTSS_ALPHAOP];
-    int ca1 = (int)t[D3DTSS_COLORARG1], ca2 = (int)t[D3DTSS_COLORARG2], aa1 = (int)t[D3DTSS_ALPHAARG1], aa2 = (int)t[D3DTSS_ALPHAARG2];
-    if (cop == D3DTOP_DISABLE) { k->cop = k->aop = D3DTOP_DISABLE; return; }
+/* The texture stages as they will really be worked. One operation's
+ * arguments, those it does not read made D3DTA_CURRENT; whether it reads
+ * the texture. */
 #define IS_TEX(a) (((a) & D3DTA_SELECTMASK) == D3DTA_TEXTURE)
-    if (!has_tex) {
-        if ((IS_TEX(ca1) && cop != D3DTOP_SELECTARG2) || (IS_TEX(ca2) && cop != D3DTOP_SELECTARG1)) cop = D3DTOP_SELECTARG1, ca1 = D3DTA_CURRENT;
-        if ((IS_TEX(aa1) && aop != D3DTOP_SELECTARG2) || (IS_TEX(aa2) && aop != D3DTOP_SELECTARG1)) aop = D3DTOP_SELECTARG1, aa1 = D3DTA_CURRENT;
+static int settle_op(int *op, int *a0, int *a1, int *a2) {
+    if (*op == D3DTOP_BUMPENVMAP || *op == D3DTOP_BUMPENVMAPLUMINANCE) {
+        static int said;
+        if (!said++) fprintf(stderr, "[d3d9] not done: bump mapping in the texture stages (the stage passes on what it gets)\n");
+        *op = D3DTOP_DISABLE;
     }
-    int uses = 0;
-    if (cop == D3DTOP_SELECTARG1) ca2 = D3DTA_CURRENT; else if (cop == D3DTOP_SELECTARG2) ca1 = D3DTA_CURRENT;
-    if (aop == D3DTOP_SELECTARG1) aa2 = D3DTA_CURRENT; else if (aop == D3DTOP_SELECTARG2) aa1 = D3DTA_CURRENT;
-    if (aop == D3DTOP_DISABLE) aa1 = aa2 = D3DTA_CURRENT;
-    uses = IS_TEX(ca1) || IS_TEX(ca2) || (aop != D3DTOP_DISABLE && (IS_TEX(aa1) || IS_TEX(aa2))) ||
-           cop == D3DTOP_BLENDTEXTUREALPHA || aop == D3DTOP_BLENDTEXTUREALPHA;
+    if (*op == D3DTOP_PREMODULATE || *op < D3DTOP_DISABLE || *op > D3DTOP_LERP) *op = D3DTOP_DISABLE;
+    if (*op == D3DTOP_DISABLE) { *a0 = *a1 = *a2 = D3DTA_CURRENT; return 0; }
+    if (*op != D3DTOP_MULTIPLYADD && *op != D3DTOP_LERP) *a0 = D3DTA_CURRENT;
+    if (*op == D3DTOP_SELECTARG1) *a2 = D3DTA_CURRENT;
+    else if (*op == D3DTOP_SELECTARG2) *a1 = D3DTA_CURRENT;
+    return IS_TEX(*a0) || IS_TEX(*a1) || IS_TEX(*a2) || *op == D3DTOP_BLENDTEXTUREALPHA || *op == D3DTOP_BLENDTEXTUREALPHAPM;
+}
+/* Texture stage i, settled. 0 when its colour operation is off, which ends
+ * the stages. A stage that would read a texture it does not have (or one of
+ * a kind it cannot) passes on what it gets. */
+static int settle_stage(ffp_stage *st, int i, const d3d9_texture *tex) {
+    const uint32_t *t = d3d9.tss[i];
+    int cop = (int)t[D3DTSS_COLOROP], aop = (int)t[D3DTSS_ALPHAOP];
+    int ca0 = (int)t[D3DTSS_COLORARG0], ca1 = (int)t[D3DTSS_COLORARG1], ca2 = (int)t[D3DTSS_COLORARG2];
+    int aa0 = (int)t[D3DTSS_ALPHAARG0], aa1 = (int)t[D3DTSS_ALPHAARG1], aa2 = (int)t[D3DTSS_ALPHAARG2];
+    if (cop <= D3DTOP_DISABLE || cop > D3DTOP_LERP) return 0;
+    int has = tex && !(tex->type != D3D9_TEX_2D && (tex->usage & D3DUSAGE_RENDERTARGET));
+    int cuses = settle_op(&cop, &ca0, &ca1, &ca2), auses = settle_op(&aop, &aa0, &aa1, &aa2);
+    if (!has && cuses) cop = D3DTOP_SELECTARG1, ca0 = ca1 = ca2 = D3DTA_CURRENT, cuses = 0;
+    if (!has && auses) aop = D3DTOP_SELECTARG1, aa0 = aa1 = aa2 = D3DTA_CURRENT, auses = 0;
+    st->cop = (uint8_t)cop, st->ca0 = (uint8_t)ca0, st->ca1 = (uint8_t)ca1, st->ca2 = (uint8_t)ca2;
+    st->aop = (uint8_t)aop, st->aa0 = (uint8_t)aa0, st->aa1 = (uint8_t)aa1, st->aa2 = (uint8_t)aa2;
+    st->temp = (uint8_t)((t[D3DTSS_RESULTARG] & D3DTA_SELECTMASK) == D3DTA_TEMP);
+    st->kind = (uint8_t)(cuses || auses ? 1 + tex->type : 0);
+    return 1;
+}
 #undef IS_TEX
-    k->cop = (uint8_t)cop, k->ca1 = (uint8_t)ca1, k->ca2 = (uint8_t)ca2, k->aop = (uint8_t)aop, k->aa1 = (uint8_t)aa1, k->aa2 = (uint8_t)aa2;
-    k->sample = (uint8_t)(uses && has_tex);
+/* Where stage i's coordinate comes from (fixed-function vertices only). */
+static void stage_coords(ffp_stage *st, int i, const elem *const *sets) {
+    static const uint8_t size[] = { 1, 2, 3, 4, 4, 4, 2, 4, 4, 2, 4, 2, 4 };   /* by D3DDECLTYPE, FLOAT1 to USHORT4N */
+    const uint32_t *t = d3d9.tss[i];
+    uint32_t tci = t[D3DTSS_TEXCOORDINDEX], ttf = t[D3DTSS_TEXTURETRANSFORMFLAGS];
+    st->coord = (uint8_t)(tci & 7), st->gen = (uint8_t)(tci >> 16 <= 4 ? tci >> 16 : 0);
+    int count = (int)(ttf & 0xFF) <= 4 ? (int)(ttf & 0xFF) : 4;
+    st->xform = (uint8_t)(count | ((ttf & D3DTTFF_PROJECTED) ? 8 : 0));
+    const elem *e = sets[st->coord];
+    st->insize = (uint8_t)(count && !st->gen && e && e->type <= D3DDECLTYPE_USHORT4N ? size[e->type] : 0);
 }
 
 /* A stage's constants, with a version that moves only when they change: the
@@ -1015,10 +1136,10 @@ static void settle_stage(prog_key *k, int has_tex) {
  * every block of a stage, so that two blocks never share a version. */
 static uint32_t g_cversion[GFX_STAGES];
 static void constants(gfx_stage st, const float *v, int n) {
-    static float last[GFX_STAGES][VC_LIT][4];
+    static float last[GFX_STAGES][VC_FFP_MAX][4];
     static int last_n[GFX_STAGES];
     static uint32_t version[GFX_STAGES];
-    if (n > VC_LIT) n = VC_LIT;
+    if (n > VC_FFP_MAX) n = VC_FFP_MAX;
     if (n != last_n[st] || version[st] != g_cversion[st] || memcmp(last[st], v, (size_t)n * 16)) {
         memcpy(last[st], v, (size_t)n * 16);
         last_n[st] = n, version[st] = ++g_cversion[st];
@@ -1167,11 +1288,11 @@ static void draw_one(const d3d9_draw *d) {
     prog_key k;
     memset(&k, 0, sizeof k);
     const elem *e_pos = lay->pos, *e_post = lay->post, *e_d0 = lay->d0, *e_d1 = lay->d1, *e_n = lay->n;
-    d3d9_texture *tex = d3d9.tex[0];
     gfx_texture targets[GFX_MAX_TARGETS];
     int nt = targets_now(targets);
     if (ps) k.ps = ps->id, k.targets = (uint8_t)nt;
-    else settle_stage(&k, tex && tex->type == D3D9_TEX_2D);   /* a pixel shader takes the texture stages' place */
+    else                                        /* a pixel shader takes the texture stages' place */
+        while (k.nstages < 8 && settle_stage(&k.st[k.nstages], k.nstages, d3d9.tex[k.nstages])) k.nstages++;
     int perspective = d3d9.proj[3] != 0.0f || d3d9.proj[7] != 0.0f || d3d9.proj[11] != 0.0f || d3d9.proj[15] != 1.0f;
     if (rs[D3DRS_FOGENABLE]) {
         uint32_t table = rs[D3DRS_FOGTABLEMODE], vertex = rs[D3DRS_FOGVERTEXMODE];
@@ -1190,6 +1311,9 @@ static void draw_one(const d3d9_draw *d) {
         k.mode = (uint8_t)(e_post ? MODE_RHW : MODE_FIXED);
         k.diffuse = e_d0 != NULL, k.specular = e_d1 != NULL, k.normal = e_n != NULL;
         for (int i = 0; i < 8; i++) if (lay->arr[4 + i]) k.tex |= (uint8_t)(1u << i);
+        /* each stage's coordinate the pixel stage reads: a sampling stage's, or a pixel shader's tN */
+        uint32_t reads = varyings_read(&k, ps);
+        for (int i = 0; i < 8; i++) if (reads >> (VARY_T0 + i) & 1) stage_coords(&k.st[i], i, &lay->arr[4]);
         if (k.mode == MODE_FIXED && rs[D3DRS_LIGHTING]) {
             k.lighting = 1;
             for (int i = 0; i < 4; i++) k.light[i] = (uint8_t)(d3d9.light[i].enabled ? d3d9.light[i].type : 0);
@@ -1205,11 +1329,11 @@ static void draw_one(const d3d9_draw *d) {
     if (!p || !p->vs || !p->fs) return;
 
     DOING("filling a texture");
-    gfx_texture hwtex = k.sample ? sampled_texture(tex) : 0;
-    gfx_texture pstex[8] = { 0 };                 /* a pixel shader's samplers' textures */
-    /* each sampler's texture, if it is of the kind the shader declares (D3D9_SM_TEX_2D, _CUBE, _VOLUME in D3D9_TEX_* order) */
-    if (ps) for (int s = 0; s < 8; s++)
-        if (ps->info.sampler[s] && d3d9.tex[s] && ps->info.sampler[s] - D3D9_SM_TEX_2D == d3d9.tex[s]->type) pstex[s] = sampled_texture(d3d9.tex[s]);
+    gfx_texture hwtex[8] = { 0 };                 /* each slot's texture: a stage's, or a pixel shader sampler's */
+    /* a sampler's texture, if it is of the kind the shader declares (D3D9_SM_TEX_2D, _CUBE, _VOLUME in D3D9_TEX_* order) */
+    if (ps) for (int s = 0; s < 8; s++) {
+        if (ps->info.sampler[s] && d3d9.tex[s] && ps->info.sampler[s] - D3D9_SM_TEX_2D == d3d9.tex[s]->type) hwtex[s] = sampled_texture(d3d9.tex[s]);
+    } else for (int s = 0; s < k.nstages; s++) if (k.st[s].kind) hwtex[s] = sampled_texture(d3d9.tex[s]);
     PHASE(0);
 
     /* the pipeline: programs, the vertex layout, the fixed state */
@@ -1264,15 +1388,10 @@ static void draw_one(const d3d9_draw *d) {
     if (!pl) return;
     dynamic_state(targets, nt);
     g_gfx->set_pipeline(pl);
-    if (ps) {
-        for (int s = 0; s < 8; s++) {
-            gfx_sampler sm = sampler_now(s);
-            g_gfx->set_texture(s, pstex[s], &sm);
-        }
-    } else if (k.sample) {
-        gfx_sampler s = sampler_now(0);
-        g_gfx->set_texture(0, hwtex, &s);
-    } else g_gfx->set_texture(0, 0, NULL);
+    for (int s = 0; s < 8; s++) {
+        gfx_sampler sm = sampler_now(s);
+        g_gfx->set_texture(s, hwtex[s], hwtex[s] ? &sm : NULL);
+    }
 
     PHASE(1);
     DOING("setting uniforms");
@@ -1305,7 +1424,7 @@ static void draw_one(const d3d9_draw *d) {
         }
         g_gfx->set_constants(GFX_STAGE_VERTEX, &c[0][0], p->nvc, made_version);
     } else {
-        float b[VC_LIT][4];
+        float b[VC_FFP_MAX][4];
         memcpy(b[VC_VIEW], view, 16), memcpy(b[VC_FOG], fog, 16);
         int n = VC_RHW;
         if (k.mode == MODE_FIXED) {
@@ -1335,6 +1454,9 @@ static void draw_one(const d3d9_draw *d) {
                 n = VC_LIT;
             }
         }
+        if (ffp_vc_size(&k) > n)                /* the stages' texture matrices, a row a vec4 (the vector on the left) */
+            for (int i = 0; i < 8; i++) memcpy(b[n + 4 * i], d3d9.texm[i], 64);
+        n = ffp_vc_size(&k);
         constants(GFX_STAGE_VERTEX, &b[0][0], n);
     }
     if (ps) {
@@ -1363,6 +1485,7 @@ static void draw_one(const d3d9_draw *d) {
         color_of(rs[D3DRS_TEXTUREFACTOR], pc[PC_TFACTOR]);
         color_of(rs[D3DRS_FOGCOLOR], pc[PC_FOGCOLOR]);
         pc[PC_AREF][0] = (float)(rs[D3DRS_ALPHAREF] & 255);
+        for (int i = 0; i < 8; i++) color_of(d3d9.tss[i][D3DTSS_CONSTANT], pc[PC_CONST0 + i]);
         constants(GFX_STAGE_FRAGMENT, &pc[0][0], PC_COUNT);
     }
 
@@ -1380,7 +1503,7 @@ static void draw_one(const d3d9_draw *d) {
     int streamed = d->user_verts != NULL || (vb->usage & D3DUSAGE_DYNAMIC) || vb->pool == D3DPOOL_SYSTEMMEM;
     int first_vertex = d->indexed ? d->base + d->min_vertex : d->first;
     if (d->indexed && !d->user_index && !ib) return;
-    if (g_census_frame && (d3d9.frame + 1) % g_census_frame == 0) census_draw(d, pl, k.mode, hwtex, streamed);
+    if (g_census_frame && (d3d9.frame + 1) % g_census_frame == 0) census_draw(d, pl, k.mode, hwtex[0], streamed);
     gfx_draw_desc dd;
     memset(&dd, 0, sizeof dd);
     dd.prim = (uint8_t)(d->prim - 1);
