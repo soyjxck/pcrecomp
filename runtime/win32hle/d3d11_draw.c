@@ -14,8 +14,8 @@
  * buffers. A dynamic buffer the guest maps is sent through the backend's
  * ring each frame it is used in, its CPU copy being the truth.
  *
- * Not done yet: typed buffer views (Buffer<T>, texel buffers), stream
- * output, hull and domain shaders, multisampling, more than the backend's
+ * Not done yet: stream output, hull and domain shaders, multisampling,
+ * more than the backend's
  * targets (four), instance step rates above one. Reads back from the GPU
  * wait for it.
  */
@@ -57,6 +57,7 @@ static unsigned buffer_uses(uint32_t bind) {
     if (bind & D3D11_BIND_INDEX_BUFFER_) u |= GFX_BUFUSE_INDEX;
     if (bind & D3D11_BIND_CONSTANT_BUFFER_) u |= GFX_BUFUSE_UNIFORM;
     if (bind & (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_UNORDERED_ACCESS_ | D3D11_BIND_STREAM_OUTPUT_)) u |= GFX_BUFUSE_STORAGE;
+    if (bind & (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_UNORDERED_ACCESS_)) u |= GFX_BUFUSE_TEXELS;   /* (typed views of it) */
     return u ? u : GFX_BUFUSE_VERTEX;
 }
 /* A dynamic buffer goes through a ring unless a shader reads or writes it as storage. */
@@ -172,7 +173,18 @@ static gfx_format view_format(const d3d11_view *v) {
 int d3d11d_view_create(d3d11_view *v) {
     if (!g_gfx || !v || !v->res) return -1;
     d3d11_resource *r = v->res;
-    if (r->dim == D3D11_DIM_BUFFER) return 0;          /* bound by range (storage), or not yet (typed) */
+    if (r->dim == D3D11_DIM_BUFFER) {          /* raw and structured: bound by range as storage; typed: a texel view */
+        const d3d11_fmt *f = d3d11_format(v->fmt);
+        if (v->raw || r->stride || !f || !f->tex || !r->buf) return 0;
+        if (!g_caps.texel_buffers) { SAID("typed buffer views (Buffer<T>) are not read by this backend\n"); return 0; }
+        uint64_t start = (uint64_t)v->first_elem * f->bytes;
+        if (start >= r->size) return -1;
+        gfx_view_desc d = { .type = GFX_VIEW_BUFFER, .fmt = (gfx_format)f->tex, .buffer = r->buf, .offset = (size_t)start };
+        d.size = v->elems ? (size_t)v->elems * f->bytes : (size_t)(r->size - start);
+        if (start + d.size > r->size) d.size = (size_t)(r->size - start);
+        v->hw = g_gfx->view_create(&d);
+        return v->hw ? 0 : -1;
+    }
     if (!r->tex) return -1;
     const d3d11_fmt *f = d3d11_format(v->fmt ? v->fmt : r->fmt);
     if (f && (f->flags & D3D11F_STENCIL_READ)) SAID("views of stencil are read as depth\n");
@@ -307,6 +319,7 @@ void d3d11d_shader_destroy(d3d11_shader *s) {
 }
 static int typed_buffers(const dxbc_glsl_out *m) {
     for (int i = 0; i < m->npairs; i++) if (m->pair[i].dim == 1) return 1;
+    for (int u = 0; u < 8; u++) if ((m->uavs >> u & 1) && m->uav[u].dim == 1) return 1;
     return 0;
 }
 /* A shader translated for this use (NULL: it cannot be). */
@@ -327,8 +340,8 @@ static d3d11_var *variant(d3d11_shader *s, uint32_t bgra, int feeds_gs) {
         v->failed = 1;
         return NULL;
     }
-    if (typed_buffers(&v->meta)) {
-        fprintf(stderr, "[d3d11] shader %08x reads a typed buffer (Buffer<T>): not drawn yet\n", s->hash);
+    if (typed_buffers(&v->meta) && !g_caps.texel_buffers) {
+        fprintf(stderr, "[d3d11] shader %08x reads a typed buffer (Buffer<T>), which this backend does not: not drawn\n", s->hash);
         free(v->meta.glsl), v->meta.glsl = NULL, v->failed = 1;
         return NULL;
     }
@@ -359,6 +372,7 @@ static gfx_shader null_fs(void) {
 /* ---- layouts: what a draw's stages name ---- */
 static int view_type_of(int dim) {             /* a resource dimension (dxbc's numbering) as a view type */
     switch (dim) {
+    case 1: return GFX_VIEW_BUFFER;
     case 5: return GFX_VIEW_3D;
     case 6: return GFX_VIEW_CUBE;
     case 7: case 8: case 9: return GFX_VIEW_2D_ARRAY;
@@ -384,7 +398,7 @@ static void layout_stage(gfx_layout_desc *d, int stage, const d3d11_var *v) {
     for (int i = 0; i < m->npairs; i++)
         layout_add(d, base[GFX_RES_SAMPLED - 1] + i, GFX_RES_SAMPLED, stage, view_type_of(m->pair[i].dim), m->pair[i].cmp, m->pair[i].ret);
     for (int u = 0; u < 8; u++)
-        if (m->uavs >> u & 1) layout_add(d, base[GFX_RES_IMAGE - 1] + u, GFX_RES_IMAGE, stage, 0, 0, 0);
+        if (m->uavs >> u & 1) layout_add(d, base[GFX_RES_IMAGE - 1] + u, GFX_RES_IMAGE, stage, view_type_of(m->uav[u].dim), 0, m->uav[u].ret);
     for (int i = 0; i < m->nbufs; i++) layout_add(d, base[GFX_RES_STORAGE - 1] + i, GFX_RES_STORAGE, stage, 0, 0, 0);
 }
 #define LAYOUTS 1024
@@ -499,12 +513,12 @@ static void bind_stage(const d3d11_state *st, int stage, const d3d11_var *v) {
     for (int i = 0; i < m->npairs; i++) {
         const d3d11_view *t = st->srv[stage][m->pair[i].t & 127];
         const d3d11_sampler *s = m->pair[i].s == 0xFF ? NULL : st->smp[stage][m->pair[i].s & 15];
-        g_gfx->bind_sampled(base[GFX_RES_SAMPLED - 1] + i, t && t->res && t->res->dim != D3D11_DIM_BUFFER ? t->hw : 0,
-                            s ? &s->s : default_sampler());
+        if (t && t->res && t->res->dim == D3D11_DIM_BUFFER) { size_t o; buffer_now(t->res, &o); }   /* (what the CPU wrote, sent) */
+        g_gfx->bind_sampled(base[GFX_RES_SAMPLED - 1] + i, t && t->res ? t->hw : 0, s ? &s->s : default_sampler());
     }
     d3d11_view *const *uav = stage == GFX_STAGE_COMPUTE ? st->cs_uav : st->uav;
     for (int u = 0; u < 8; u++)
-        if (m->uavs >> u & 1) g_gfx->bind_image(base[GFX_RES_IMAGE - 1] + u, uav[u] && uav[u]->res->dim != D3D11_DIM_BUFFER ? uav[u]->hw : 0);
+        if (m->uavs >> u & 1) g_gfx->bind_image(base[GFX_RES_IMAGE - 1] + u, uav[u] ? uav[u]->hw : 0);
     for (int i = 0; i < m->nbufs; i++)
         bind_buffer_view(base[GFX_RES_STORAGE - 1] + i, m->buf[i].uav ? uav[m->buf[i].reg & 7] : st->srv[stage][m->buf[i].reg & 127]);
 }

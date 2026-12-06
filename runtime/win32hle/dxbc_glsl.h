@@ -42,6 +42,7 @@ typedef struct {
         uint8_t ret;            /* 0 float, 1 int, 2 uint */
     } pair[DXBC_GLSL_MAX_PAIRS];
     uint8_t uavs;               /* typed UAVs (images) used, a bit each */
+    struct { uint8_t dim, ret; } uav[8];   /* each one's dimension (dxbc's numbering; 1 a buffer) and type (as pair[].ret) */
     int nbufs;
     struct { uint8_t uav, reg; uint32_t stride; } buf[DXBC_GLSL_MAX_BUFS];   /* storage buffers: u# or t#, 0 stride raw */
     uint32_t threads[3];        /* a compute shader's group */

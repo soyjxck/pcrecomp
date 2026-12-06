@@ -657,6 +657,7 @@ static const char *image_of(ctx *c, const dxbc_inst *in, int k, int *dim, int *t
     char *e = tmp(c);
     if (in->op[k].type != DXBC_OT_UAV || r >= 64 || c->u[r].kind != K_TYPED) { fail(c, "an image access to operand type %u", in->op[k].type); return "img0"; }
     c->out->uavs |= (uint8_t)(1u << (r & 7));
+    c->out->uav[r & 7].dim = c->u[r].dim, c->out->uav[r & 7].ret = (uint8_t)(c->u[r].ret == 3 ? 1 : c->u[r].ret == 4 ? 2 : 0);
     if (k == 0 && in->opcode == DXBC_STORE_UAV_TYPED) c->img_store[r] = 1; else c->img_load[r] = 1;   /* (an atomic counts as both) */
     if (in->opcode != DXBC_STORE_UAV_TYPED && in->opcode != DXBC_LD_UAV_TYPED) c->img_store[r] = 1;
     *dim = c->u[r].dim, *ty = res_ret(c->u[r].ret);

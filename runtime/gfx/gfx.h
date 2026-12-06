@@ -129,13 +129,16 @@ typedef struct {
 } gfx_texture_desc;
 
 /* ---- views: a texture seen as a type, a format of the same size, a range of levels and layers ---- */
-enum { GFX_VIEW_2D = 0, GFX_VIEW_2D_ARRAY, GFX_VIEW_CUBE, GFX_VIEW_CUBE_ARRAY, GFX_VIEW_3D };
+enum { GFX_VIEW_2D = 0, GFX_VIEW_2D_ARRAY, GFX_VIEW_CUBE, GFX_VIEW_CUBE_ARRAY, GFX_VIEW_3D,
+       GFX_VIEW_BUFFER };       /* a buffer's texels, of fmt (Direct3D 11's Buffer<T>, RWBuffer<T>; caps.texel_buffers) */
 typedef struct {
     gfx_texture texture;
     int type;               /* GFX_VIEW_* */
     gfx_format fmt;         /* 0: the texture's */
     int first_level, levels;   /* levels 0: all from the first */
     int first_layer, layers;   /* layers 0: all from the first (a target view: one) */
+    gfx_buffer buffer;      /* GFX_VIEW_BUFFER: the buffer (made with GFX_BUFUSE_TEXELS), from offset, size bytes (0: to its end) */
+    size_t offset, size;
 } gfx_view_desc;
 
 /* How a texture is read: Direct3D's sampler states, decoded. */
@@ -161,7 +164,7 @@ typedef struct {
 /* What stream() copies into (a ring each) and what buffer_create makes. */
 typedef enum { GFX_BUF_VERTEX = 0, GFX_BUF_INDEX, GFX_BUF_UNIFORM, GFX_BUF_KINDS } gfx_buffer_kind;
 /* What a buffer of buffer_create_use may be, a bit each (a Direct3D 11 buffer may be several). */
-enum { GFX_BUFUSE_VERTEX = 1, GFX_BUFUSE_INDEX = 2, GFX_BUFUSE_UNIFORM = 4, GFX_BUFUSE_STORAGE = 8 };
+enum { GFX_BUFUSE_VERTEX = 1, GFX_BUFUSE_INDEX = 2, GFX_BUFUSE_UNIFORM = 4, GFX_BUFUSE_STORAGE = 8, GFX_BUFUSE_TEXELS = 16 };
 
 /* ---- shaders and pipelines ---- */
 typedef enum { GFX_STAGE_VERTEX = 0, GFX_STAGE_FRAGMENT, GFX_STAGE_GEOMETRY, GFX_STAGE_COMPUTE, GFX_STAGES } gfx_stage;
@@ -314,6 +317,7 @@ typedef struct {
     uint16_t binding_base[GFX_STAGES][GFX_RES_KINDS - 1];
     int query_exact;                        /* they count samples (else any nonzero count only means some passed) */
     int wireframe, depth_clamp, blend_each, depth_bias_clamp;   /* gfx_pipeline_desc's of those names are done */
+    int texel_buffers;                      /* views of buffers' texels (GFX_VIEW_BUFFER) */
 } gfx_caps;
 
 typedef struct gfx_backend {

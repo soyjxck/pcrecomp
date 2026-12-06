@@ -41,6 +41,7 @@ static void s_caps(gfx_caps *c) {
     c->flip_y = 1, c->z_minus1 = !g_vk, c->max_texture = 16384, c->max_targets = 4, c->write_mask_each = c->blend_each = 1;
     c->sampled = c->target = ~0ull, c->views = 1, c->geometry = c->compute = c->storage = 1, c->uniform_align = 256;
     c->wireframe = c->depth_clamp = c->depth_bias_clamp = 1;
+    c->texel_buffers = 1;
     static const uint16_t within[GFX_RES_KINDS - 1] = { 0, 16, 56, 48 };    /* (as the backends give them) */
     for (int s = 0; s < GFX_STAGES; s++)
         for (int k = 0; k < GFX_RES_KINDS - 1; k++)
@@ -374,6 +375,36 @@ int main(int argc, char **argv) {
     static uint8_t back[640 * 360 * 4];
     EXPECT("a target read back", d3d11d_texture_read(rt0, 0, NULL, back, 640 * 4, 640 * 360 * 4), 0);
     EXPECT("its rows", g_ntread * 10000 + g_tread_row, 10000 + 640 * 4);
+
+    /* ---- typed buffers: a compute shader reading texels and writing image buffers ---- */
+    d3d11_shader *cs = load(dx, "cs_typed.cs_5_0.cso");
+    d3d11_resource *tb = buffer(D3D11_USAGE_DEFAULT_, D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_UNORDERED_ACCESS_, 4096);
+    d3d11_view *tv[4];
+    static const uint32_t tfmt[4] = { DXGI_FMT_R32G32B32A32_FLOAT, DXGI_FMT_R32_UINT, DXGI_FMT_R32G32B32A32_FLOAT, DXGI_FMT_R32_UINT };
+    for (int i = 0; i < 4; i++) {
+        tv[i] = calloc(1, sizeof *tv[i]);
+        tv[i]->kind = i < 2 ? D3D11V_SRV : D3D11V_UAV, tv[i]->res = tb, tv[i]->fmt = tfmt[i], tv[i]->first_elem = 2, tv[i]->elems = 16;
+        EXPECT("a typed view of a buffer", d3d11d_view_create(tv[i]), 0);
+    }
+    const gfx_view_desc *bv = &g_vd[(tv[0]->hw - 1) & 63];
+    EXPECT("a texel view", bv->type, GFX_VIEW_BUFFER);
+    EXPECT("its range", (long long)bv->offset * 10000 + (long long)bv->size, 32 * 10000 + 256);
+    EXPECT("its format", bv->fmt, GFX_FMT_RGBA32F);
+    static d3d11_state cst;
+    cst.sh[D3D11S_CS] = cs;
+    cst.srv[D3D11S_CS][0] = tv[0], cst.srv[D3D11S_CS][1] = tv[1], cst.cs_uav[0] = tv[2], cst.cs_uav[1] = tv[3];
+    d3d11d_dispatch(&cst, 4, 1, 1);
+    const gfx_layout_desc *cl = &g_lay[g_nlay - 1];
+    int texels = 0, images = 0, uints = 0;
+    for (int i = 0; i < cl->n; i++) {
+        if (cl->r[i].dim != GFX_VIEW_BUFFER) continue;
+        texels += cl->r[i].kind == GFX_RES_SAMPLED, images += cl->r[i].kind == GFX_RES_IMAGE;
+        uints += cl->r[i].kind == GFX_RES_IMAGE && cl->r[i].integer == 2;
+    }
+    EXPECT("two texel buffers read", texels, 2);
+    EXPECT("two image buffers written", images, 2);
+    EXPECT("the counts', uint", uints, 1);
+    EXPECT("RWBuffer u0 bound", g_bind[GFX_RES_IMAGE][base(GFX_STAGE_COMPUTE, GFX_RES_IMAGE)].v, tv[2]->hw);
 
     /* ---- every pipeline's stages, for glslangValidator ---- */
     for (int i = 0; i < g_npd; i++) {

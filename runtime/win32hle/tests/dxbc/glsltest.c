@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
         char *dot = strstr(name, ".cso");
         if (dot) *dot = 0;
         for (int lang = DXBC_GLSL_VK450; lang <= DXBC_GLSL_ES320; lang++) {
-            dxbc_glsl_opts o = { lang, 1, lang == DXBC_GLSL_ES320, 0, 0, 16, 32, 48 };
+            dxbc_glsl_opts o = { lang, 1, lang == DXBC_GLSL_ES320, 0, 0, 16, 32, 48, 0 };
             dxbc_glsl_out out;
             const char *ln = lang == DXBC_GLSL_VK450 ? "vk" : "es";
             if (dxbc_glsl(&s, &o, &out)) { printf("refused %s (%s): %s\n", name, ln, out.why); continue; }

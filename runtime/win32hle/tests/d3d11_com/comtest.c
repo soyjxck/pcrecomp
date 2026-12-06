@@ -32,6 +32,7 @@ static void s_caps(gfx_caps *c) {
     c->name = "stub", c->lang = GFX_LANG_GLSL_VK450, c->lang11 = GFX_LANG_GLSL_VK450, c->flip_y = 1, c->max_texture = 16384;
     c->max_targets = 4, c->write_mask_each = c->blend_each = 1, c->sampled = c->target = ~0ull, c->views = 1;
     c->geometry = c->compute = c->storage = 1, c->uniform_align = 256;
+    c->texel_buffers = 1;
     for (int s = 0; s < GFX_STAGES; s++)
         for (int k = 0; k < GFX_RES_KINDS - 1; k++) c->binding_base[s][k] = (uint16_t)(64 * s + 16 * k);
 }

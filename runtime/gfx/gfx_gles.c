@@ -64,6 +64,7 @@ static void (*p_glBlendFuncSeparatei)(GLuint, GLenum, GLenum, GLenum, GLenum), (
 static void (*p_glColorMaski)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean);
 static void (*p_glPolygonOffsetClampEXT)(GLfloat, GLfloat, GLfloat);     /* EXT_polygon_offset_clamp */
 static void (*p_glPolygonModeNV)(GLenum, GLenum);                         /* NV_polygon_mode: wireframe */
+static void (*p_glTexBufferRange)(GLenum, GLenum, GLuint, GLintptr, GLsizeiptr);   /* ES 3.2, *_texture_buffer */
 static int g_have_depth_clamp, g_have_border;                            /* EXT_depth_clamp; CLAMP_TO_BORDER (ES 3.2, *_texture_border_clamp) */
 #define GL_DEPTH_CLAMP_EXT_ 0x864F
 #define GL_CLAMP_TO_BORDER_ 0x812D
@@ -151,7 +152,7 @@ typedef struct {
     gfx_format fmt;
     unsigned use;
     int type;                                  /* GFX_TEX_* */
-    int kind;                                  /* GL's: 0 2D, 1 cube, 2 3D, 3 2D array, 4 cube array */
+    int kind;                                  /* GL's: 0 2D, 1 cube, 2 3D, 3 2D array, 4 cube array, 5 a buffer's texels */
     int vbase, vtop;                           /* the levels a view last told it (BASE_LEVEL, MAX_LEVEL; 0, 0: not told) */
     int layers;                                /* an array's (a cube array's: six a cube) */
     gfx_texture of;                            /* a texture view's texture (its storage is that one's) */
@@ -230,7 +231,10 @@ static void forget_fbs(gfx_texture t) {
 
 /* ---- what GL was last told ---- */
 #define UNITS 96                               /* texture units this keeps track of */
-#define KINDS 5
+#define KINDS 6
+#ifndef GL_TEXTURE_BUFFER
+#define GL_TEXTURE_BUFFER 0x8C2A
+#endif
 static GLuint g_cur_fbo = ~0u, g_cur_prog, g_cur_tex[UNITS][KINDS];   /* per unit and kind: the name + 1, 0 unknown */
 static int g_active_unit;
 static GLuint g_cur_vb, g_cur_ib;              /* the buffers bound for vertices and for indices */
@@ -287,7 +291,8 @@ static void bind_fbo(GLuint f) { if (g_cur_fbo != f) glBindFramebuffer(GL_FRAMEB
 #ifndef GL_TEXTURE_CUBE_MAP_ARRAY
 #define GL_TEXTURE_CUBE_MAP_ARRAY 0x9009
 #endif
-static const GLenum g_gl_target[KINDS] = { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP_ARRAY };
+static const GLenum g_gl_target[KINDS] = { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP_ARRAY,
+                                           GL_TEXTURE_BUFFER };
 static void bind_tex_as(int unit, int type, GLuint t) {
     if (g_cur_tex[unit][type] == t + 1) return;
     if (g_active_unit != unit) glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
@@ -464,6 +469,9 @@ static int gl_open(const gfx_open_desc *d) {
         }
         if (ext && strstr(ext, "EXT_polygon_offset_clamp")) *(void **)&p_glPolygonOffsetClampEXT = get("glPolygonOffsetClampEXT");
         if (ext && strstr(ext, "NV_polygon_mode")) *(void **)&p_glPolygonModeNV = get("glPolygonModeNV");
+        if (g_es_minor >= 2) *(void **)&p_glTexBufferRange = get("glTexBufferRange");
+        if (!p_glTexBufferRange && ext && strstr(ext, "OES_texture_buffer")) *(void **)&p_glTexBufferRange = get("glTexBufferRangeOES");
+        if (!p_glTexBufferRange && ext && strstr(ext, "EXT_texture_buffer")) *(void **)&p_glTexBufferRange = get("glTexBufferRangeEXT");
     }
     g_have_depth_clamp = ext && strstr(ext, "EXT_depth_clamp");
     g_have_border = g_es_minor >= 2 || (ext && strstr(ext, "texture_border_clamp"));
@@ -491,6 +499,7 @@ static void gl_caps(gfx_caps *c) {
     c->max_targets = g_max_targets;
     c->write_mask_each = c->blend_each = p_glColorMaski != NULL;     /* ES 3.2 or *_draw_buffers_indexed */
     c->wireframe = p_glPolygonModeNV != NULL, c->depth_clamp = g_have_depth_clamp, c->depth_bias_clamp = p_glPolygonOffsetClampEXT != NULL;
+    c->texel_buffers = p_glTexBufferRange != NULL;
     c->queries = 1, c->query_exact = 0;        /* GL_ANY_SAMPLES_PASSED_CONSERVATIVE: whether, not how many */
     c->sampled = g_sampled, c->target = g_targets, c->views = g_texture_views && p_glTextureView;
     c->geometry = g_es_minor >= 2, c->compute = c->storage = g_es_minor >= 1 && p_glDispatchCompute && p_glMemoryBarrier;
@@ -1177,6 +1186,23 @@ typedef struct { int used; gfx_texture t, vt; int first, levels, part; } view_t;
 static view_t g_views[MAX_VIEWS];
 static int g_nviews;
 static gfx_view gl_view_create(const gfx_view_desc *d) {
+    if (d->type == GFX_VIEW_BUFFER) {          /* a buffer's texels: a buffer texture of its own */
+        buf_t *b = B(d->buffer);
+        if (!b || !d->fmt || !p_glTexBufferRange || !g_glfmt[d->fmt].inner || !enter()) return 0;
+        int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS), j = new_slot(g_tex, sizeof g_tex[0], &g_ntex, MAX_TEX);
+        if (i < 0 || j < 0) return 0;
+        tex_t *w = &g_tex[j];
+        memset(w, 0, sizeof *w);
+        w->used = 1, w->kind = 5, w->target = GL_TEXTURE_BUFFER, w->fmt = d->fmt, w->levels = 1, w->layers = 1, w->defined = ~0u;
+        samp_unknown(w);
+        size_t size = d->size ? d->size : (d->offset < b->size ? b->size - d->offset : 0);
+        glGenTextures(1, &w->name);
+        bind_tex_as(0, 5, w->name);
+        p_glTexBufferRange(GL_TEXTURE_BUFFER, g_glfmt[d->fmt].inner, b->name, (GLintptr)d->offset, (GLsizeiptr)size);
+        memset(&g_views[i], 0, sizeof g_views[i]);
+        g_views[i].used = 1, g_views[i].vt = (gfx_texture)(j + 1);
+        return (gfx_view)(i + 1);
+    }
     tex_t *t = T(d->texture);
     if (!t || !enter()) return 0;
     int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS);
@@ -1324,7 +1350,7 @@ static void bind_resources(gfx_layout l) {
         }
         if (n >= UNITS) continue;
         for (int kind = 0; kind < KINDS; kind++) bind_tex_as(n, kind, t && t->kind == kind ? t->name : 0);
-        if (!t) continue;
+        if (!t || t->kind == 5) continue;      /* (a buffer's texels have no sampling of their own) */
         apply_sampler(n, t, &g_bind[k][n].s);
         /* the view's levels, told on its unit, and again when another view of it wants others */
         int base = v->first < t->levels ? v->first : 0, top = v->levels ? base + v->levels - 1 : t->levels - 1;

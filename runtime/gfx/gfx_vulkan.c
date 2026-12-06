@@ -109,7 +109,7 @@ static const VkDeviceSize g_ring_size[R_KINDS] = { 16u << 20, 4u << 20, 8u << 20
 #define CHUNKS 16
 typedef struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *map; gfx_buffer h; } chunk_t;
 typedef struct { chunk_t chunk[CHUNKS]; int nchunk, cur; VkDeviceSize at; } ring_t;
-typedef enum { DEAD_IMAGE, DEAD_BUFFER, DEAD_PIPELINE, DEAD_SHADER, DEAD_VIEW } dead_kind;
+typedef enum { DEAD_IMAGE, DEAD_BUFFER, DEAD_PIPELINE, DEAD_SHADER, DEAD_VIEW, DEAD_BUFVIEW } dead_kind;
 typedef struct { dead_kind kind; uint64_t a, b, c; } dead_t;
 typedef struct {
     VkCommandBuffer cmd;
@@ -150,6 +150,7 @@ static void bury_now(frame_t *f) {
         case DEAD_PIPELINE: vkDestroyPipeline(g_dev, (VkPipeline)(uintptr_t)d->a, NULL); break;
         case DEAD_SHADER: vkDestroyShaderModule(g_dev, (VkShaderModule)(uintptr_t)d->a, NULL); break;
         case DEAD_VIEW: vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->a, NULL); break;
+        case DEAD_BUFVIEW: vkDestroyBufferView(g_dev, (VkBufferView)(uintptr_t)d->a, NULL); break;
         }
     }
     f->ndead = 0;
@@ -665,6 +666,7 @@ static void vk_caps(gfx_caps *c) {
     c->geometry = g_geometry, c->compute = c->storage = 1, c->views = 1;
     c->wireframe = g_wireframe, c->depth_clamp = g_depth_clamp, c->blend_each = g_independent_blend;
     c->depth_bias_clamp = g_depth_bias_clamp;
+    c->texel_buffers = 1;
     c->uniform_align = (int)g_props.limits.minUniformBufferOffsetAlignment;
     c->lang11 = GFX_LANG_GLSL_VK450;
     /* one set: each stage a range of 64 numbers, its kinds within it */
@@ -979,6 +981,8 @@ static gfx_layout vk_layout_create(const gfx_layout_desc *d) {
         VkShaderStageFlags st = 0;
         for (int s = 0; s < GFX_STAGES; s++) if (d->r[i].stages >> s & 1) st |= sf[s];
         b[i] = (VkDescriptorSetLayoutBinding){ d->r[i].binding, ty[d->r[i].kind < GFX_RES_KINDS ? d->r[i].kind : 0], 1, st, NULL };
+        if (d->r[i].dim == GFX_VIEW_BUFFER && d->r[i].kind == GFX_RES_SAMPLED) b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        if (d->r[i].dim == GFX_VIEW_BUFFER && d->r[i].kind == GFX_RES_IMAGE) b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
     }
     layout_t *l = &g_layouts[g_nlayouts];
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
@@ -994,11 +998,29 @@ static VkPipelineLayout layout_pl(gfx_layout l) {
     if (!l) return g_pipe_layout;
     return l <= (gfx_layout)g_nlayouts ? g_layouts[l - 1].pl : VK_NULL_HANDLE;
 }
-typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; int vtype, integer; } view_t;
+typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; int vtype, integer; VkBufferView bview; } view_t;
 #define MAX_VIEWS 8192
 static view_t g_views[MAX_VIEWS];
 static int g_nviews;
 static gfx_view vk_view_create(const gfx_view_desc *d) {
+    if (d->type == GFX_VIEW_BUFFER) {          /* a buffer's texels */
+        buf_t *b = B(d->buffer);
+        if (!b || !d->fmt) return 0;
+        int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS);
+        if (i < 0) return 0;
+        VkDeviceSize align = g_props.limits.minTexelBufferOffsetAlignment ? g_props.limits.minTexelBufferOffsetAlignment : 1;
+        VkDeviceSize off = d->offset, size = d->size ? d->size : (d->offset < b->size ? b->size - d->offset : 0);
+        if (off % align) {
+            static int said;
+            if (!said++) fprintf(stderr, "[vulkan] a texel view's start is off this device's alignment: it starts before\n");
+            size += off % align, off -= off % align;
+        }
+        VkBufferViewCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, b->buf, vk_format(d->fmt), off, size };
+        memset(&g_views[i], 0, sizeof g_views[i]);
+        if (!size || vkCreateBufferView(g_dev, &bi, NULL, &g_views[i].bview) != VK_SUCCESS) return 0;
+        g_views[i].used = 1, g_views[i].vtype = GFX_VIEW_BUFFER, g_views[i].integer = gfx_format_integer(d->fmt);
+        return (gfx_view)(i + 1);
+    }
     tex_t *t = T(d->texture);
     if (!t) return 0;
     int i = new_slot(g_views, sizeof g_views[0], &g_nviews, MAX_VIEWS);
@@ -1031,7 +1053,8 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
 static void vk_view_destroy(gfx_view h) {
     view_t *v = SLOT(g_views, g_nviews, h);
     if (!v) return;
-    bury(DEAD_VIEW, (uint64_t)(uintptr_t)v->view, 0, 0);
+    if (v->bview) bury(DEAD_BUFVIEW, (uint64_t)(uintptr_t)v->bview, 0, 0);
+    else bury(DEAD_VIEW, (uint64_t)(uintptr_t)v->view, 0, 0);
     if (v->att) bury(DEAD_VIEW, (uint64_t)(uintptr_t)v->att, 0, 0);
     memset(v, 0, sizeof *v);
 }
@@ -1073,7 +1096,7 @@ static void prepare_resources(gfx_layout l) {
     const gfx_layout_desc *d = g_layouts[l - 1].d;
     for (int i = 0; i < d->n; i++) {
         const gfx_resource *r = &d->r[i];
-        if (r->kind != GFX_RES_SAMPLED && r->kind != GFX_RES_IMAGE) continue;
+        if ((r->kind != GFX_RES_SAMPLED && r->kind != GFX_RES_IMAGE) || r->dim == GFX_VIEW_BUFFER) continue;
         tex_t *t = bound_texture(r);
         view_t *s = !t && r->kind == GFX_RES_SAMPLED ? stand_in(r) : NULL;
         if (s) t = T(s->t);
@@ -1082,12 +1105,25 @@ static void prepare_resources(gfx_layout l) {
         if (t->layout != want) to_layout(t, want);
     }
 }
+/* What stands in for an empty texel binding: zeros of the null buffer, float, int or uint. */
+static VkBufferView null_texels(const gfx_resource *r) {
+    static gfx_view v[3];
+    int k = r->integer == 1 ? 1 : r->integer == 2 ? 2 : 0;
+    if (!v[k] && g_null_buf) {
+        static const gfx_format f[3] = { GFX_FMT_RGBA32F, GFX_FMT_RGBA32I, GFX_FMT_RGBA32UI };
+        gfx_view_desc d = { .type = GFX_VIEW_BUFFER, .fmt = f[k], .buffer = g_null_buf, .size = 65536 };
+        v[k] = vk_view_create(&d);
+    }
+    view_t *x = SLOT(g_views, g_nviews, v[k]);
+    return x ? x->bview : VK_NULL_HANDLE;
+}
 static void push_resources(VkCommandBuffer cb, VkPipelineBindPoint at, gfx_layout l) {
     if (!l || l > (gfx_layout)g_nlayouts) return;
     const layout_t *lay = &g_layouts[l - 1];
     const gfx_layout_desc *d = lay->d;
-    if (!g_null_buf) g_null_buf = vk_buffer_create_use(GFX_BUFUSE_UNIFORM | GFX_BUFUSE_STORAGE, 65536, NULL);
+    if (!g_null_buf) g_null_buf = vk_buffer_create_use(GFX_BUFUSE_UNIFORM | GFX_BUFUSE_STORAGE | GFX_BUFUSE_TEXELS, 65536, NULL);
     static VkWriteDescriptorSet w[GFX_MAX_RESOURCES];
+    static VkBufferView tv[GFX_MAX_RESOURCES];
     static VkDescriptorBufferInfo bi[GFX_MAX_RESOURCES];
     static VkDescriptorImageInfo ii[GFX_MAX_RESOURCES];
     uint32_t nw = 0;
@@ -1097,6 +1133,15 @@ static void push_resources(VkCommandBuffer cb, VkPipelineBindPoint at, gfx_layou
         VkWriteDescriptorSet *x = &w[nw];
         memset(x, 0, sizeof *x);
         x->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x->dstBinding = r->binding, x->descriptorCount = 1;
+        if ((r->kind == GFX_RES_SAMPLED || r->kind == GFX_RES_IMAGE) && r->dim == GFX_VIEW_BUFFER) {     /* texels */
+            view_t *v = SLOT(g_views, g_nviews, g_bind[r->kind][n].v);
+            tv[i] = v && v->bview ? v->bview : null_texels(r);
+            if (!tv[i]) continue;
+            x->descriptorType = r->kind == GFX_RES_SAMPLED ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            x->pTexelBufferView = &tv[i];
+            nw++;
+            continue;
+        }
         if (r->kind == GFX_RES_UNIFORM || r->kind == GFX_RES_STORAGE) {
             buf_t *b = B(g_bind[r->kind][n].b);
             if (b && g_bind[r->kind][n].size) bi[i] = (VkDescriptorBufferInfo){ b->buf, g_bind[r->kind][n].off, g_bind[r->kind][n].size };
@@ -1133,6 +1178,7 @@ static gfx_buffer vk_buffer_create_use(unsigned use, size_t size, const void *da
     if (use & GFX_BUFUSE_INDEX) u |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (use & GFX_BUFUSE_UNIFORM) u |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (use & GFX_BUFUSE_STORAGE) u |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (use & GFX_BUFUSE_TEXELS) u |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     if (make_buffer(size ? size : 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b->buf, &b->mem, NULL) != 0) return 0;
     b->used = 1, b->size = size;
     if (data && size) copy_into(b, 0, size, data);
