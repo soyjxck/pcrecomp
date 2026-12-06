@@ -516,7 +516,9 @@ static void dynamic_state(const gfx_texture *c, int n) {
     }
 }
 
-void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil) {
+/* Direct3D 9 clears the viewport, or the rectangles given within it, and
+ * within the scissor rectangle when the scissor test is on; every target. */
+void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil, const int32_t *rects, int nrects) {
     if (!g_gfx) return;
     uint64_t t0 = hle_now_ns();
     DOING("clearing");
@@ -525,10 +527,27 @@ void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil) 
     if (!d3d9_fmt_alpha(d3d9.rt->fmt)) f[3] = 1.0f;
     gfx_texture c[GFX_MAX_TARGETS];
     int n = targets_now(c);
-    g_gfx->set_targets(c, n, depth_of(d3d9.ds));              /* every target is cleared, as Direct3D 9 does */
+    g_gfx->set_targets(c, n, depth_of(d3d9.ds));
     unsigned fl = (flags & D3DCLEAR_TARGET ? GFX_CLEAR_COLOR : 0) | (flags & D3DCLEAR_ZBUFFER ? GFX_CLEAR_DEPTH : 0) |
                   (flags & D3DCLEAR_STENCIL ? GFX_CLEAR_STENCIL : 0);
-    g_gfx->clear(fl, f, z, stencil, (int)d3d9.vp.x, (int)d3d9.vp.y, (int)d3d9.vp.w, (int)d3d9.vp.h);   /* Direct3D clears the viewport */
+    int64_t l = d3d9.vp.x, t = d3d9.vp.y, r = (int64_t)d3d9.vp.x + d3d9.vp.w, b = (int64_t)d3d9.vp.y + d3d9.vp.h;
+    if (d3d9.rs[D3DRS_SCISSORTESTENABLE]) {
+        if (d3d9.scissor[0] > l) l = d3d9.scissor[0];
+        if (d3d9.scissor[1] > t) t = d3d9.scissor[1];
+        if (d3d9.scissor[2] < r) r = d3d9.scissor[2];
+        if (d3d9.scissor[3] < b) b = d3d9.scissor[3];
+    }
+    for (int i = 0; i < (nrects > 0 ? nrects : 1); i++) {
+        int64_t x0 = l, y0 = t, x1 = r, y1 = b;
+        if (nrects > 0) {
+            const int32_t *q = rects + 4 * i;
+            if (q[0] > x0) x0 = q[0];
+            if (q[1] > y0) y0 = q[1];
+            if (q[2] < x1) x1 = q[2];
+            if (q[3] < y1) y1 = q[3];
+        }
+        if (x1 > x0 && y1 > y0) g_gfx->clear(fl, f, z, stencil, (int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0));
+    }
     hle_perf.clear_ns += hle_now_ns() - t0;
     DOING("nothing");
 }

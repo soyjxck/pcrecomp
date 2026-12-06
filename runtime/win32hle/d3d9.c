@@ -1112,8 +1112,11 @@ static void dv_GetDepthStencilSurface(void) {
 static void dv_BeginScene(void) { RET(D3D_OK, 1); }
 static void dv_EndScene(void) { RET(D3D_OK, 1); }
 static void dv_Clear(void) {                   /* (this, count, rects, flags, colour, z, stencil) */
-    if (A32(1)) once("Clear with rectangles (the whole viewport is cleared)");
-    d3d9_draw_clear(A32(3), A32(4), AF(5), A32(6));
+    int n = A32(1) && A32(2) ? (int)(A32(1) < 4096 ? A32(1) : 4096) : 0;
+    int32_t *r = n ? malloc((size_t)n * 16) : NULL;
+    if (r) memcpy(r, hle_ptr(A32(2)), (size_t)n * 16);      /* D3DRECTs: left, top, right, bottom */
+    d3d9_draw_clear(A32(3), A32(4), AF(5), A32(6), r, r ? n : 0);
+    free(r);
     RET(D3D_OK, 7);
 }
 static float *transform_of(uint32_t which) {

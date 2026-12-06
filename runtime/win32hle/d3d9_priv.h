@@ -226,7 +226,8 @@ typedef struct {
 
 int  d3d9_draw_open(int w, int h, int headless);      /* the window, the device, the back buffer: 0 if it worked */
 void d3d9_draw_reset(int w, int h);                   /* a new back buffer size */
-void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil);
+/* rects: n D3DRECTs (left, top, right, bottom), or none for the whole viewport */
+void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil, const int32_t *rects, int n);
 void d3d9_draw_prims(const d3d9_draw *d);
 void d3d9_draw_present(void);
 int  d3d9_draw_read(d3d9_surface *s, int x, int y, int w, int h, uint8_t *bgra);  /* a target's pixels */
