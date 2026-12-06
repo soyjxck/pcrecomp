@@ -70,14 +70,36 @@ typedef enum {
     GFX_FMT_RG8,
     GFX_FMT_D32F,           /* float depth */
     GFX_FMT_D32FS8,         /* float depth and stencil */
+    /* Direct3D 10/11's besides */
+    GFX_FMT_BGRA8,          /* bytes B, G, R, A */
+    GFX_FMT_RGBA8_SRGB, GFX_FMT_BGRA8_SRGB,
+    GFX_FMT_BC1_SRGB, GFX_FMT_BC2_SRGB, GFX_FMT_BC3_SRGB,
+    GFX_FMT_BC6H,           /* unsigned half floats (16 bytes a block) */
+    GFX_FMT_BC7, GFX_FMT_BC7_SRGB,
+    GFX_FMT_R11G11B10F,     /* 32 bits: R in 0..10, G 11..21, B 22..31 */
+    GFX_FMT_RGBA8_SNORM, GFX_FMT_RG8_SNORM,
+    GFX_FMT_R8UI, GFX_FMT_RGBA8UI, GFX_FMT_R16UI, GFX_FMT_RGBA16UI,
+    GFX_FMT_R32UI, GFX_FMT_RG32UI, GFX_FMT_RGBA32UI,
+    GFX_FMT_R32I, GFX_FMT_RGBA32I,
     GFX_FMT_COUNT
 } gfx_format;
 
 /* A format's block: 4x4 for the compressed ones, else one pixel; its bytes. */
+static inline int gfx_format_compressed(gfx_format f) {
+    return (f >= GFX_FMT_BC1 && f <= GFX_FMT_BC5) || (f >= GFX_FMT_BC1_SRGB && f <= GFX_FMT_BC7_SRGB);
+}
 static inline int gfx_format_bytes(gfx_format f, int *block) {
-    static const unsigned char bytes[GFX_FMT_COUNT] = { 0, 4, 2, 2, 4, 8, 16, 16, 8, 16, 8, 4, 2, 16, 8, 4, 4, 8, 4, 2, 1, 2, 4, 8 };
-    *block = f >= GFX_FMT_BC1 && f <= GFX_FMT_BC5 ? 4 : 1;
+    static const unsigned char bytes[GFX_FMT_COUNT] = {
+        0, 4, 2, 2, 4, 8, 16, 16, 8, 16, 8, 4, 2, 16, 8, 4, 4, 8, 4, 2, 1, 2, 4, 8,
+        4, 4, 4, 8, 16, 16, 16, 16, 16, 4, 4, 2, 1, 4, 2, 8, 4, 8, 16, 4, 16,
+    };
+    *block = gfx_format_compressed(f) ? 4 : 1;
     return (unsigned)f < GFX_FMT_COUNT ? bytes[f] : 0;
+}
+/* An integer format's sampler is an isampler (1) or a usampler (2). */
+static inline int gfx_format_integer(gfx_format f) {
+    if (f == GFX_FMT_R32I || f == GFX_FMT_RGBA32I) return 1;
+    return f >= GFX_FMT_R8UI && f <= GFX_FMT_RGBA32UI ? 2 : 0;
 }
 static inline int gfx_format_is_depth(gfx_format f) {
     return f == GFX_FMT_D16 || f == GFX_FMT_D24S8 || f == GFX_FMT_D32F || f == GFX_FMT_D32FS8;
@@ -87,7 +109,10 @@ static inline int gfx_format_has_stencil(gfx_format f) { return f == GFX_FMT_D24
 /* A depth buffer (GFX_USE_DEPTH) that is GFX_USE_SAMPLED as well is a depth
  * texture: drawn into as depth, then read (a sampler that compares makes it
  * a shadow map; its swizzle can spread the depth over every channel). */
-enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4 };
+/* GFX_USE_VIEWS: views of other formats or types will be made of it (GL:
+ * its storage fixed; Vulkan: its format mutable); GFX_USE_STORAGE: bound as
+ * an image (a UAV). */
+enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4, GFX_USE_VIEWS = 8, GFX_USE_STORAGE = 16 };
 enum { GFX_TEX_2D = 0, GFX_TEX_CUBE, GFX_TEX_3D };
 /* What a sampled texture's channel reads, when not itself: 1 + the channel
  * (R 1, G 2, B 3, A 4), or zero (5) or one (6). Zero: itself. */
@@ -100,7 +125,18 @@ typedef struct {
     int type;               /* GFX_TEX_*: a cube has six faces (layers 0..5), a 3D texture depth slices */
     int depth;              /* GFX_TEX_3D: slices of the first level */
     uint8_t swizzle[4];     /* GFX_SWZ_*, for sampling: a luminance format as R, R, R, 1, say */
+    int layers;             /* an array's layers (a cube array's: six a cube); 0: one (a cube: six) */
 } gfx_texture_desc;
+
+/* ---- views: a texture seen as a type, a format of the same size, a range of levels and layers ---- */
+enum { GFX_VIEW_2D = 0, GFX_VIEW_2D_ARRAY, GFX_VIEW_CUBE, GFX_VIEW_CUBE_ARRAY, GFX_VIEW_3D };
+typedef struct {
+    gfx_texture texture;
+    int type;               /* GFX_VIEW_* */
+    gfx_format fmt;         /* 0: the texture's */
+    int first_level, levels;   /* levels 0: all from the first */
+    int first_layer, layers;   /* layers 0: all from the first (a target view: one) */
+} gfx_view_desc;
 
 /* How a texture is read: Direct3D's sampler states, decoded. */
 enum { GFX_FILTER_NEAREST = 0, GFX_FILTER_LINEAR = 1 };
@@ -241,7 +277,8 @@ typedef struct {
     int max_targets;                        /* colour targets a draw may write, up to GFX_MAX_TARGETS */
     int write_mask_each;                    /* each target keeps its own write mask (else the first one's is all's) */
     int queries;                            /* occlusion queries work (else query_create gives 0) */
-    uint32_t sampled, target;               /* the formats it can sample and draw into, a bit each (1 << GFX_FMT_*) */
+    uint64_t sampled, target;               /* the formats it can sample and draw into, a bit each (1 << GFX_FMT_*) */
+    int views;                              /* views of another format or type are made (else: the texture itself) */
     /* Direct3D 10/11: what the backend does, and where each stage's resources
      * of each kind begin (binding_base[stage][GFX_RES_* - 1]) */
     int geometry, compute, storage;         /* geometry shaders; compute and storage (buffers, images) */
@@ -310,8 +347,7 @@ typedef struct gfx_backend {
     /* ---- Direct3D 10/11's resource model (docs/D3D11.md) ---- */
     gfx_buffer (*buffer_create_use)(unsigned use, size_t size, const void *data);     /* GFX_BUFUSE_* */
     gfx_layout (*layout_create)(const gfx_layout_desc *d);                           /* one per content */
-    /* A texture seen as itself (levels from first_level, levels of them; 0: all): what SRVs and UAVs bind. */
-    gfx_view (*view_create)(gfx_texture t, int first_level, int levels);
+    gfx_view (*view_create)(const gfx_view_desc *d);                      /* what SRVs, UAVs and targets bind */
     void (*view_destroy)(gfx_view v);
     void (*bind_uniform)(int binding, gfx_buffer b, size_t offset, size_t size);
     void (*bind_sampled)(int binding, gfx_view v, const gfx_sampler *s);
@@ -319,6 +355,11 @@ typedef struct gfx_backend {
     void (*bind_image)(int binding, gfx_view v);
     gfx_pipeline (*compute_create)(gfx_shader cs, gfx_layout layout);
     void (*dispatch)(gfx_pipeline p, uint32_t x, uint32_t y, uint32_t z);   /* then every write it made is seen */
+    /* Targets as views: each a level and a layer of a texture (a depth view: 0 none). */
+    void (*set_target_views)(const gfx_view *color, int n, gfx_view depth);
+    /* A box of texels as they are, between textures of formats of one size (CopySubresourceRegion). */
+    void (*texture_copy)(gfx_texture from, int level, int layer, int x, int y, gfx_texture to, int tlevel, int tlayer,
+                         int tx, int ty, int w, int h);
 } gfx_backend;
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */

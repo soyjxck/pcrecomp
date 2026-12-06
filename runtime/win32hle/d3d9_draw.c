@@ -108,8 +108,8 @@ enum { UP_OLD, UP_DIRECT, UP_DECODE };
  * game asks IDirect3D9 about formats before it makes a device), what every
  * Vulkan device and desktop-class OpenGL ES driver has: the answer then
  * stands for the device that will be made. */
-static uint32_t caps_sampled(void) { return g_gfx ? g_caps.sampled : ~0u; }
-static uint32_t caps_target(void) { return g_gfx ? g_caps.target : ~0u; }
+static uint64_t caps_sampled(void) { return g_gfx ? g_caps.sampled : ~0ull; }
+static uint64_t caps_target(void) { return g_gfx ? g_caps.target : ~0ull; }
 typedef struct { gfx_format f; uint8_t swz[4]; int up; } tex_format;
 static tex_format tex_format_of(int fmt) {
     tex_format r = { GFX_FMT_RGBA8, { 0 }, UP_OLD };
