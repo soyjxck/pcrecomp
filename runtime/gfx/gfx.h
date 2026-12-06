@@ -403,6 +403,11 @@ typedef struct gfx_backend {
      * blocks; a depth texture's: its depth); a buffer's bytes. -1 where this backend cannot. */
     int  (*texture_read_raw)(gfx_texture t, int level, int layer, int x, int y, int w, int h, void *out, int row_bytes);
     int  (*buffer_read)(gfx_buffer b, size_t offset, size_t size, void *out);
+    /* Every texel of a view's levels and layers set to these four words (float bits for a
+     * float format, else integers): Direct3D 11's ClearUnorderedAccessView*. */
+    void (*clear_image)(gfx_view v, const uint32_t bits[4]);
+    /* A buffer's bytes from offset, size of them (a multiple of four), set to a word. */
+    void (*fill_buffer)(gfx_buffer b, size_t offset, size_t size, uint32_t word);
 } gfx_backend;
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */

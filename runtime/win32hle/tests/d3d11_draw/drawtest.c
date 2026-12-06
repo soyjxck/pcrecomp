@@ -101,6 +101,11 @@ static int s_tread(gfx_texture t, int l, int z, int x, int y, int w, int h, void
     return 0;
 }
 static int s_bread(gfx_buffer b, size_t o, size_t s, void *out) { (void)b, (void)o; memset(out, 7, s); g_nbread++; return 0; }
+static gfx_view g_cleared;
+static uint32_t g_clear_bits[4];
+static struct { gfx_buffer b; size_t off, size; uint32_t word; } g_fill;
+static void s_clear_image(gfx_view v, const uint32_t bits[4]) { g_cleared = v, memcpy(g_clear_bits, bits, 16); }
+static void s_fill(gfx_buffer b, size_t o, size_t s, uint32_t w) { g_fill.b = b, g_fill.off = o, g_fill.size = s, g_fill.word = w; }
 static const char *s_err(void) { return ""; }
 static const gfx_backend g_stub = {
     .caps = s_caps, .texture_create = s_tex, .texture_upload = s_upload, .texture_destroy = s_texdel,
@@ -111,6 +116,7 @@ static const gfx_backend g_stub = {
     .bind_uniform = s_uniform, .bind_sampled = s_sampled, .bind_storage = s_storage, .bind_image = s_image,
     .compute_create = s_compute, .dispatch = s_dispatch, .set_target_views = s_tviews, .texture_copy = s_copy,
     .buffer_copy = s_bcopy, .generate_mips = s_mips, .texture_read_raw = s_tread, .buffer_read = s_bread,
+    .clear_image = s_clear_image, .fill_buffer = s_fill,
 };
 
 /* ---- the guest's side ---- */
@@ -405,6 +411,18 @@ int main(int argc, char **argv) {
     EXPECT("two image buffers written", images, 2);
     EXPECT("the counts', uint", uints, 1);
     EXPECT("RWBuffer u0 bound", g_bind[GFX_RES_IMAGE][base(GFX_STAGE_COMPUTE, GFX_RES_IMAGE)].v, tv[2]->hw);
+
+    /* ---- ClearUnorderedAccessView: a texture view's texels, a raw buffer view's range ---- */
+    d3d11_resource *ut = texture(DXGI_FMT_R32G32B32A32_FLOAT, D3D11_BIND_UNORDERED_ACCESS_, 32, 32, 1, 1, 0);
+    d3d11_view *uv = view(D3D11V_UAV, ut, 0, GFX_VIEW_2D);
+    static const uint32_t four[4] = { 1, 2, 3, 4 };
+    d3d11d_clear_uav(uv, four);
+    EXPECT("an image view cleared", g_cleared == uv->hw && g_clear_bits[3] == 4, 1);
+    d3d11_view *rawv = calloc(1, sizeof *rawv);
+    rawv->kind = D3D11V_UAV, rawv->res = tb, rawv->raw = 1, rawv->first_elem = 8, rawv->elems = 64;
+    d3d11d_view_create(rawv);
+    d3d11d_clear_uav(rawv, four);
+    EXPECT("a raw buffer's range filled", g_fill.b == tb->buf && g_fill.off == 32 && g_fill.size == 256 && g_fill.word == 1, 1);
 
     /* ---- every pipeline's stages, for glslangValidator ---- */
     for (int i = 0; i < g_npd; i++) {

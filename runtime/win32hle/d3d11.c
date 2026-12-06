@@ -1085,6 +1085,24 @@ static void cx_ClearDepthStencilView(void) {   /* (this, dsv, flags, depth, sten
     if (v) d3d11d_clear_dsv(v, A32(2), z, (uint8_t)A32(4));
     RET(0, 5);
 }
+/* (this, view, values[4]): UINTs, or FLOATs whose bits a float format takes as they are */
+static void cx_ClearUnorderedAccessViewUint(void) {
+    d3d11_view *v = V(A32(1), K_UAV);
+    if (v && A32(2)) d3d11d_clear_uav(v, (const uint32_t *)hle_ptr(A32(2)));
+    RET(0, 3);
+}
+static void cx_ClearUnorderedAccessViewFloat(void) {
+    d3d11_view *v = V(A32(1), K_UAV);
+    if (v && A32(2)) {
+        uint32_t bits[4];
+        memcpy(bits, hle_ptr(A32(2)), 16);
+        const d3d11_fmt *f = d3d11_format(v->fmt ? v->fmt : v->res->fmt);
+        if (f && f->tex && gfx_format_integer((gfx_format)f->tex))     /* an integer format: the floats as integers */
+            for (int i = 0; i < 4; i++) { float x; memcpy(&x, &bits[i], 4); bits[i] = (uint32_t)(int32_t)x; }
+        d3d11d_clear_uav(v, bits);
+    }
+    RET(0, 3);
+}
 static void cx_GenerateMips(void) {          /* (this, view) */
     d3d11_view *v = V(A32(1), K_SRV);
     if (v) d3d11d_generate_mips(v->res);
@@ -1173,6 +1191,8 @@ static const com_method g_ctx_methods[] = {
         { "CopySubresourceRegion", cx_CopySubresourceRegion }, { "CopyResource", cx_CopyResource },
         { "UpdateSubresource", cx_UpdateSubresource }, { "ClearRenderTargetView", cx_ClearRenderTargetView },
         { "ClearDepthStencilView", cx_ClearDepthStencilView }, { "GenerateMips", cx_GenerateMips },
+        { "ClearUnorderedAccessViewUint", cx_ClearUnorderedAccessViewUint },
+        { "ClearUnorderedAccessViewFloat", cx_ClearUnorderedAccessViewFloat },
         { "SetResourceMinLOD", cx_SetResourceMinLOD }, { "GetResourceMinLOD", cx_GetResourceMinLOD },
         { "ResolveSubresource", cx_ResolveSubresource }, { "CSSetUnorderedAccessViews", cx_CSSetUnorderedAccessViews },
         { "CSGetUnorderedAccessViews", cx_CSGetUnorderedAccessViews },

@@ -1296,6 +1296,37 @@ static int gl_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
     glUnmapBuffer(GL_COPY_READ_BUFFER);
     return 0;
 }
+/* A view's levels and layers cleared through a framebuffer of each, as its format is cleared (float, int, uint). */
+static void gl_clear_image(gfx_view h, const uint32_t bits[4]) {
+    view_t *v = SLOT(g_views, g_nviews, h);
+    tex_t *t = v ? T(v->vt ? v->vt : v->t) : NULL;
+    if (!t || t->rb || t->kind == 5 || gfx_format_is_depth(t->fmt) || !enter()) return;
+    int first = v->vt ? 0 : v->first, levels = v->vt ? 1 : (v->levels ? v->levels : t->levels - first);
+    int layers = t->kind == 2 ? 1 : t->layers, base = v->part >> 8;
+    if (v->vt) base = 0;
+    glDisable(GL_SCISSOR_TEST), glColorMask(1, 1, 1, 1);     /* (a clear of every texel, every channel) */
+    for (int l = first; l < first + levels && l < t->levels; l++)
+        for (int a = 0; a < layers; a++) {
+            gfx_texture th = v->vt ? v->vt : v->t;
+            int part[GFX_MAX_TARGETS + 1] = { (l & 255) | ((base + a) << 8) };
+            bind_fbo(fbo_parts(&th, 1, 0, part));
+            int kind = gfx_format_integer(t->fmt);
+            if (kind == 2) glClearBufferuiv(GL_COLOR, 0, bits);
+            else if (kind == 1) glClearBufferiv(GL_COLOR, 0, (const GLint *)(const void *)bits);
+            else glClearBufferfv(GL_COLOR, 0, (const GLfloat *)(const void *)bits);
+        }
+    state_forget();
+}
+static void gl_fill_buffer(gfx_buffer h, size_t off, size_t size, uint32_t word) {
+    buf_t *b = B(h);
+    if (!b || !size || (b->size && off + size > b->size) || !enter()) return;
+    uint32_t *w = malloc(size + 4);
+    if (!w) return;
+    for (size_t i = 0; i < (size + 3) / 4; i++) w[i] = word;
+    glBindBuffer(GL_COPY_WRITE_BUFFER, b->name);
+    glBufferSubData(GL_COPY_WRITE_BUFFER, (GLintptr)off, (GLsizeiptr)size, w);
+    free(w);
+}
 static void gl_texture_copy(gfx_texture fh, int level, int layer, int x, int y, gfx_texture th, int tlevel, int tlayer,
                             int tx, int ty, int w, int h) {
     tex_t *from = T(fh), *to = T(th);
@@ -1596,5 +1627,5 @@ const gfx_backend gfx_gles = {
     gl_leave, gl_last_error,
     gl_buffer_create_use, gl_layout_create, gl_view_create, gl_view_destroy, gl_bind_uniform, gl_bind_sampled, gl_bind_storage,
     gl_bind_image, gl_compute_create, gl_dispatch, gl_set_target_views, gl_texture_copy, gl_buffer_copy, gl_generate_mips,
-    gl_texture_read_raw, gl_buffer_read,
+    gl_texture_read_raw, gl_buffer_read, gl_clear_image, gl_fill_buffer,
 };

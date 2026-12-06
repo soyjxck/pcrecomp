@@ -1000,7 +1000,8 @@ static VkPipelineLayout layout_pl(gfx_layout l) {
     if (!l) return g_pipe_layout;
     return l <= (gfx_layout)g_nlayouts ? g_layouts[l - 1].pl : VK_NULL_HANDLE;
 }
-typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; int vtype, integer; VkBufferView bview; } view_t;
+typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; int vtype, integer; VkBufferView bview;
+                 int nlevels, nlayers; } view_t;
 #define MAX_VIEWS 8192
 static view_t g_views[MAX_VIEWS];
 static int g_nviews;
@@ -1044,6 +1045,7 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
     vi.subresourceRange = (VkImageSubresourceRange){ asp, (uint32_t)first, (uint32_t)n, (uint32_t)fl, (uint32_t)nl };
     if (vkCreateImageView(g_dev, &vi, NULL, &g_views[i].view) != VK_SUCCESS) return 0;
     g_views[i].used = 1, g_views[i].t = d->texture, g_views[i].level = first, g_views[i].layer = fl;
+    g_views[i].nlevels = n, g_views[i].nlayers = nl;
     static const int back[] = { [VK_IMAGE_VIEW_TYPE_2D] = GFX_VIEW_2D, [VK_IMAGE_VIEW_TYPE_2D_ARRAY] = GFX_VIEW_2D_ARRAY,
                                 [VK_IMAGE_VIEW_TYPE_CUBE] = GFX_VIEW_CUBE, [VK_IMAGE_VIEW_TYPE_CUBE_ARRAY] = GFX_VIEW_CUBE_ARRAY,
                                 [VK_IMAGE_VIEW_TYPE_3D] = GFX_VIEW_3D };
@@ -1656,6 +1658,28 @@ static int vk_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
     return 0;
 }
 
+static void vk_clear_image(gfx_view h, const uint32_t bits[4]) {
+    view_t *v = SLOT(g_views, g_nviews, h);
+    tex_t *t = v ? T(v->t) : NULL;
+    if (!t || (t->use & GFX_USE_DEPTH)) return;
+    end_pass();                                /* (outside any pass, even when the layout is already right) */
+    to_layout(t, VK_IMAGE_LAYOUT_GENERAL);
+    VkClearColorValue c;
+    memcpy(c.uint32, bits, 16);                /* (the words as they are: the format says what they are) */
+    VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)v->level, (uint32_t)(v->nlevels ? v->nlevels : 1),
+                                  (uint32_t)(t->type == GFX_TEX_3D ? 0 : v->layer), t->type == GFX_TEX_3D ? 1 : (uint32_t)(v->nlayers ? v->nlayers : 1) };
+    vkCmdClearColorImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
+    buffer_barrier();
+}
+static void vk_fill_buffer(gfx_buffer h, size_t off, size_t size, uint32_t word) {
+    buf_t *b = B(h);
+    if (!b || b->stream || !size || off + size > b->size) return;
+    end_pass();
+    buffer_barrier();
+    vkCmdFillBuffer(cmd(), b->buf, off & ~(size_t)3, (size + 3) & ~(size_t)3, word);
+    buffer_barrier();
+}
+
 /* A swapchain image's layout change (they are not textures of ours). */
 static void swap_layout(VkImage img, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -1758,6 +1782,6 @@ const gfx_backend gfx_vulkan = {
     vk_leave, vk_last_error,
     vk_buffer_create_use, vk_layout_create, vk_view_create, vk_view_destroy, vk_bind_uniform, vk_bind_sampled, vk_bind_storage,
     vk_bind_image, vk_compute_create, vk_dispatch, vk_set_target_views, vk_texture_copy, vk_buffer_copy, vk_generate_mips,
-    vk_texture_read_raw, vk_buffer_read,
+    vk_texture_read_raw, vk_buffer_read, vk_clear_image, vk_fill_buffer,
 };
 #endif /* GFX_WITH_VULKAN */

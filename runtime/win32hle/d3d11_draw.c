@@ -774,6 +774,21 @@ int d3d11d_texture_read(d3d11_resource *r, uint32_t sub, const uint32_t *box, ui
     return 0;
 }
 
+/* ClearUnorderedAccessView*: a texture view's texels, or a buffer view's range (its first word, a typed one's). */
+void d3d11d_clear_uav(d3d11_view *v, const uint32_t bits[4]) {
+    if (!g_gfx || !v || !v->res) return;
+    d3d11_resource *r = v->res;
+    if (r->dim != D3D11_DIM_BUFFER) { if (v->hw && g_gfx->clear_image) g_gfx->clear_image(v->hw, bits); return; }
+    if (!r->buf || !g_gfx->fill_buffer) return;
+    const d3d11_fmt *f = d3d11_format(v->fmt);
+    uint32_t elem = v->raw ? 4 : r->stride ? r->stride : f ? f->bytes : 4;
+    uint64_t start = (uint64_t)v->first_elem * elem, size = (uint64_t)(v->elems ? v->elems : (r->size - start) / elem) * elem;
+    if (start >= r->size) return;
+    if (start + size > r->size) size = r->size - start;
+    if (f && f->bytes > 4 && !v->raw && !r->stride) SAID("a typed buffer of several words is cleared with the first word\n");
+    g_gfx->fill_buffer(r->buf, (size_t)start, (size_t)size, bits[0]);
+}
+
 /* ---- queries: occlusion counts through the backend ---- */
 uint32_t d3d11d_query_new(void) { return g_gfx && g_caps.queries && g_gfx->query_create ? g_gfx->query_create() : 0; }
 void d3d11d_query_begin(uint32_t q) { if (g_gfx && q) g_gfx->query_begin(q); }
