@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
         for (int s = 0; s < 16; s++) {
             if (!in.sampler[s]) continue;
             fprintf(f, "uniform %s s%d;\n", in.sampler[s] == D3D9_SM_TEX_CUBE ? "samplerCube" : in.sampler[s] == D3D9_SM_TEX_VOLUME ? "sampler3D" : "sampler2D", s);
+            if (in.sampler[s] != D3D9_SM_TEX_2D) fprintf(f, "#define SRGB_s%d(x) (x)\n", s);
             if (in.sampler[s] == D3D9_SM_TEX_2D)          /* the lookups, as plain texture lookups */
                 fprintf(f, "#define TEX2D_s%d(c) texture(s%d, (c).xy)\n#define TEX2DP_s%d(c) textureProj(s%d, (c))\n"
                            "#define TEX2DB_s%d(c) texture(s%d, (c).xy, (c).w)\n#define TEX2DL_s%d(c) textureLod(s%d, (c).xy, (c).w)\n"

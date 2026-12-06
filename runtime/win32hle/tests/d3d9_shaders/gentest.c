@@ -58,7 +58,9 @@ static void f_stream(gfx_buffer_kind k, const void *d, size_t s, size_t a, gfx_b
     g_ring_at += s;
     if (k == GFX_BUF_INDEX && s <= sizeof g_last_idx) memcpy(g_last_idx, d, s);
 }
+static char g_last_frag[1 << 16];
 static gfx_shader f_shader(gfx_stage st, const char *src) {
+    if (st == GFX_STAGE_FRAGMENT) snprintf(g_last_frag, sizeof g_last_frag, "%s", src);
     char path[512];
     snprintf(path, sizeof path, "%s/p%03d%s.%s", g_dir, ++g_nshader, g_lang ? ".vk" : "", st == GFX_STAGE_VERTEX ? "vert" : "frag");
     FILE *f = fopen(path, "w");
@@ -468,6 +470,26 @@ int main(int argc, char **argv) {
                 printf("samplers: stages are not mapped to slots as Direct3D numbers them\n"), samplers_bad = 1;
             d3d9.vs = NULL, d3d9.ps = NULL;
             memset(d3d9.tex, 0, sizeof d3d9.tex);
+        }
+        /* sRGB: ps3_mrt's 2D s0 and cube s1 read decoded, both its targets written encoded */
+        {
+            static d3d9_surface rt1b;
+            rt1b = rt, rt1b.kind = D3D9_SURF_TARGET;
+            d3d9.rt_more[0] = &rt1b;
+            d3d9.ss[0][D3DSAMP_SRGBTEXTURE] = d3d9.ss[1][D3DSAMP_SRGBTEXTURE] = 1, d3d9.rs[D3DRS_SRGBWRITEENABLE] = 1;
+            d3d9.vs = vs3, d3d9.ps = mrt3;
+            d3d9_draw_prims(&dr);
+            if (!strstr(g_last_frag, "#define SRGB_s0(x) srgb_dec(x)") || !strstr(g_last_frag, "#define SRGB_s1(x) srgb_dec(x)") ||
+                !strstr(g_last_frag, "#define SRGB_s2(x) (x)"))
+                printf("srgb: the samplers are not read as they say\n"), samplers_bad = 1;
+            if (!strstr(g_last_frag, "cur = srgb_enc(cur)") || !strstr(g_last_frag, "o_color1 = srgb_enc(oC1)"))
+                printf("srgb: the targets are not written encoded\n"), samplers_bad = 1;
+            d3d9.ss[0][D3DSAMP_SRGBTEXTURE] = d3d9.ss[1][D3DSAMP_SRGBTEXTURE] = 0, d3d9.rs[D3DRS_SRGBWRITEENABLE] = 0;
+            int made = g_nshader;
+            d3d9_draw_prims(&dr);                  /* (the same draw without sRGB: its program, if made now, has none) */
+            if (g_nshader != made && strstr(g_last_frag, "srgb_"))
+                printf("srgb: a program without sRGB has it\n"), samplers_bad = 1;
+            d3d9.rt_more[0] = NULL, d3d9.vs = NULL, d3d9.ps = NULL;
         }
         /* drawing into a render-target cube's face and into a texture's second level: views of
          * that face and level of the textures themselves; then the cube sampled as it was drawn */

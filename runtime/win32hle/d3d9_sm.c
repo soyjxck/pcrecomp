@@ -614,16 +614,17 @@ static void translate(tr_t *t, const ins_t *ins) {
             assign(t, ins, v);
             return;
         }
-        if (ins->op == OP_TEXLDL) snprintf(v, sizeof v, "textureLod(s%u, (%s).%s, (%s).w)%s", (unsigned)s[1].num, a, cp, a, swz);
+        /* a cube's or a volume's lookup, through the wrapper's SRGB_sN */
+        unsigned n = (unsigned)s[1].num;
+        if (ins->op == OP_TEXLDL) snprintf(v, sizeof v, "SRGB_s%u(textureLod(s%u, (%s).%s, (%s).w))%s", n, n, a, cp, a, swz);
         else if (ins->op == OP_TEXLDD) {
             if (src_text(t, &s[2], c, sizeof c) || src_text(t, &s[3], d, sizeof d)) return;
-            snprintf(v, sizeof v, "textureGrad(s%u, (%s).%s, (%s).%s, (%s).%s)%s", (unsigned)s[1].num, a, cp, c, cp, d, cp, swz);
+            snprintf(v, sizeof v, "SRGB_s%u(textureGrad(s%u, (%s).%s, (%s).%s, (%s).%s))%s", n, n, a, cp, c, cp, d, cp, swz);
         } else if (ins->ctrl == 1) {                     /* texldp */
-            if (ty == D3D9_SM_TEX_2D) snprintf(v, sizeof v, "textureProj(s%u, %s)%s", (unsigned)s[1].num, a, swz);
-            else snprintf(v, sizeof v, "texture(s%u, (%s).xyz / (%s).w)%s", (unsigned)s[1].num, a, a, swz);
+            snprintf(v, sizeof v, "SRGB_s%u(texture(s%u, (%s).xyz / (%s).w))%s", n, n, a, a, swz);
         } else if (ins->ctrl == 2) {                     /* texldb */
-            snprintf(v, sizeof v, "texture(s%u, (%s).%s, (%s).w)%s", (unsigned)s[1].num, a, cp, a, swz);
-        } else snprintf(v, sizeof v, "texture(s%u, (%s).%s)%s", (unsigned)s[1].num, a, cp, swz);
+            snprintf(v, sizeof v, "SRGB_s%u(texture(s%u, (%s).%s, (%s).w))%s", n, n, a, cp, a, swz);
+        } else snprintf(v, sizeof v, "SRGB_s%u(texture(s%u, (%s).%s))%s", n, n, a, cp, swz);
         assign(t, ins, v);
         return;
     }

@@ -1488,7 +1488,11 @@ static void d3_CheckDeviceType(void) { RET(A32(1) || A32(2) != 1 ? D3DERR_NOTAVA
 static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapter format, usage, kind, format) */
     int fmt = (int)A32(6), ok = A32(2) == 1;
     uint32_t use = A32(4);
-    if (use & (0x10000 | 0x40000)) ok = 0;              /* sRGB reads and writes: not here (vertex textures: as any texture) */
+    /* sRGB: read from formats of eight bits a channel (and their compressed kin), written to the 32-bit ones */
+    int srgb8 = fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8B8G8R8 || fmt == D3DFMT_X8B8G8R8 ||
+                fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT2 || fmt == D3DFMT_DXT3 || fmt == D3DFMT_DXT4 || fmt == D3DFMT_DXT5;
+    if ((use & 0x10000) && !srgb8) ok = 0;              /* D3DUSAGE_QUERY_SRGBREAD */
+    if ((use & 0x40000) && fmt != D3DFMT_A8R8G8B8 && fmt != D3DFMT_X8R8G8B8) ok = 0;    /* D3DUSAGE_QUERY_SRGBWRITE */
     if (use & D3DUSAGE_DEPTHSTENCIL)                    /* a depth buffer; as a texture, those that can be read */
         ok = ok && is_depth(fmt) && (A32(5) != D3DRTYPE_TEXTURE || d3d9_depth_texture_fmt(fmt));
     else if (use & D3DUSAGE_RENDERTARGET)                                  /* not into cubes or volumes */

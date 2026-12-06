@@ -783,6 +783,9 @@ typedef struct {
     uint8_t targets;                                   /* colour targets a pixel shader writes (oC0 to oC3) */
     uint8_t clip;                                      /* the user clip planes on, a bit each */
     uint16_t shadow;                                   /* pixel shader samplers with a depth texture to compare, a bit each */
+    uint16_t srgb;                                     /* pixel shader samplers read as sRGB (D3DSAMP_SRGBTEXTURE), a bit each */
+    uint8_t srgb_vs;                                   /* the vertex shader's */
+    uint8_t srgb_write;                                /* what is written encoded as sRGB (D3DRS_SRGBWRITEENABLE) */
     int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
     uint32_t colors;                                   /* shader inputs that are D3DCOLOR, a bit each */
 } prog_key;
@@ -991,25 +994,32 @@ static void sampler_decl(sbuf *b, int slot, int type) {
     if (vk_lang()) sb(b, "layout(set = 0, binding = %d) uniform %s u_t%d;\n", 2 + slot, ty, slot);
     else sb(b, "uniform highp %s u_t%d;\n", ty, slot);
 }
+/* sRGB: a value read decoded, a colour written encoded (the exact curve). */
+static const char g_srgb_glsl[] =
+    "vec4 srgb_dec(vec4 c) { vec3 x = max(c.rgb, vec3(0.0));\n"
+    "  return vec4(mix(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, vec3(lessThanEqual(x, vec3(0.04045)))), c.a); }\n"
+    "vec4 srgb_enc(vec4 c) { vec3 x = max(c.rgb, vec3(0.0));\n"
+    "  return vec4(mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, vec3(lessThanEqual(x, vec3(0.0031308)))), c.a); }\n";
 /* A shader's sampler sN at texture slot `slot` (a pixel sampler's own
- * number, a vertex sampler's after the sixteen): its declaration, and its 2D
- * lookups as d3d9_sm.c writes them, a texture's or (shadow) a depth
- * comparison with the coordinate's z (hardware shadows). */
-static void shader_sampler(sbuf *b, int s, int slot, int type, int shadow) {
+ * number, a vertex sampler's after the sixteen): its declaration, and its
+ * lookups as d3d9_sm.c writes them: a 2D one's a texture's or (shadow) a
+ * depth comparison with the coordinate's z (hardware shadows), each other
+ * through SRGB_sN, which decodes from sRGB where the sampler says so. */
+static void shader_sampler(sbuf *b, int s, int slot, int type, int shadow, int srgb) {
     if (shadow) {
         if (vk_lang()) sb(b, "layout(set = 0, binding = %d) uniform sampler2DShadow u_t%d;\n", 2 + slot, slot);
         else sb(b, "uniform highp sampler2DShadow u_t%d;\n", slot);
     } else sampler_decl(b, slot, type);
-    sb(b, "#define s%d u_t%d\n", s, slot);
+    sb(b, "#define s%d u_t%d\n#define SRGB_s%d(x) %s\n", s, slot, s, srgb && !shadow ? "srgb_dec(x)" : "(x)");
     if (type != D3D9_SM_TEX_2D) return;
     if (shadow)
         sb(b, "#define TEX2D_s%d(c) vec4(texture(s%d, (c).xyz))\n#define TEX2DP_s%d(c) vec4(textureProj(s%d, (c)))\n"
               "#define TEX2DB_s%d(c) vec4(texture(s%d, (c).xyz))\n#define TEX2DL_s%d(c) vec4(textureLod(s%d, (c).xyz, (c).w))\n"
               "#define TEX2DD_s%d(c, x, y) vec4(textureGrad(s%d, (c).xyz, (x).xy, (y).xy))\n", s, s, s, s, s, s, s, s, s, s);
     else
-        sb(b, "#define TEX2D_s%d(c) texture(s%d, (c).xy)\n#define TEX2DP_s%d(c) textureProj(s%d, (c))\n"
-              "#define TEX2DB_s%d(c) texture(s%d, (c).xy, (c).w)\n#define TEX2DL_s%d(c) textureLod(s%d, (c).xy, (c).w)\n"
-              "#define TEX2DD_s%d(c, x, y) textureGrad(s%d, (c).xy, (x).xy, (y).xy)\n", s, s, s, s, s, s, s, s, s, s);
+        sb(b, "#define TEX2D_s%d(c) SRGB_s%d(texture(s%d, (c).xy))\n#define TEX2DP_s%d(c) SRGB_s%d(textureProj(s%d, (c)))\n"
+              "#define TEX2DB_s%d(c) SRGB_s%d(texture(s%d, (c).xy, (c).w))\n#define TEX2DL_s%d(c) SRGB_s%d(textureLod(s%d, (c).xy, (c).w))\n"
+              "#define TEX2DD_s%d(c, x, y) SRGB_s%d(textureGrad(s%d, (c).xy, (x).xy, (y).xy))\n", s, s, s, s, s, s, s, s, s, s, s, s, s, s, s);
 }
 /* What Direct3D 9 does after the pixel stage, shader or not: the alpha test
  * against u_aref, and below model 3 the fog (u_fogcolor, v_fog). */
@@ -1019,6 +1029,7 @@ static void fragment_end(sbuf *b, const prog_key *k, int fog) {
         if (k->clip >> i & 1) sb(b, "  if (v_clip%d.%c < 0.0) discard;\n", i >> 2, "xyzw"[i & 3]);
     if (k->atest) sb(b, "  float a8 = floor(cur.a * 255.0 + 0.5);\n  if (!(%s)) discard;\n", cmp[k->atest]);
     if (fog) sb(b, "  cur.rgb = mix(u_fogcolor.rgb, cur.rgb, clamp(v_fog, 0.0, 1.0));\n");
+    if (k->srgb_write) sb(b, "  cur = srgb_enc(cur);\n");
     sb(b, "  o_color = cur;\n}\n");
 }
 
@@ -1037,6 +1048,7 @@ static void stage_lookup(sbuf *b, const ffp_stage *s, int i) {
 static char *fragment_ffp(const prog_key *k, uint32_t set) {
     sbuf b = { 0 };
     fragment_head(&b, PC_COUNT, set);
+    if (k->srgb_write) sb(&b, "%s", g_srgb_glsl);
     for (int i = 0; i < k->nstages; i++) if (k->st[i].kind) sampler_decl(&b, i, D3D9_SM_TEX_2D + k->st[i].kind - 1);
     sb(&b, "#define u_tfactor u_pc[%d]\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\nvoid main() {\n"
            "  vec4 dif = v_d0;\n  vec4 cur = dif;\n  vec4 tmp = vec4(0.0);\n  vec4 tex;\n  vec3 rgb;\n  float a;\n", PC_TFACTOR, PC_FOGCOLOR, PC_AREF);
@@ -1082,8 +1094,10 @@ static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t
     sbuf b = { 0 };
     fragment_head(&b, p->npc, set);
     for (int i = 1; i < k->targets; i++) sb(&b, "layout(location = %d) out vec4 o_color%d;\n", i, i);
+    if (k->srgb || k->srgb_write) sb(&b, "%s", g_srgb_glsl);
     for (int s = 0; s < 16; s++)
-        if (in->sampler[s]) shader_sampler(&b, s, s, in->sampler[s], in->sampler[s] == D3D9_SM_TEX_2D && (k->shadow >> s & 1));
+        if (in->sampler[s])
+            shader_sampler(&b, s, s, in->sampler[s], in->sampler[s] == D3D9_SM_TEX_2D && (k->shadow >> s & 1), k->srgb >> s & 1);
     sb(&b, "#define c u_pc\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\n", p->pc_fog, p->pc_aref);
     int_bool_macros(&b, "u_pc", p->pc_ci, p->pc_cb);
     sb(&b, "#define ddx(x) dFdx(x)\n#define ddy(x) dFdy(x)\n");     /* both backends' y runs down the picture */
@@ -1104,7 +1118,7 @@ static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t
         else sb(&b, "  v%d = %s;\n", i, vary_name(s, nb, sizeof nb));
     }
     sb(&b, "%s  vec4 cur = oC0;\n", ps->glsl);
-    for (int i = 1; i < k->targets; i++) sb(&b, "  o_color%d = oC%d;\n", i, i);
+    for (int i = 1; i < k->targets; i++) sb(&b, k->srgb_write ? "  o_color%d = srgb_enc(oC%d);\n" : "  o_color%d = oC%d;\n", i, i);
     if (in->outputs & 0x10u) sb(&b, "  gl_FragDepth = oDepth;\n");
     fragment_end(&b, k, k->fog && in->major < 3);
     return b.s;
@@ -1156,8 +1170,9 @@ static char *vertex_shader(const prog_key *k, const d3d9_vshader *vs, uint32_t s
     sbuf b = { 0 };
     vertex_head(&b, p->nvc, set);
     for (int i = 0; i < 16; i++) if (in->in[i].declared) sb(&b, "layout(location = %d) in vec4 a_v%d;\nvec4 v%d;\n", i, i, i);
+    if (k->srgb_vs) sb(&b, "%s", g_srgb_glsl);
     for (int s = 0; s < 4; s++)                        /* vertex texture fetch: the slots after the pixel stage's */
-        if (in->sampler[s]) shader_sampler(&b, s, D3D9_VERTEX_SAMPLER0 + s, in->sampler[s], 0);
+        if (in->sampler[s]) shader_sampler(&b, s, D3D9_VERTEX_SAMPLER0 + s, in->sampler[s], 0, k->srgb_vs >> s & 1);
     sb(&b, "#define c u_vc\n#define u_view u_vc[%d]\n#define u_fog u_vc[%d]\n", n, n + 1);
     int_bool_macros(&b, "u_vc", p->vc_ci, p->vc_cb);
     sb(&b, "vec4 oPos, oD0, oD1, oFog, oPts, oT0, oT1, oT2, oT3, oT4, oT5, oT6, oT7;\n");
@@ -1638,6 +1653,11 @@ static void draw_one(const d3d9_draw *d) {
     }
     else                                        /* a pixel shader takes the texture stages' place */
         while (k.nstages < 8 && settle_stage(&k.st[k.nstages], k.nstages, d3d9.tex[k.nstages])) k.nstages++;
+    /* sRGB: the samplers read decoded, the targets written encoded */
+    if (ps) for (int s = 0; s < 16; s++) if (ps->info.sampler[s] && d3d9.ss[s][D3DSAMP_SRGBTEXTURE]) k.srgb |= (uint16_t)(1u << s);
+    if (vs) for (int s = 0; s < 4; s++)
+        if (vs->info.sampler[s] && d3d9.ss[D3D9_VERTEX_SAMPLER0 + s][D3DSAMP_SRGBTEXTURE]) k.srgb_vs |= (uint8_t)(1u << s);
+    k.srgb_write = rs[D3DRS_SRGBWRITEENABLE] != 0;
     int perspective = d3d9.proj[3] != 0.0f || d3d9.proj[7] != 0.0f || d3d9.proj[11] != 0.0f || d3d9.proj[15] != 1.0f;
     if (rs[D3DRS_FOGENABLE]) {
         uint32_t table = rs[D3DRS_FOGTABLEMODE], vertex = rs[D3DRS_FOGVERTEXMODE];

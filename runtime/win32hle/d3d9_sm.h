@@ -22,7 +22,10 @@
  *              (projected), TEX2DB_sN(c) (bias in .w), TEX2DL_sN(c) (level in
  *              .w), TEX2DD_sN(c, dx, dy) (gradients), each a vec4: a texture
  *              lookup, or with a depth texture for hardware shadows a
- *              comparison with .z (the wrapper knows which)
+ *              comparison with .z (the wrapper knows which); any other
+ *              sampler's lookup is written SRGB_sN(lookup), a macro the
+ *              wrapper defines as its argument or its value decoded from
+ *              sRGB (D3DSAMP_SRGBTEXTURE)
  * The text declares its own temporaries (r#, a0, aL, p0) and subroutines.
  */
 #ifndef D3D9_SM_H
