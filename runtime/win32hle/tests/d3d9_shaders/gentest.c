@@ -94,10 +94,20 @@ static void f_qend(gfx_query q) { (void)q; }
 static int f_qresult(gfx_query q, uint64_t *n, int f) { (void)q, (void)f; *n = 0; return 1; }
 static void f_qdel(gfx_query q) { (void)q; }
 static const char *f_err(void) { return ""; }
+static gfx_view_desc g_vd[32];
+static int g_nvd, g_ntv;
+static gfx_view g_tv0, g_tvz;
+static gfx_view f_view(const gfx_view_desc *d) { g_vd[g_nvd & 31] = *d; return (gfx_view)++g_nvd; }
+static void f_viewdel(gfx_view v) { (void)v; }
+static void f_tviews(const gfx_view *c, int n, gfx_view d) { g_ntv = n, g_tv0 = n ? c[0] : 0, g_tvz = d; }
+static void f_tcopy(gfx_texture a, int b, int c, int d, int e, gfx_texture f, int g, int h, int i, int j, int k, int l) {
+    (void)a, (void)b, (void)c, (void)d, (void)e, (void)f, (void)g, (void)h, (void)i, (void)j, (void)k, (void)l;
+}
 const gfx_backend gfx_gles = {
     f_open, f_caps, f_window, f_size, f_tex, f_upload, f_read, f_destroy, f_buf, f_bufup, f_bufdel, f_stream,
     f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_stencil_ref, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
     f_present, f_qnew, f_qbegin, f_qend, f_qresult, f_qdel, f_leave, f_err,
+    .view_create = f_view, .view_destroy = f_viewdel, .set_target_views = f_tviews, .texture_copy = f_tcopy,
 };
 
 static d3d9_vshader *shader(const char *path, int id) {
@@ -458,6 +468,52 @@ int main(int argc, char **argv) {
                 printf("samplers: stages are not mapped to slots as Direct3D numbers them\n"), samplers_bad = 1;
             d3d9.vs = NULL, d3d9.ps = NULL;
             memset(d3d9.tex, 0, sizeof d3d9.tex);
+        }
+        /* drawing into a render-target cube's face and into a texture's second level: views of
+         * that face and level of the textures themselves; then the cube sampled as it was drawn */
+        {
+            static d3d9_surface cf[6], l2[2];
+            static d3d9_texture crt, t2rt;
+            memset(&crt, 0, sizeof crt), memset(&t2rt, 0, sizeof t2rt), memset(cf, 0, sizeof cf), memset(l2, 0, sizeof l2);
+            crt.type = D3D9_TEX_CUBE, crt.w = crt.h = 32, crt.depth = 1, crt.levels = 1, crt.faces = 6, crt.fmt = D3DFMT_A8R8G8B8;
+            crt.usage = D3DUSAGE_RENDERTARGET;
+            for (int f = 0; f < 6; f++) {
+                cf[f].kind = D3D9_SURF_LEVEL, cf[f].w = cf[f].h = 32, cf[f].depth = 1, cf[f].fmt = D3DFMT_A8R8G8B8, cf[f].tex = &crt;
+                cf[f].face = f, cf[f].usage = D3DUSAGE_RENDERTARGET, D3D9_LEVEL(&crt, f, 0) = &cf[f];
+            }
+            d3d9.rt = &cf[2], d3d9.vs = vs3, d3d9.ps = ps3;
+            g_ntv = 0;
+            d3d9_draw_prims(&dr);
+            gfx_view_desc *fv = g_tv0 ? &g_vd[(g_tv0 - 1) & 31] : NULL;
+            if (g_ntv != 1 || !fv || fv->first_layer != 2 || fv->first_level != 0 || fv->type != GFX_VIEW_2D)
+                printf("targets: a cube's third face is not drawn into as a view of it\n"), samplers_bad = 1;
+            gfx_texture_desc *cd = fv ? &g_tex_desc[fv->texture & 255] : NULL;
+            if (!cd || cd->type != GFX_TEX_CUBE || !(cd->use & GFX_USE_TARGET) || !(cd->use & GFX_USE_SAMPLED))
+                printf("targets: a render-target cube is not one texture drawn into and sampled\n"), samplers_bad = 1;
+            if (!g_tvz) printf("targets: the depth buffer is not a view with them\n"), samplers_bad = 1;
+            d3d9.rt = &rt;
+            for (int s = 0; s < 10; s++) d3d9.tex[s] = &t2d;
+            d3d9.tex[10] = &crt, d3d9.tex[11] = &tvol;
+            d3d9.tex[D3D9_VERTEX_SAMPLER0] = d3d9.tex[D3D9_VERTEX_SAMPLER0 + 1] = &t2d;
+            d3d9.vs = vtf, d3d9.ps = many;
+            d3d9_draw_prims(&dr);
+            if (!crt.hw || g_last_tex[10] != crt.hw) printf("targets: the cube drawn into is not what s10 reads\n"), samplers_bad = 1;
+            memset(d3d9.tex, 0, sizeof d3d9.tex);
+            t2rt.type = D3D9_TEX_2D, t2rt.w = t2rt.h = 64, t2rt.depth = 1, t2rt.levels = 2, t2rt.faces = 1, t2rt.fmt = D3DFMT_A8R8G8B8;
+            t2rt.usage = D3DUSAGE_RENDERTARGET;
+            for (int i = 0; i < 2; i++) {
+                l2[i].kind = D3D9_SURF_LEVEL, l2[i].w = l2[i].h = 64 >> i, l2[i].depth = 1, l2[i].fmt = D3DFMT_A8R8G8B8;
+                l2[i].tex = &t2rt, l2[i].level = i, l2[i].usage = D3DUSAGE_RENDERTARGET, t2rt.level[i] = &l2[i];
+            }
+            d3d9.rt = &l2[1], d3d9.vs = vs3, d3d9.ps = ps3;
+            d3d9_draw_prims(&dr);
+            fv = g_tv0 ? &g_vd[(g_tv0 - 1) & 31] : NULL;
+            if (!fv || fv->first_level != 1) printf("targets: a texture's second level is not drawn into as a view of it\n"), samplers_bad = 1;
+            d3d9.rt = &rt;
+            g_ntv = 0;
+            d3d9_draw_prims(&dr);
+            if (g_ntv) printf("targets: the back buffer is drawn into through views\n"), samplers_bad = 1;
+            d3d9.vs = NULL, d3d9.ps = NULL;
         }
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);

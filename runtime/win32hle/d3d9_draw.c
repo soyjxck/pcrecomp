@@ -93,8 +93,18 @@ void d3d9_draw_query_free(uint32_t q) { if (g_gfx && q) g_gfx->query_destroy(q);
 /* ---- targets ---------------------------------------------------------------------- */
 /* A 2D texture's level 0 is drawn into as the texture itself; a cube's face
  * drawn into is a target of its own (and the cube is not sampled from it). */
+/* A 2D texture's levels and a render-target cube's faces are the texture
+ * itself; any other surface drawn into is a target of its own. */
 static gfx_texture *hw_of(d3d9_surface *s) {
-    return s->kind == D3D9_SURF_LEVEL && s->tex->type == D3D9_TEX_2D ? &s->tex->hw : &s->hw;
+    return s->kind == D3D9_SURF_LEVEL && (s->tex->type == D3D9_TEX_2D || (s->tex->type == D3D9_TEX_CUBE && (s->tex->usage & D3DUSAGE_RENDERTARGET)))
+           ? &s->tex->hw : &s->hw;
+}
+/* A part of a render-target texture other than a 2D one's first level (a
+ * level past it, a cube's face): drawn into through a view of that level and
+ * face, so the texture reads what was drawn. */
+static int is_part(const d3d9_surface *s) {
+    return s && s->kind == D3D9_SURF_LEVEL && s->tex && (s->tex->usage & D3DUSAGE_RENDERTARGET) &&
+           (s->tex->type == D3D9_TEX_CUBE || s->level > 0);
 }
 static int drawn_into(d3d9_surface *s) { return *hw_of(s) != 0; }
 /* The backend's texture behind a surface that is drawn into, made on first
@@ -176,9 +186,26 @@ static gfx_texture target_of(d3d9_surface *s) {
     if (!*h && g_gfx) {
         gfx_format f = target_format(s->fmt);
         gfx_texture_desc d = { s->w, s->h, 1, f ? f : GFX_FMT_RGBA8, GFX_USE_TARGET | GFX_USE_SAMPLED };
+        d3d9_texture *t = s->kind == D3D9_SURF_LEVEL ? s->tex : NULL;
+        if (t && h == &t->hw) {                /* a render-target texture: every level, and a cube's faces */
+            d.w = t->w, d.h = t->h, d.levels = t->levels > 0 ? t->levels : 1;
+            if (t->type == D3D9_TEX_CUBE) d.type = GFX_TEX_CUBE;
+        }
         *h = g_gfx->texture_create(&d);
     }
     return *h;
+}
+/* The surface as a target view: its level and face of its texture, or the whole of it. */
+static gfx_view view_of(d3d9_surface *s, gfx_texture h) {
+    if (!s->hw_view && h && g_gfx->view_create) {
+        gfx_view_desc d = { h, GFX_VIEW_2D, GFX_FMT_NONE, is_part(s) ? s->level : 0, 1, is_part(s) ? s->face : 0, 1 };
+        s->hw_view = g_gfx->view_create(&d);
+    }
+    return s->hw_view;
+}
+static void view_forget(d3d9_surface *s) {
+    if (s && s->hw_view && g_gfx && g_gfx->view_destroy) g_gfx->view_destroy(s->hw_view);
+    if (s) s->hw_view = 0;
 }
 static gfx_format depth_format(int fmt) {
     if (fmt == D3DFMT_D16 || fmt == D3DFMT_D16_LOCKABLE || fmt == D3DFMT_DF16) return GFX_FMT_D16;
@@ -200,6 +227,7 @@ static gfx_texture depth_of(d3d9_surface *s) {
     return *h;
 }
 void d3d9_draw_forget_surface(d3d9_surface *s) {
+    view_forget(s);
     if (hw_of(s) == &s->hw && s->hw) {
         if (g_gfx) g_gfx->texture_destroy(s->hw);
         s->hw = 0;
@@ -406,6 +434,8 @@ static void picture_let_go(d3d9_texture *t) {
 }
 void d3d9_draw_forget_texture(d3d9_texture *t) {
     picture_let_go(t);
+    for (int f = 0; f < t->faces; f++)         /* views of its levels go with it */
+        for (int i = 0; i < t->levels; i++) view_forget(D3D9_LEVEL(t, f, i));
     if (t->hw && g_gfx) g_gfx->texture_destroy(t->hw);
     t->hw = 0;
 }
@@ -485,7 +515,7 @@ static gfx_texture texture_ready_wide(d3d9_texture *t, tex_format tf) {
 }
 static gfx_texture texture_ready(d3d9_texture *t) {
     if (t->usage & D3DUSAGE_DEPTHSTENCIL) return depth_of(t->level[0]);      /* what was drawn into it */
-    if (t->usage & D3DUSAGE_RENDERTARGET) return t->type == D3D9_TEX_2D ? target_of(t->level[0]) : 0;
+    if (t->usage & D3DUSAGE_RENDERTARGET) return t->type == D3D9_TEX_VOLUME ? 0 : target_of(t->level[0]);
     tex_format tf = tex_format_of(t->fmt);
     if (tf.up != UP_OLD) return texture_ready_wide(t, tf);
     int fresh = !t->hw;
@@ -571,7 +601,11 @@ int d3d9_draw_read(d3d9_surface *s, int x, int y, int w, int h, uint8_t *bgra) {
         for (size_t i = 0; i < (size_t)w * (size_t)h; i++) bgra[4 * i] = bgra[4 * i + 1] = bgra[4 * i + 2] = 0, bgra[4 * i + 3] = 255;
         return 0;
     }
-    if (g_gfx->texture_read(*hw_of(s), x, y, w, h, bgra) != 0) return -1;
+    if (is_part(s)) {                          /* a level or a face: read as it is kept, if eight bits a channel */
+        if (target_format(s->fmt) != GFX_FMT_RGBA8 || !g_gfx->texture_read_raw ||
+            g_gfx->texture_read_raw(*hw_of(s), s->level, s->face, x, y, w, h, bgra, w * 4) != 0)
+            return -1;
+    } else if (g_gfx->texture_read(*hw_of(s), x, y, w, h, bgra) != 0) return -1;
     swap_rb(bgra, (size_t)w * (size_t)h);
     if (!d3d9_fmt_alpha(s->fmt)) for (size_t i = 0; i < (size_t)w * (size_t)h; i++) bgra[4 * i + 3] = 255;
     return 0;
@@ -588,10 +622,23 @@ void d3d9_draw_upload(d3d9_surface *s, int x, int y, int w, int h, const uint8_t
     memcpy(px, bgra, (size_t)w * (size_t)h * 4);
     swap_rb(px, (size_t)w * (size_t)h);
     if (!d3d9_fmt_alpha(s->fmt)) for (size_t i = 0; i < (size_t)w * (size_t)h; i++) px[4 * i + 3] = 255;
-    g_gfx->texture_upload(target_of(s), 0, 0, x, y, w, h, px, w * 4);
+    int part = is_part(s);
+    g_gfx->texture_upload(target_of(s), part ? s->level : 0, part ? s->face : 0, x, y, w, h, px, w * 4);
 }
 void d3d9_draw_blit(d3d9_surface *from, const int *fr, d3d9_surface *to, const int *tr, int linear) {
     if (!g_gfx) return;
+    if (is_part(from) || is_part(to)) {        /* a level or a face: copied where nothing is scaled */
+        int w = fr[2] - fr[0], h = fr[3] - fr[1];
+        if (w == tr[2] - tr[0] && h == tr[3] - tr[1] && g_gfx->texture_copy) {
+            int pf = is_part(from), pt = is_part(to);
+            g_gfx->texture_copy(target_of(from), pf ? from->level : 0, pf ? from->face : 0, fr[0], fr[1], target_of(to),
+                                pt ? to->level : 0, pt ? to->face : 0, tr[0], tr[1], w, h);
+        } else {
+            static int said;
+            if (!said++) fprintf(stderr, "[d3d9] not done: a scaled StretchRect to or from a texture's level or a cube's face\n");
+        }
+        return;
+    }
     g_gfx->blit(target_of(from), fr, target_of(to), tr, linear);
 }
 
@@ -646,9 +693,21 @@ static int targets_now(gfx_texture *c) {
     }
     return n;
 }
+/* The targets: the textures themselves, or (when one is a part of a
+ * texture: a level, a cube's face) a view of each, the depth buffer's too. */
+static void targets_set(const gfx_texture *c, int n) {
+    d3d9_surface *s[GFX_MAX_TARGETS] = { d3d9.rt, d3d9.rt_more[0], d3d9.rt_more[1], d3d9.rt_more[2] };
+    int parts = 0;
+    for (int i = 0; i < n && i < GFX_MAX_TARGETS; i++) parts |= c[i] && is_part(s[i]);
+    gfx_texture z = depth_of(d3d9.ds);
+    if (!parts || !g_gfx->set_target_views) { g_gfx->set_targets(c, n, z); return; }
+    gfx_view v[GFX_MAX_TARGETS] = { 0 };
+    for (int i = 0; i < n && i < GFX_MAX_TARGETS; i++) if (c[i] && s[i]) v[i] = view_of(s[i], c[i]);
+    g_gfx->set_target_views(v, n, z ? view_of(d3d9.ds, z) : 0);
+}
 /* The targets, viewport, scissor and stencil reference: dynamic in every backend. */
 static void dynamic_state(const gfx_texture *c, int n) {
-    g_gfx->set_targets(c, n, depth_of(d3d9.ds));
+    targets_set(c, n);
     g_gfx->set_stencil_ref(d3d9.rs[D3DRS_STENCILREF] & 255);
     g_gfx->set_viewport((int)d3d9.vp.x, (int)d3d9.vp.y, (int)d3d9.vp.w, (int)d3d9.vp.h, d3d9.vp.minz, d3d9.vp.maxz);
     g_gfx->set_scissor(d3d9.rs[D3DRS_SCISSORTESTENABLE] != 0, d3d9.scissor[0], d3d9.scissor[1],
@@ -671,7 +730,7 @@ void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil, 
     if (!d3d9_fmt_alpha(d3d9.rt->fmt)) f[3] = 1.0f;
     gfx_texture c[GFX_MAX_TARGETS];
     int n = targets_now(c);
-    g_gfx->set_targets(c, n, depth_of(d3d9.ds));
+    targets_set(c, n);
     unsigned fl = (flags & D3DCLEAR_TARGET ? GFX_CLEAR_COLOR : 0) | (flags & D3DCLEAR_ZBUFFER ? GFX_CLEAR_DEPTH : 0) |
                   (flags & D3DCLEAR_STENCIL ? GFX_CLEAR_STENCIL : 0);
     int64_t l = d3d9.vp.x, t = d3d9.vp.y, r = (int64_t)d3d9.vp.x + d3d9.vp.w, b = (int64_t)d3d9.vp.y + d3d9.vp.h;

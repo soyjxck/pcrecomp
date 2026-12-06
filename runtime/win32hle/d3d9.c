@@ -12,9 +12,9 @@
  * 3.0 (d3d9_sm.c) with their float, integer and bool constants, sixteen
  * pixel samplers and the four vertex samplers of model 3 (vertex texture
  * fetch), 2D, cube and volume textures, up to four render targets, the stencil buffer, state
- * blocks, queries (events, timestamps, occlusion), one swap chain. Not yet:
- * cube textures drawn into (each face is a target of its own, and the cube
- * reads as black). A method that is not here stops the run with its name
+ * blocks, queries (events, timestamps, occlusion), one swap chain; a
+ * render-target texture's levels and a cube's faces are drawn into in
+ * place. A method that is not here stops the run with its name
  * the first time it is called.
  *
  * Built only with HLE_WITH_D3D9 (it needs d3d9_draw.c and a gfx backend).

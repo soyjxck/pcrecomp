@@ -133,6 +133,7 @@ typedef struct d3d9_surface {
     int locked, lock_write;
     int lock_rect[4];           /* what a write lock covers */
     gfx_texture hw;             /* a target's (or a depth buffer's) own, made when first drawn into; 0 until then */
+    gfx_view hw_view;           /* drawn into as a view (a render-target texture's level or cube face, and with it the rest) */
 } d3d9_surface;
 
 #define D3D9_MAX_LEVELS 14
