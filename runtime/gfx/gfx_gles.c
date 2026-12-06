@@ -55,7 +55,7 @@ static int g_open;
 static pthread_t g_owner;
 static int g_owned;                            /* the context is some thread's: g_owner's */
 static volatile int g_wanted;                  /* another thread is waiting for it */
-static int g_have_aniso, g_max_tex = 4096, g_trace, g_swap_interval = -1;
+static int g_have_aniso, g_max_tex = 4096, g_max_targets = 1, g_trace, g_swap_interval = -1;
 static char g_error[256];
 
 /* ---- handles: an index into a table, plus one ---- */
@@ -65,8 +65,10 @@ typedef struct {
     int w, h, levels;
     gfx_format fmt;
     unsigned use;
-    unsigned defined;                          /* levels GL has storage for, a bit each */
-    struct { int min, mag, u, v, aniso; } samp;  /* what GL was last told */
+    int type;                                  /* GFX_TEX_* */
+    GLenum target;                             /* GL_TEXTURE_2D, _CUBE_MAP, _3D */
+    unsigned defined;                          /* levels GL has storage for, a bit each (2D; cube and 3D have it all from the start) */
+    struct { int min, mag, u, v, w, aniso; } samp;  /* what GL was last told */
 } tex_t;
 typedef struct { int used; GLuint name; GLenum target; size_t size; } buf_t;
 typedef struct { int used; GLuint name; gfx_stage st; } shd_t;
@@ -111,16 +113,19 @@ static void retire(GLuint tex, GLuint rb, GLuint fbo, GLuint buf, GLuint prog, G
     g_nretired++;
 }
 
-/* ---- framebuffers: a colour target with a depth target or none ---- */
-typedef struct { gfx_texture color, depth; GLuint fbo; int dead; } fb_t;
+/* ---- framebuffers: up to four colour targets with a depth target or none ---- */
+typedef struct { gfx_texture color[GFX_MAX_TARGETS]; int n; gfx_texture depth; GLuint fbo; int dead; } fb_t;
 static fb_t g_fb[128];
 static int g_nfb;
 static void forget_fbs(gfx_texture t) {
-    for (int i = 0; i < g_nfb; i++) if (g_fb[i].color == t || g_fb[i].depth == t) g_fb[i].dead = 1;
+    for (int i = 0; i < g_nfb; i++) {
+        if (g_fb[i].depth == t) g_fb[i].dead = 1;
+        for (int c = 0; c < g_fb[i].n; c++) if (g_fb[i].color[c] == t) g_fb[i].dead = 1;
+    }
 }
 
 /* ---- what GL was last told ---- */
-static GLuint g_cur_fbo = ~0u, g_cur_prog, g_cur_tex[8] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+static GLuint g_cur_fbo = ~0u, g_cur_prog, g_cur_tex[8][3];   /* per unit and GFX_TEX_*: the name + 1, 0 unknown */
 static int g_active_unit;
 static GLuint g_cur_vb, g_cur_ib;              /* the buffers bound for vertices and for indices */
 /* What the vertex arrays were last pointed at: a buffer, where its first
@@ -145,12 +150,17 @@ static struct {
     int cull;
     GLenum face;
     int mask;
+    int stencil;
+    GLenum sfunc[2], sfail[2], szfail[2], spass[2];   /* front, back */
+    unsigned sref, sread, swrite;
 } g_gl;
 static void state_forget(void) { g_gl.known = 0; }
 
 /* what the device has been asked for: applied at the next draw or clear */
 static struct {
-    gfx_texture color, depth;
+    gfx_texture color[GFX_MAX_TARGETS], depth;
+    int ncolor;
+    unsigned stencil_ref;
     int vx, vy, vw, vh;
     float zn, zf;
     int scissor, sx, sy, sw, sh;
@@ -163,11 +173,13 @@ static struct {
 } g_want;
 
 static void bind_fbo(GLuint f) { if (g_cur_fbo != f) glBindFramebuffer(GL_FRAMEBUFFER, f), g_cur_fbo = f; }
-static void bind_tex(int unit, GLuint t) {
-    if (g_cur_tex[unit] == t) return;
+static const GLenum g_gl_target[3] = { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_3D };
+static void bind_tex_as(int unit, int type, GLuint t) {
+    if (g_cur_tex[unit][type] == t + 1) return;
     if (g_active_unit != unit) glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
-    glBindTexture(GL_TEXTURE_2D, t), g_cur_tex[unit] = t;
+    glBindTexture(g_gl_target[type], t), g_cur_tex[unit][type] = t + 1;
 }
+static void bind_tex(int unit, GLuint t) { bind_tex_as(unit, GFX_TEX_2D, t); }
 
 /* ---- the context, between threads ---- */
 static void make_current(int on) {
@@ -211,10 +223,10 @@ static int enter(void) {
     for (int i = 0; i < g_nretired; i++) {
         if (g_retired[i].tex) {
             glDeleteTextures(1, &g_retired[i].tex);
-            for (int u = 0; u < 8; u++) if (g_cur_tex[u] == g_retired[i].tex) g_cur_tex[u] = ~0u;
+            for (int u = 0; u < 8; u++) for (int k = 0; k < 3; k++) if (g_cur_tex[u][k] == g_retired[i].tex + 1) g_cur_tex[u][k] = 0;
         }
         if (g_retired[i].rb) glDeleteRenderbuffers(1, &g_retired[i].rb);
-        if (g_retired[i].fbo) glDeleteFramebuffers(1, &g_retired[i].fbo);
+        if (g_retired[i].fbo) { glDeleteFramebuffers(1, &g_retired[i].fbo); if (g_cur_fbo == g_retired[i].fbo) g_cur_fbo = ~0u; }
         if (g_retired[i].buf) {
             glDeleteBuffers(1, &g_retired[i].buf);          /* and its name may be given out again */
             if (g_cur_vb == g_retired[i].buf) g_cur_vb = 0;
@@ -274,6 +286,9 @@ static int gl_open(const gfx_open_desc *d) {
     g_have_aniso = ext && strstr(ext, "texture_filter_anisotropic");
     g_trace = getenv("HLE_D3D9_TRACE") != NULL;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &g_max_tex);
+    glGetIntegerv(GL_MAX_DRAW_BUFFERS, &g_max_targets);
+    if (g_max_targets > GFX_MAX_TARGETS) g_max_targets = GFX_MAX_TARGETS;
+    if (g_max_targets < 1) g_max_targets = 1;
     fprintf(stderr, "[d3d9] %s, %s (%s)\n", (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
             d->headless ? "no window" : "window");
     GLuint vao;
@@ -291,6 +306,8 @@ static void gl_caps(gfx_caps *c) {
     c->z_minus1 = 1;
     c->max_texture = g_max_tex;
     c->rgba4 = 1;
+    c->max_targets = g_max_targets;
+    c->write_mask_each = 0;                    /* glColorMaski is OpenGL ES 3.2 */
 }
 static void *gl_window(void) { return g_win; }
 static void gl_drawable_size(int *w, int *h) {
@@ -318,7 +335,7 @@ static void target_storage(tex_t *t) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = -1, t->samp.aniso = 1;
+    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = t->samp.w = -1, t->samp.aniso = 1;
     t->defined = 1;
     GLuint f;
     glGenFramebuffers(1, &f);
@@ -338,8 +355,18 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
     tex_t *t = &g_tex[i];
     memset(t, 0, sizeof *t);
     t->used = 1, t->w = d->w, t->h = d->h, t->levels = d->levels > 0 ? d->levels : 1, t->fmt = d->fmt, t->use = d->use;
-    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = -1, t->samp.aniso = 1;
-    if (d->use & GFX_USE_DEPTH) {
+    t->type = d->type == GFX_TEX_CUBE || d->type == GFX_TEX_3D ? d->type : GFX_TEX_2D, t->target = g_gl_target[t->type];
+    t->samp.min = t->samp.mag = t->samp.u = t->samp.v = t->samp.w = -1, t->samp.aniso = 1;
+    if (t->type != GFX_TEX_2D) {
+        /* A cube or a volume has all its storage from the start, every face
+         * or slice of every level: filled a face or a slice at a time. */
+        GLenum inner = t->fmt == GFX_FMT_RGBA4 ? GL_RGBA4 : GL_RGBA8;
+        glGenTextures(1, &t->name);
+        bind_tex_as(0, t->type, t->name);
+        if (t->type == GFX_TEX_CUBE) glTexStorage2D(GL_TEXTURE_CUBE_MAP, t->levels, inner, d->w, d->h);
+        else glTexStorage3D(GL_TEXTURE_3D, t->levels, inner, d->w, d->h, d->depth > 0 ? d->depth : 1);
+        t->defined = ~0u;
+    } else if (d->use & GFX_USE_DEPTH) {
         glGenRenderbuffers(1, &t->name);
         glBindRenderbuffer(GL_RENDERBUFFER, t->name);
         glRenderbufferStorage(GL_RENDERBUFFER, d->fmt == GFX_FMT_D16 ? GL_DEPTH_COMPONENT16 : GL_DEPTH24_STENCIL8, d->w, d->h);
@@ -352,11 +379,18 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
     }
     return (gfx_texture)(i + 1);
 }
-static void gl_texture_upload(gfx_texture h, int level, int x, int y, int w, int h_, const void *px, int row_bytes) {
+static void gl_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int h_, const void *px, int row_bytes) {
     tex_t *t = T(h);
     if (!t || !enter() || level < 0 || level >= 32) return;
     int four = t->fmt == GFX_FMT_RGBA4;
     GLenum inner = four ? GL_RGBA4 : GL_RGBA8, type = four ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_BYTE;
+    if (t->type != GFX_TEX_2D) {
+        if (!px || layer < 0 || (t->type == GFX_TEX_CUBE && layer > 5)) return;
+        bind_tex_as(0, t->type, t->name);
+        if (t->type == GFX_TEX_CUBE) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)layer, level, x, y, w, h_, GL_RGBA, type, px);
+        else glTexSubImage3D(GL_TEXTURE_3D, level, x, y, layer, w, h_, 1, GL_RGBA, type, px);
+        return;
+    }
     int bpp = four ? 2 : 4;
     int lw = t->w >> level, lh = t->h >> level;
     if (lw < 1) lw = 1;
@@ -377,7 +411,7 @@ static void gl_texture_upload(gfx_texture h, int level, int x, int y, int w, int
     }
     if (t->use & GFX_USE_TARGET) state_forget();
 }
-static GLuint fbo_for(gfx_texture color, gfx_texture depth);
+static GLuint fbo_for(const gfx_texture *color, int n, gfx_texture depth);
 /* glReadPixels, or with read_quarter the same from as many reads as it takes
  * when only the first quarter of each row read comes back: each asks for
  * four times the columns still missing and keeps a quarter. */
@@ -396,7 +430,7 @@ static void read_rgba(int x, int y, int w, int h, uint8_t *rgba) {
 static int gl_texture_read(gfx_texture h, int x, int y, int w, int h_, uint8_t *rgba) {
     tex_t *t = T(h);
     if (!t || !(t->use & GFX_USE_TARGET) || !enter()) return -1;
-    bind_fbo(fbo_for(h, 0));
+    bind_fbo(fbo_for(&h, 1, 0));
     read_rgba(x, y, w, h_, rgba);
     return 0;
 }
@@ -406,18 +440,29 @@ static void gl_texture_destroy(gfx_texture h) {
     forget_fbs(h);
     if (t->use & GFX_USE_DEPTH) retire(0, t->name, 0, 0, 0, 0); else retire(t->name, 0, 0, 0, 0, 0);
     for (int u = 0; u < 8; u++) if (g_want.tex[u].t == h) g_want.tex[u].t = 0;
-    if (g_want.color == h) g_want.color = 0;
+    for (int c = 0; c < g_want.ncolor; c++) if (g_want.color[c] == h) g_want.color[c] = 0;
     if (g_want.depth == h) g_want.depth = 0;
     memset(t, 0, sizeof *t);
 }
 
-static GLuint fbo_for(gfx_texture color, gfx_texture depth) {
-    for (int i = 0; i < g_nfb; i++) if (!g_fb[i].dead && g_fb[i].color == color && g_fb[i].depth == depth) return g_fb[i].fbo;
-    tex_t *c = T(color), *d = T(depth);
+/* The framebuffer of n colour targets (each drawn into by the pixel stage's
+ * output of its number) and a depth target, made the first time. */
+static GLuint fbo_for(const gfx_texture *color, int n, gfx_texture depth) {
+    if (n > GFX_MAX_TARGETS) n = GFX_MAX_TARGETS;
+    for (int i = 0; i < g_nfb; i++)
+        if (!g_fb[i].dead && g_fb[i].n == n && g_fb[i].depth == depth && !memcmp(g_fb[i].color, color, (size_t)n * sizeof *color))
+            return g_fb[i].fbo;
+    tex_t *c = n ? T(color[0]) : NULL, *d = T(depth);
     GLuint f;
     glGenFramebuffers(1, &f);
     bind_fbo(f);
-    if (c) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->name, 0);
+    GLenum bufs[GFX_MAX_TARGETS];
+    for (int i = 0; i < n; i++) {
+        tex_t *ci = T(color[i]);
+        bufs[i] = ci && ci->type == GFX_TEX_2D ? GL_COLOR_ATTACHMENT0 + (GLenum)i : GL_NONE;
+        if (bufs[i] != GL_NONE) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, GL_TEXTURE_2D, ci->name, 0);
+    }
+    if (n > 1) glDrawBuffers(n, bufs);
     if (d) {
         int stencil = d->fmt != GFX_FMT_D16;
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->name);
@@ -425,7 +470,15 @@ static GLuint fbo_for(gfx_texture color, gfx_texture depth) {
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if (st != GL_FRAMEBUFFER_COMPLETE)
         fprintf(stderr, "[gles] framebuffer %dx%d (depth %s) is not complete: 0x%X\n", c ? c->w : 0, c ? c->h : 0, d ? "yes" : "no", st);
-    if (g_nfb < 128) g_fb[g_nfb].color = color, g_fb[g_nfb].depth = depth, g_fb[g_nfb].fbo = f, g_fb[g_nfb].dead = 0, g_nfb++;
+    if (g_nfb < 128) {
+        memset(&g_fb[g_nfb], 0, sizeof g_fb[g_nfb]);
+        memcpy(g_fb[g_nfb].color, color, (size_t)n * sizeof *color);
+        g_fb[g_nfb].n = n, g_fb[g_nfb].depth = depth, g_fb[g_nfb].fbo = f, g_nfb++;
+    } else {
+        static int said;
+        if (!said++) fprintf(stderr, "[gles] more than 128 framebuffers at once: some are made again each time\n");
+        retire(0, 0, f, 0, 0, 0);
+    }
     return f;
 }
 
@@ -582,7 +635,14 @@ static void gl_pipeline_destroy(gfx_pipeline h) {
 }
 
 /* ---- state ---- */
-static void gl_set_targets(gfx_texture color, gfx_texture depth) { g_want.color = color, g_want.depth = depth; }
+static void gl_set_targets(const gfx_texture *color, int n, gfx_texture depth) {
+    if (n < 0) n = 0;
+    if (n > GFX_MAX_TARGETS) n = GFX_MAX_TARGETS;
+    memset(g_want.color, 0, sizeof g_want.color);
+    if (n) memcpy(g_want.color, color, (size_t)n * sizeof *color);
+    g_want.ncolor = n, g_want.depth = depth;
+}
+static void gl_set_stencil_ref(unsigned ref) { g_want.stencil_ref = ref & 255; }
 static void gl_set_viewport(int x, int y, int w, int h, float zn, float zf) {
     g_want.vx = x, g_want.vy = y, g_want.vw = w, g_want.vh = h, g_want.zn = zn, g_want.zf = zf;
 }
@@ -613,8 +673,9 @@ static const GLenum g_eq[] = { GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SU
 
 /* The targets, viewport, scissor and the pipeline's fixed state, given to
  * GL: only what is not as GL was last told. */
+static const GLenum g_sop[8] = { GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP };
 static void apply_state(const pipe_t *p) {
-    bind_fbo(fbo_for(g_want.color, g_want.depth));
+    bind_fbo(fbo_for(g_want.color, g_want.ncolor, g_want.depth));
     int all = !g_gl.known;
     GLint vx = g_want.vx, vy = g_want.vy;
     GLsizei vw = g_want.vw, vh = g_want.vh;
@@ -640,6 +701,28 @@ static void apply_state(const pipe_t *p) {
         if (all || !g_gl.depth || zwrite != g_gl.zwrite) glDepthMask((GLboolean)zwrite), g_gl.zwrite = zwrite;
     } else if (all || g_gl.depth) glDisable(GL_DEPTH_TEST);
     g_gl.depth = depth;
+    /* The stencil test: front is what the guest calls clockwise, which is
+     * GL's front here (see the culling below). */
+    tex_t *zt = T(g_want.depth);
+    int stencil = d->stencil && zt && zt->fmt == GFX_FMT_D24S8;
+    if (stencil) {
+        int again = all || !g_gl.stencil;
+        if (again) glEnable(GL_STENCIL_TEST);
+        const gfx_stencil_face *fc[2] = { &d->front, &d->back };
+        static const GLenum side[2] = { GL_FRONT, GL_BACK };
+        unsigned ref = g_want.stencil_ref, rd = d->stencil_read, wr = d->stencil_write;
+        for (int s = 0; s < 2; s++) {
+            GLenum fn = GL_NEVER + (fc[s]->func <= GFX_CMP_ALWAYS ? fc[s]->func : GFX_CMP_ALWAYS);
+            GLenum sf = g_sop[fc[s]->fail & 7], zf = g_sop[fc[s]->zfail & 7], ps = g_sop[fc[s]->pass & 7];
+            if (again || fn != g_gl.sfunc[s] || ref != g_gl.sref || rd != g_gl.sread)
+                glStencilFuncSeparate(side[s], fn, (GLint)ref, rd), g_gl.sfunc[s] = fn;
+            if (again || sf != g_gl.sfail[s] || zf != g_gl.szfail[s] || ps != g_gl.spass[s])
+                glStencilOpSeparate(side[s], sf, zf, ps), g_gl.sfail[s] = sf, g_gl.szfail[s] = zf, g_gl.spass[s] = ps;
+        }
+        if (again || wr != g_gl.swrite) glStencilMask(wr), g_gl.swrite = wr;
+        g_gl.sref = ref, g_gl.sread = rd;
+    } else if (all || g_gl.stencil) glDisable(GL_STENCIL_TEST);
+    g_gl.stencil = stencil;
     if (d->blend) {
         GLenum sf = blend_factor(d->src), df = blend_factor(d->dst), saf = blend_factor(d->src_a), daf = blend_factor(d->dst_a);
         GLenum e = g_eq[d->op < 5 ? d->op : 0], ea = g_eq[d->op_a < 5 ? d->op_a : 0];
@@ -663,12 +746,15 @@ static void apply_state(const pipe_t *p) {
         if (all || !g_gl.cull || face != g_gl.face) glCullFace(face), g_gl.face = face;
     } else if (all || g_gl.cull) glDisable(GL_CULL_FACE);
     g_gl.cull = cull;
-    int mask = d->write_mask & 15;
+    int mask = d->write_mask[0] & 15;          /* one mask for all targets in OpenGL ES 3.0 */
     if (all || mask != g_gl.mask) glColorMask((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0, (mask & 8) != 0), g_gl.mask = mask;
     g_gl.known = 1;
 }
 
-static void apply_sampler(tex_t *t, const gfx_sampler *s) {
+/* A texture's sampling, as GL keeps it with the texture: told only what
+ * changed, on its unit (which must be the active one when it is told). */
+static void apply_sampler(int unit, tex_t *t, const gfx_sampler *s) {
+    GLenum tg = t->target;
     int mips = t->levels > 1 && s->mip != GFX_MIP_NONE;
     int lin = s->min == GFX_FILTER_LINEAR;
     int min = !mips ? (lin ? GL_LINEAR : GL_NEAREST)
@@ -676,13 +762,17 @@ static void apply_sampler(tex_t *t, const gfx_sampler *s) {
             : (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST);
     int mag = s->mag == GFX_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST;
     static const int wrap[] = { GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE };
-    int u = wrap[s->u & 3], v = wrap[s->v & 3];
+    int u = wrap[s->u & 3], v = wrap[s->v & 3], w = wrap[s->w & 3];
     int aniso = s->aniso > 1 ? s->aniso : 1;
-    if (t->samp.min != min) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min), t->samp.min = min;
-    if (t->samp.mag != mag) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag), t->samp.mag = mag;
-    if (t->samp.u != u) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, u), t->samp.u = u;
-    if (t->samp.v != v) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, v), t->samp.v = v;
-    if (g_have_aniso && t->samp.aniso != aniso) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso), t->samp.aniso = aniso;
+    if ((t->samp.min != min || t->samp.mag != mag || t->samp.u != u || t->samp.v != v ||
+         (t->type != GFX_TEX_2D && t->samp.w != w) || (g_have_aniso && t->samp.aniso != aniso)) && g_active_unit != unit)
+        glActiveTexture(GL_TEXTURE0 + (GLenum)unit), g_active_unit = unit;
+    if (t->samp.min != min) glTexParameteri(tg, GL_TEXTURE_MIN_FILTER, min), t->samp.min = min;
+    if (t->samp.mag != mag) glTexParameteri(tg, GL_TEXTURE_MAG_FILTER, mag), t->samp.mag = mag;
+    if (t->samp.u != u) glTexParameteri(tg, GL_TEXTURE_WRAP_S, u), t->samp.u = u;
+    if (t->samp.v != v) glTexParameteri(tg, GL_TEXTURE_WRAP_T, v), t->samp.v = v;
+    if (t->type != GFX_TEX_2D && t->samp.w != w) glTexParameteri(tg, GL_TEXTURE_WRAP_R, w), t->samp.w = w;
+    if (g_have_aniso && t->samp.aniso != aniso) glTexParameterf(tg, GL_TEXTURE_MAX_ANISOTROPY_EXT, (float)aniso), t->samp.aniso = aniso;
 }
 
 static void set_array(unsigned loc, const gfx_attrib *a, int stride, size_t base) {
@@ -714,10 +804,12 @@ static void gl_draw(const gfx_draw_desc *dd) {
     /* textures first: binding one may disturb nothing else, but a target
      * made for it does (target_storage) */
     for (int u = 0; u < 8; u++) {
+        /* Every kind on every unit: the texture where the draw has one, else
+         * none, which reads as black (not a texture left there by a draw
+         * before, which a shader's other samplers would see). */
         tex_t *t = g_want.tex[u].t ? T(g_want.tex[u].t) : NULL;
-        if (!t) continue;
-        bind_tex(u, t->name);
-        apply_sampler(t, &g_want.tex[u].s);
+        for (int k = 0; k < 3; k++) bind_tex_as(u, k, t && t->type == k ? t->name : 0);
+        if (t) apply_sampler(u, t, &g_want.tex[u].s);
     }
     apply_state(p);
     if (g_cur_prog != pr->id) glUseProgram(pr->id), g_cur_prog = pr->id;
@@ -749,12 +841,13 @@ static void gl_draw(const gfx_draw_desc *dd) {
 static void gl_clear(unsigned flags, const float rgba[4], float z, unsigned stencil, int x, int y, int w, int h) {
     if (!enter()) return;
     GLbitfield bits = 0;
-    bind_fbo(fbo_for(g_want.color, g_want.depth));
+    bind_fbo(fbo_for(g_want.color, g_want.ncolor, g_want.depth));
     glEnable(GL_SCISSOR_TEST);                 /* Direct3D clears the viewport, GL the whole buffer */
     glScissor(x, y, w, h);
     if (flags & GFX_CLEAR_COLOR) { glColorMask(1, 1, 1, 1); glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]); bits |= GL_COLOR_BUFFER_BIT; }
     if ((flags & GFX_CLEAR_DEPTH) && g_want.depth) { glDepthMask(1); glClearDepthf(z); bits |= GL_DEPTH_BUFFER_BIT; }
-    if ((flags & GFX_CLEAR_STENCIL) && g_want.depth) { glStencilMask(~0u); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
+    tex_t *zt = T(g_want.depth);
+    if ((flags & GFX_CLEAR_STENCIL) && zt && zt->fmt == GFX_FMT_D24S8) { glStencilMask(~0u); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
     if (bits) glClear(bits);
     state_forget();
 }
@@ -789,7 +882,7 @@ static void quad_blit(tex_t *from, const int *fr, const int *tr, int tw, int th,
     bind_tex(0, from->name);
     gfx_sampler s = { linear ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST, linear ? GFX_FILTER_LINEAR : GFX_FILTER_NEAREST,
                       GFX_MIP_NONE, GFX_WRAP_CLAMP, GFX_WRAP_CLAMP, 1 };
-    apply_sampler(from, &s);
+    apply_sampler(0, from, &s);
     /* rows are stored top first on both sides: no turning over */
     glUniform4f(u_rect, (float)tr[0] / (float)tw, (float)tr[1] / (float)th, (float)(tr[2] - tr[0]) / (float)tw, (float)(tr[3] - tr[1]) / (float)th);
     glUniform4f(u_src, (float)fr[0] / (float)from->w, (float)fr[1] / (float)from->h,
@@ -799,13 +892,13 @@ static void quad_blit(tex_t *from, const int *fr, const int *tr, int tw, int th,
 }
 static void gl_blit(gfx_texture fh, const int *fr, gfx_texture th, const int *tr, int linear) {
     tex_t *from = T(fh), *to = T(th);
-    if (!from || !to || !enter()) return;
+    if (!from || !to || !enter() || from->type != GFX_TEX_2D || to->type != GFX_TEX_2D) return;
     if (!(from->use & GFX_USE_TARGET)) {
-        bind_fbo(fbo_for(th, 0));
+        bind_fbo(fbo_for(&th, 1, 0));
         quad_blit(from, fr, tr, to->w, to->h, linear);
         return;
     }
-    GLuint a = fbo_for(fh, 0), b = fbo_for(th, 0);
+    GLuint a = fbo_for(&fh, 1, 0), b = fbo_for(&th, 1, 0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, a);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, b);
     g_cur_fbo = ~0u;
@@ -829,7 +922,7 @@ static void gl_present(gfx_texture h, int w, int hgt, int vsync) {
     int pw = ww, ph = w ? ww * hgt / w : wh;   /* as large as fits, its shape kept */
     if (ph > wh) ph = wh, pw = hgt ? wh * w / hgt : ww;
     int x = (ww - pw) / 2, y = (wh - ph) / 2;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(h, 0));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_for(&h, 1, 0));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     g_cur_fbo = ~0u;
     glDisable(GL_SCISSOR_TEST);
@@ -846,7 +939,8 @@ const gfx_backend gfx_gles = {
     gl_texture_create, gl_texture_upload, gl_texture_read, gl_texture_destroy,
     gl_buffer_create, gl_buffer_update, gl_buffer_destroy, gl_stream,
     gl_shader_create, gl_shader_destroy, gl_pipeline_create, gl_pipeline_destroy,
-    gl_set_targets, gl_set_viewport, gl_set_scissor, gl_set_blend_color, gl_set_pipeline, gl_set_constants, gl_set_texture,
+    gl_set_targets, gl_set_stencil_ref, gl_set_viewport, gl_set_scissor, gl_set_blend_color, gl_set_pipeline, gl_set_constants,
+    gl_set_texture,
     gl_draw, gl_clear, gl_blit, gl_present,
     gl_leave, gl_last_error,
 };

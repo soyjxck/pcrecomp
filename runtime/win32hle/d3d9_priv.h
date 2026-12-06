@@ -35,7 +35,8 @@ enum {                          /* D3DFORMAT */
 enum { D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2, D3DPOOL_SCRATCH = 3 };
 enum { D3DUSAGE_RENDERTARGET = 1, D3DUSAGE_DEPTHSTENCIL = 2, D3DUSAGE_WRITEONLY = 8, D3DUSAGE_DYNAMIC = 0x200,
        D3DUSAGE_AUTOGENMIPMAP = 0x400 };
-enum { D3DRTYPE_SURFACE = 1, D3DRTYPE_TEXTURE = 3, D3DRTYPE_VERTEXBUFFER = 6, D3DRTYPE_INDEXBUFFER = 7 };
+enum { D3DRTYPE_SURFACE = 1, D3DRTYPE_VOLUME = 2, D3DRTYPE_TEXTURE = 3, D3DRTYPE_VOLUMETEXTURE = 4, D3DRTYPE_CUBETEXTURE = 5,
+       D3DRTYPE_VERTEXBUFFER = 6, D3DRTYPE_INDEXBUFFER = 7 };
 enum { D3DLOCK_READONLY = 0x10 };
 enum { D3DCLEAR_TARGET = 1, D3DCLEAR_ZBUFFER = 2, D3DCLEAR_STENCIL = 4 };
 enum { D3DPT_POINTLIST = 1, D3DPT_LINELIST, D3DPT_LINESTRIP, D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP,
@@ -60,6 +61,9 @@ enum {                          /* D3DRENDERSTATETYPE, those the layer acts on *
     D3DRS_AMBIENTMATERIALSOURCE = 147, D3DRS_EMISSIVEMATERIALSOURCE = 148, D3DRS_POINTSIZE = 154,
     D3DRS_MULTISAMPLEANTIALIAS = 161, D3DRS_COLORWRITEENABLE = 168, D3DRS_BLENDOP = 171,
     D3DRS_SCISSORTESTENABLE = 174, D3DRS_SLOPESCALEDEPTHBIAS = 175, D3DRS_BLENDFACTOR = 193,
+    D3DRS_TWOSIDEDSTENCILMODE = 185, D3DRS_CCW_STENCILFAIL = 186, D3DRS_CCW_STENCILZFAIL = 187,
+    D3DRS_CCW_STENCILPASS = 188, D3DRS_CCW_STENCILFUNC = 189, D3DRS_COLORWRITEENABLE1 = 190,
+    D3DRS_COLORWRITEENABLE2 = 191, D3DRS_COLORWRITEENABLE3 = 192,
     D3DRS_DEPTHBIAS = 195, D3DRS_SEPARATEALPHABLENDENABLE = 206, D3DRS_SRCBLENDALPHA = 207,
     D3DRS_DESTBLENDALPHA = 208, D3DRS_BLENDOPALPHA = 209, D3DRS_COUNT = 256
 };
@@ -86,13 +90,15 @@ enum { D3DDECLTYPE_FLOAT1 = 0, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT3, D3DDECLTY
 
 typedef struct d3d9_texture d3d9_texture;
 
-enum { D3D9_SURF_LEVEL, D3D9_SURF_BACK, D3D9_SURF_TARGET, D3D9_SURF_DEPTH, D3D9_SURF_PLAIN };
+enum { D3D9_SURF_LEVEL, D3D9_SURF_BACK, D3D9_SURF_TARGET, D3D9_SURF_DEPTH, D3D9_SURF_PLAIN,
+       D3D9_SURF_VOLUME };       /* a level of a volume texture: depth slices of w x h, an IDirect3DVolume9 */
 typedef struct d3d9_surface {
     uint32_t self;              /* the guest's object */
     int kind;
     int w, h, fmt, usage, pool;
     d3d9_texture *tex;          /* the texture a level belongs to */
-    int level;
+    int level, face;            /* face: a cube's (D3DCUBEMAP_FACES), else 0 */
+    int depth;                  /* a volume's slices, each h rows of pitch bytes; 1 for a surface */
     uint32_t bits;              /* the pixels in guest memory, top row first; 0 until someone wants them */
     int pitch;
     int dirty;                  /* the guest's pixels are newer than GL's */
@@ -103,17 +109,24 @@ typedef struct d3d9_surface {
 } d3d9_surface;
 
 #define D3D9_MAX_LEVELS 14
+enum { D3D9_TEX_2D, D3D9_TEX_CUBE, D3D9_TEX_VOLUME };
 struct d3d9_picture;
 struct d3d9_texture {
     uint32_t self;
-    int w, h, levels, fmt, usage, pool;
-    d3d9_surface *level[D3D9_MAX_LEVELS];
+    int type;                   /* D3D9_TEX_* */
+    int w, h, depth, levels, fmt, usage, pool;
+    int faces;                  /* 6 for a cube, else 1 */
+    /* level i of face f is level[f * D3D9_MAX_LEVELS + i] (D3D9_LEVEL): a 2D
+     * texture's and a volume's are level[0..levels) */
+    d3d9_surface *level[6 * D3D9_MAX_LEVELS];
     int dirty;                  /* some level is */
     gfx_texture hw;             /* the backend's copy (a render target's: its level's surface's); 0 until first drawn with */
     int hw_four;                /* the backend holds it as four bits a channel */
     struct d3d9_picture *picture;      /* drawn with a picture the backend has already (d3d9_draw.c), not with hw */
     int refills, picture_misses;       /* how often it has been filled again whole; looked up in vain in a row */
 };
+
+#define D3D9_LEVEL(t, f, i) ((t)->level[(f) * D3D9_MAX_LEVELS + (i)])
 
 typedef struct d3d9_buffer {
     uint32_t self;
@@ -168,6 +181,7 @@ typedef struct {
     int32_t psci[16][4];
     uint8_t pscb[16];
     d3d9_surface *rt, *ds;      /* what is drawn into */
+    d3d9_surface *rt_more[3];   /* render targets 1 to 3, or NULL */
     d3d9_surface *back, *back_ds;
     unsigned frame;             /* Presents so far */
     unsigned vsc_serial;        /* goes up whenever a vertex shader constant (float, int or bool) is set */
@@ -183,6 +197,8 @@ void d3d9_from_bgra(int fmt, const uint8_t *bgra, void *dst, int n);
 d3d9_surface *d3d9_surface_of(uint32_t obj);
 d3d9_texture *d3d9_texture_of(uint32_t obj);
 uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool);   /* the guest object, or 0 */
+/* a texture of a kind (D3D9_TEX_*): depth for a volume, w (= h) the edge of a cube */
+uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, int usage, int fmt, int pool);
 /* A rectangle of a surface as BGRA (malloc'd), wherever its pixels are; and put back. */
 uint8_t *d3d9_surface_read(d3d9_surface *s, int x, int y, int w, int h);
 void     d3d9_surface_write(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra);
@@ -215,6 +231,7 @@ void d3d9_draw_forget_surface(d3d9_surface *s);       /* it is going: what the b
 void d3d9_draw_forget_texture(d3d9_texture *t);
 void d3d9_draw_forget_buffer(d3d9_buffer *b);
 int  d3d9_draw_max_texture(void);
+const gfx_caps *d3d9_draw_caps(void);                 /* NULL before the device is made */
 const gfx_backend *d3d9_draw_backend(void);           /* NULL before the device is made */
 
 /* ---- the window (d3d9_window.c) ---- */

@@ -32,12 +32,12 @@ static int f_open(const gfx_open_desc *d) { (void)d; return 0; }
 static void f_caps(gfx_caps *c) {
     memset(c, 0, sizeof *c);
     c->name = "text", c->lang = g_lang ? GFX_LANG_GLSL_VK450 : GFX_LANG_GLSL_ES300;
-    c->flip_y = 1, c->z_minus1 = !g_lang, c->max_texture = 4096, c->rgba4 = 1;
+    c->flip_y = 1, c->z_minus1 = !g_lang, c->max_texture = 4096, c->rgba4 = 1, c->max_targets = 4, c->write_mask_each = g_lang;
 }
 static void *f_window(void) { return NULL; }
 static void f_size(int *w, int *h) { *w = *h = 0; }
 static gfx_texture f_tex(const gfx_texture_desc *d) { (void)d; return 1; }
-static void f_upload(gfx_texture t, int l, int x, int y, int w, int h, const void *p, int r) { (void)t, (void)l, (void)x, (void)y, (void)w, (void)h, (void)p, (void)r; }
+static void f_upload(gfx_texture t, int l, int z, int x, int y, int w, int h, const void *p, int r) { (void)t, (void)l, (void)z, (void)x, (void)y, (void)w, (void)h, (void)p, (void)r; }
 static int f_read(gfx_texture t, int x, int y, int w, int h, uint8_t *o) { (void)t, (void)x, (void)y, (void)w, (void)h, (void)o; return -1; }
 static void f_destroy(gfx_texture t) { (void)t; }
 static gfx_buffer f_buf(gfx_buffer_kind k, size_t s, const void *d) { (void)k, (void)s, (void)d; return 1; }
@@ -54,7 +54,8 @@ static gfx_shader f_shader(gfx_stage st, const char *src) {
 static void f_shdel(gfx_shader s) { (void)s; }
 static gfx_pipeline f_pipe(const gfx_pipeline_desc *d) { (void)d; return 1; }
 static void f_pipedel(gfx_pipeline p) { (void)p; }
-static void f_targets(gfx_texture c, gfx_texture d) { (void)c, (void)d; }
+static void f_targets(const gfx_texture *c, int n, gfx_texture d) { (void)c, (void)n, (void)d; }
+static void f_stencil_ref(unsigned r) { (void)r; }
 static void f_vp(int x, int y, int w, int h, float a, float b) { (void)x, (void)y, (void)w, (void)h, (void)a, (void)b; }
 static void f_sc(int on, int x, int y, int w, int h) { (void)on, (void)x, (void)y, (void)w, (void)h; }
 static void f_bc(const float c[4]) { (void)c; }
@@ -69,7 +70,7 @@ static void f_leave(int w) { (void)w; }
 static const char *f_err(void) { return ""; }
 const gfx_backend gfx_gles = {
     f_open, f_caps, f_window, f_size, f_tex, f_upload, f_read, f_destroy, f_buf, f_bufup, f_bufdel, f_stream,
-    f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
+    f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_stencil_ref, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
     f_present, f_leave, f_err,
 };
 
@@ -96,6 +97,8 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/vs2_skin.vs_2_0.cso", cso); d3d9_vshader *vs2 = shader(p, 13);
     snprintf(p, sizeof p, "%s/ps2_blend.ps_2_0.cso", cso); d3d9_vshader *ps2 = shader(p, 14);
     snprintf(p, sizeof p, "%s/ps3_pred.ps_3_0.cso", cso); d3d9_vshader *ps3b = shader(p, 15);
+    snprintf(p, sizeof p, "%s/ps3_mrt.ps_3_0.cso", cso); d3d9_vshader *mrt3 = shader(p, 16);
+    snprintf(p, sizeof p, "%s/ps3_mrt.ps_2_0.cso", cso); d3d9_vshader *mrt2 = shader(p, 17);
     static d3d9_vdecl skin = { 0, 1, 6, { { 0, 0, D3DDECLTYPE_FLOAT4, 0, 0, 0 }, { 0, 16, D3DDECLTYPE_FLOAT4, 0, 1, 0 },
                                           { 0, 32, D3DDECLTYPE_D3DCOLOR, 0, 2, 0 }, { 0, 36, D3DDECLTYPE_FLOAT2, 0, 5, 0 } } };
     skin.n = 4;
@@ -138,6 +141,16 @@ int main(int argc, char **argv) {
         /* a vertex shader with the fixed-function pixel stage */
         d3d9.ps = NULL;
         d3d9_draw_prims(&dr);
+        /* two targets, a cube and a volume sampler, stencil on: model 3, then model 2 with fixed-function vertices */
+        static d3d9_surface rt1;
+        rt1 = rt, rt1.kind = D3D9_SURF_TARGET;
+        d3d9.rt_more[0] = &rt1;
+        d3d9.rs[D3DRS_STENCILENABLE] = 1, d3d9.rs[D3DRS_TWOSIDEDSTENCILMODE] = 1, d3d9.rs[D3DRS_STENCILFUNC] = 3, d3d9.rs[D3DRS_STENCILPASS] = 3;
+        d3d9.vs = vs3, d3d9.ps = mrt3, d3d9.decl = NULL, d3d9.fvf = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE | (2 << D3DFVF_TEXCOUNT_SHIFT);
+        d3d9_draw_prims(&dr);
+        d3d9.vs = NULL, d3d9.ps = mrt2;
+        d3d9_draw_prims(&dr);
+        d3d9.rt_more[0] = NULL;
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
     return 0;

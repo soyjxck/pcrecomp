@@ -4,8 +4,9 @@
 #   1. smtest:  each fixture (fxc's bytecode of the .hlsl here) translated by d3d9_sm.c and
 #               wrapped as GLSL ES 3.00: every one must validate.
 #   2. gentest: d3d9_draw.c driven with a backend that keeps the text, through fixed function,
-#               fixed function + ps_2_0, vs_3_0 + ps_3_0 and vs_2_0 + ps_2_0, in GLSL ES 3.00 and
-#               GLSL 4.50 (to SPIR-V): every program must validate and its two stages link.
+#               fixed function + ps_2_0, vs_3_0 + ps_3_0, vs_2_0 + ps_2_0, and two render targets
+#               with 2D, cube and volume samplers and stencil on, in GLSL ES 3.00 and GLSL 4.50
+#               (to SPIR-V): every program must validate and its two stages link.
 #
 # The fixtures are made on Windows with the Windows SDK's fxc, e.g.
 #   fxc /nologo /T ps_3_0 /E main /Fo ps3_flow.ps_3_0.cso ps3_flow.hlsl   (and /Od for the .od ones)

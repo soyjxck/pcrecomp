@@ -49,11 +49,14 @@ typedef enum {
 } gfx_format;
 
 enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4 };
+enum { GFX_TEX_2D = 0, GFX_TEX_CUBE, GFX_TEX_3D };
 
 typedef struct {
     int w, h, levels;
     gfx_format fmt;
     unsigned use;           /* GFX_USE_*: a target starts opaque black, a depth buffer cleared */
+    int type;               /* GFX_TEX_*: a cube has six faces (layers 0..5), a 3D texture depth slices */
+    int depth;              /* GFX_TEX_3D: slices of the first level */
 } gfx_texture_desc;
 
 /* How a texture is read: Direct3D's sampler states, decoded. */
@@ -64,6 +67,7 @@ typedef struct {
     uint8_t min, mag, mip;  /* GFX_FILTER_*, GFX_FILTER_*, GFX_MIP_* */
     uint8_t u, v;           /* GFX_WRAP_* */
     uint8_t aniso;          /* 1: off */
+    uint8_t w;              /* GFX_WRAP_*: the third coordinate (cube and 3D) */
 } gfx_sampler;
 
 /* ---- buffers ---- */
@@ -101,6 +105,11 @@ enum {                      /* blend factors */
     GFX_BLEND_INV_DST_COLOR, GFX_BLEND_SRC_ALPHA_SAT, GFX_BLEND_CONSTANT, GFX_BLEND_INV_CONSTANT
 };
 enum { GFX_BLENDOP_ADD = 0, GFX_BLENDOP_SUBTRACT, GFX_BLENDOP_REV_SUBTRACT, GFX_BLENDOP_MIN, GFX_BLENDOP_MAX };
+/* Stencil operations in Direct3D's order (D3DSTENCILOP_KEEP = 1 is 0), which is Vulkan's. */
+enum { GFX_STENCIL_KEEP = 0, GFX_STENCIL_ZERO, GFX_STENCIL_REPLACE, GFX_STENCIL_INCR_SAT, GFX_STENCIL_DECR_SAT,
+       GFX_STENCIL_INVERT, GFX_STENCIL_INCR, GFX_STENCIL_DECR };
+typedef struct { uint8_t fail, zfail, pass, func; } gfx_stencil_face;   /* func: GFX_CMP_* */
+#define GFX_MAX_TARGETS 4
 
 #define GFX_MAX_ATTRIBS 16
 typedef struct { uint8_t location, format; uint16_t offset; } gfx_attrib;
@@ -116,8 +125,13 @@ typedef struct {
     uint8_t cull;                           /* GFX_CULL_* */
     uint8_t depth_test, depth_write, depth_func;
     uint8_t blend, src, dst, op, src_a, dst_a, op_a;
-    uint8_t write_mask;                     /* 1 R, 2 G, 4 B, 8 A */
-    uint8_t color_fmt, depth_fmt;           /* what it draws into (GFX_FMT_*; NONE: no depth) */
+    uint8_t stencil;                        /* the stencil test on; the reference is dynamic */
+    gfx_stencil_face front, back;           /* front: what the guest's screen shows clockwise (Direct3D's) */
+    uint8_t stencil_read, stencil_write;    /* masks */
+    uint8_t ntargets;                       /* colour targets drawn into, 1..GFX_MAX_TARGETS */
+    uint8_t write_mask[GFX_MAX_TARGETS];    /* each target's: 1 R, 2 G, 4 B, 8 A */
+    uint8_t color_fmt[GFX_MAX_TARGETS];     /* what it draws into (GFX_FMT_*) */
+    uint8_t depth_fmt;                      /* GFX_FMT_*; NONE: no depth */
 } gfx_pipeline_desc;
 
 /* ---- draws ---- */
@@ -150,6 +164,8 @@ typedef struct {
     int z_minus1;                           /* clip-space z runs -1..1 */
     int max_texture;
     int rgba4;                              /* GFX_FMT_RGBA4 is kept as such (else as RGBA8) */
+    int max_targets;                        /* colour targets a draw may write, up to GFX_MAX_TARGETS */
+    int write_mask_each;                    /* each target keeps its own write mask (else the first one's is all's) */
 } gfx_caps;
 
 typedef struct gfx_backend {
@@ -159,7 +175,8 @@ typedef struct gfx_backend {
     void (*drawable_size)(int *w, int *h);              /* the window's pixels */
 
     gfx_texture (*texture_create)(const gfx_texture_desc *d);
-    void (*texture_upload)(gfx_texture t, int level, int x, int y, int w, int h, const void *px, int row_bytes);
+    /* layer: a cube's face (0..5), a 3D texture's slice of that level, else 0 */
+    void (*texture_upload)(gfx_texture t, int level, int layer, int x, int y, int w, int h, const void *px, int row_bytes);
     int  (*texture_read)(gfx_texture t, int x, int y, int w, int h, uint8_t *rgba);   /* a target's pixels */
     void (*texture_destroy)(gfx_texture t);
 
@@ -174,7 +191,8 @@ typedef struct gfx_backend {
     gfx_pipeline (*pipeline_create)(const gfx_pipeline_desc *d);   /* 0 if the shaders do not link */
     void (*pipeline_destroy)(gfx_pipeline p);
 
-    void (*set_targets)(gfx_texture color, gfx_texture depth);
+    void (*set_targets)(const gfx_texture *color, int n, gfx_texture depth);   /* n colour targets (0: none) */
+    void (*set_stencil_ref)(unsigned ref);
     void (*set_viewport)(int x, int y, int w, int h, float zmin, float zmax);
     void (*set_scissor)(int on, int x, int y, int w, int h);
     void (*set_blend_color)(const float rgba[4]);

@@ -9,9 +9,11 @@
  *
  * What is here: the fixed-function pipeline, vertex shaders of models 1.1
  * to 3.0 and pixel shaders of models 2.0 to 3.0 (d3d9_sm.c) with their
- * float, integer and bool constants, one swap chain. Not yet: volume and
- * cube textures, state blocks, queries. A method that is not here stops the
- * run with its name the first time it is called.
+ * float, integer and bool constants, 2D, cube and volume textures, up to
+ * four render targets, the stencil buffer, one swap chain. Not yet: cube
+ * textures drawn into (each face is a target of its own, and the cube reads
+ * as black), state blocks, queries. A method that is not here stops the run
+ * with its name the first time it is called.
  *
  * Built only with HLE_WITH_D3D9 (it needs d3d9_draw.c and a gfx backend).
  */
@@ -36,6 +38,7 @@ void hle_d3d9_desktop(int w, int h) { g_desk_w = w, g_desk_h = h; }
 
 static uint32_t g_d3d, g_dev;
 static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_vs, g_vt_ps, g_vt_decl;
+static uint32_t g_vt_cube, g_vt_voltex, g_vt_vol;      /* cube and volume textures, and a volume texture's levels */
 static int g_next_id = 1;
 
 /* An object is its vtable, its count, then the host's record of it. */
@@ -146,18 +149,19 @@ static int on_gl(const d3d9_surface *s) {      /* its pixels are the backend's, 
 static d3d9_surface *surface_new(int kind, int w, int h, int fmt, int usage, int pool) {
     d3d9_surface *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->kind = kind, s->w = w, s->h = h, s->fmt = fmt, s->usage = usage, s->pool = pool;
+    s->kind = kind, s->w = w, s->h = h, s->depth = 1, s->fmt = fmt, s->usage = usage, s->pool = pool;
     s->pitch = (w * d3d9_fmt_bytes(fmt) + 3) & ~3;         /* rows start on a 4-byte boundary, as Direct3D's do */
-    s->self = object_new(g_vt_surf, s);
+    s->self = object_new(kind == D3D9_SURF_VOLUME ? g_vt_vol : g_vt_surf, s);
     if (!s->self) { free(s); return NULL; }
     return s;
 }
 uint32_t d3d9_surface_bits(d3d9_surface *s) {
-    if (!s->bits && s->pitch) s->bits = hle_va(hle_heap_alloc((uint32_t)s->pitch * (uint32_t)s->h, 1));
+    if (!s->bits && s->pitch) s->bits = hle_va(hle_heap_alloc((uint32_t)s->pitch * (uint32_t)s->h * (uint32_t)(s->depth > 0 ? s->depth : 1), 1));
     return s->bits;
 }
 static void surface_free(d3d9_surface *s) {
     if (d3d9.rt == s) d3d9.rt = d3d9.back;
+    for (int i = 0; i < 3; i++) if (d3d9.rt_more[i] == s) d3d9.rt_more[i] = NULL;
     if (d3d9.ds == s) d3d9.ds = NULL;
     d3d9_draw_forget_surface(s);
     if (s->bits) hle_heap_free(hle_ptr(s->bits));
@@ -165,38 +169,54 @@ static void surface_free(d3d9_surface *s) {
     free(s);
 }
 d3d9_surface *d3d9_surface_of(uint32_t obj) { return obj && MEM32(obj) == g_vt_surf ? HOSTP(obj) : NULL; }
-d3d9_texture *d3d9_texture_of(uint32_t obj) { return obj && MEM32(obj) == g_vt_tex ? HOSTP(obj) : NULL; }
+d3d9_texture *d3d9_texture_of(uint32_t obj) {
+    if (!obj) return NULL;
+    uint32_t vt = MEM32(obj);
+    return vt == g_vt_tex || vt == g_vt_cube || vt == g_vt_voltex ? HOSTP(obj) : NULL;
+}
 
-uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool) {
-    if (w <= 0 || h <= 0 || !d3d9_fmt_bytes(fmt)) return 0;
-    int full = 1;
-    for (int m = w > h ? w : h; m > 1; m >>= 1) full++;
+/* A texture of any kind: its levels (of each face, for a cube) made now,
+ * their pixels when someone first wants them. */
+uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, int usage, int fmt, int pool) {
+    if (type == D3D9_TEX_CUBE) h = w;
+    if (type != D3D9_TEX_VOLUME) depth = 1;
+    if (w <= 0 || h <= 0 || depth <= 0 || !d3d9_fmt_bytes(fmt)) return 0;
+    if (type == D3D9_TEX_VOLUME && (usage & D3DUSAGE_RENDERTARGET)) return 0;
+    int full = 1, big = w > h ? w : h;
+    if (depth > big) big = depth;
+    for (int m = big; m > 1; m >>= 1) full++;
     if (levels <= 0 || levels > full) levels = full;
     if (levels > D3D9_MAX_LEVELS) levels = D3D9_MAX_LEVELS;
     if (usage & D3DUSAGE_RENDERTARGET) levels = 1;
     d3d9_texture *t = calloc(1, sizeof *t);
     if (!t) return 0;
-    t->w = w, t->h = h, t->levels = levels, t->fmt = fmt, t->usage = usage, t->pool = pool;
-    t->self = object_new(g_vt_tex, t);
-    for (int i = 0; t->self && i < levels; i++) {
-        int lw = w >> i ? w >> i : 1, lh = h >> i ? h >> i : 1;
-        d3d9_surface *s = surface_new(D3D9_SURF_LEVEL, lw, lh, fmt, usage, pool);
-        if (!s) break;
-        s->tex = t, s->level = i;
-        t->level[i] = s;
-    }
-    if (!t->self || !t->level[levels - 1]) {
-        for (int i = 0; i < levels; i++) if (t->level[i]) surface_free(t->level[i]);
+    t->type = type, t->w = w, t->h = h, t->depth = depth, t->levels = levels, t->fmt = fmt, t->usage = usage, t->pool = pool;
+    t->faces = type == D3D9_TEX_CUBE ? 6 : 1;
+    t->self = object_new(type == D3D9_TEX_CUBE ? g_vt_cube : type == D3D9_TEX_VOLUME ? g_vt_voltex : g_vt_tex, t);
+    int ok = t->self != 0;
+    for (int f = 0; ok && f < t->faces; f++)
+        for (int i = 0; ok && i < levels; i++) {
+            int lw = w >> i ? w >> i : 1, lh = h >> i ? h >> i : 1, ld = depth >> i ? depth >> i : 1;
+            d3d9_surface *s = surface_new(type == D3D9_TEX_VOLUME ? D3D9_SURF_VOLUME : D3D9_SURF_LEVEL, lw, lh, fmt, usage, pool);
+            if (!s) { ok = 0; break; }
+            s->tex = t, s->level = i, s->face = f, s->depth = ld;
+            D3D9_LEVEL(t, f, i) = s;
+        }
+    if (!ok) {
+        for (int i = 0; i < 6 * D3D9_MAX_LEVELS; i++) if (t->level[i]) surface_free(t->level[i]);
         if (t->self) hle_heap_free(hle_ptr(t->self));
         free(t);
         return 0;
     }
     return t->self;
 }
+uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool) {
+    return d3d9_texture_new_kind(D3D9_TEX_2D, w, h, 1, levels, usage, fmt, pool);
+}
 static void texture_free(d3d9_texture *t) {
     for (int i = 0; i < 8; i++) if (d3d9.tex[i] == t) d3d9.tex[i] = NULL;
     d3d9_draw_forget_texture(t);
-    for (int i = 0; i < t->levels; i++) surface_free(t->level[i]);
+    for (int i = 0; i < 6 * D3D9_MAX_LEVELS; i++) if (t->level[i]) surface_free(t->level[i]);
     hle_heap_free(hle_ptr(t->self));
     free(t);
 }
@@ -316,13 +336,18 @@ static void s_GetContainer(void) {             /* (this, iid, &out) */
         { 0x7E, 0xA8, 0x0C, 0x58, 0x3C, 0x1D, 0x54, 0x4D, 0x99, 0x1D, 0xB7, 0xD3, 0xE3, 0xC2, 0x98, 0xCE },   /* IDirect3DBaseTexture9 */
         { 0x5D, 0xC0, 0xEE, 0x05, 0x7D, 0x8F, 0x62, 0x43, 0xB9, 0x99, 0xD1, 0xBA, 0xF3, 0x57, 0xC7, 0x04 },   /* IDirect3DResource9 */
     };
+    static const uint8_t own[3][16] = {                /* the container's own interface, by its kind */
+        { 0x27, 0x12, 0xC3, 0x85, 0xE5, 0x3D, 0x00, 0x4F, 0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5 },   /* IDirect3DTexture9 */
+        { 0x81, 0x2F, 0xF3, 0xFF, 0x53, 0xD9, 0x3A, 0x47, 0x92, 0x23, 0x93, 0xD6, 0x52, 0xAB, 0xA9, 0x3F },   /* IDirect3DCubeTexture9 */
+        { 0x6C, 0x52, 0x18, 0x25, 0x89, 0xE7, 0x11, 0x41, 0xA7, 0xB9, 0x47, 0xEF, 0x32, 0x8D, 0x13, 0xE6 },   /* IDirect3DVolumeTexture9 */
+    };
     d3d9_surface *s = HOSTP(A32(0));
     if (!A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
     const uint8_t *iid = hle_ptr(A32(1));
     int any = !memcmp(iid, unknown, 16);
     MEM32(A32(2)) = 0;
     if (s->tex) {
-        if (!any && memcmp(iid, texture[0], 16) && memcmp(iid, texture[1], 16) && memcmp(iid, texture[2], 16)) RET(E_NOINTERFACE_, 3);
+        if (!any && memcmp(iid, own[s->tex->type], 16) && memcmp(iid, texture[1], 16) && memcmp(iid, texture[2], 16)) RET(E_NOINTERFACE_, 3);
         MEM32(A32(2)) = s->tex->self, COUNT(s->tex->self)++;
     } else {
         if (!any && memcmp(iid, device, 16)) RET(E_NOINTERFACE_, 3);
@@ -385,7 +410,10 @@ static void t_Release(void) {
     if (!n) texture_free(HOSTP(A32(0)));
     RET(n, 1);
 }
-static void t_GetType(void) { RET(D3DRTYPE_TEXTURE, 1); }
+static void t_GetType(void) {
+    static const uint32_t type[3] = { D3DRTYPE_TEXTURE, D3DRTYPE_CUBETEXTURE, D3DRTYPE_VOLUMETEXTURE };
+    RET(type[((d3d9_texture *)HOSTP(A32(0)))->type], 1);
+}
 static void t_SetLOD(void) { RET(0, 2); }
 static void t_GetLOD(void) { RET(0, 1); }
 static void t_GetLevelCount(void) { RET(((d3d9_texture *)HOSTP(A32(0)))->levels, 1); }
@@ -425,6 +453,96 @@ static void t_AddDirtyRect(void) {             /* (this, rect) */
     d3d9_surface_touched(s, r[0], r[1], r[2] - r[0], r[3] - r[1]);
     RET(D3D_OK, 2);
 }
+
+/* A cube texture: as a texture, with the face (D3DCUBEMAP_FACES: +x, -x,
+ * +y, -y, +z, -z) before the level. */
+static d3d9_surface *face_level(uint32_t face, uint32_t level) {
+    d3d9_texture *t = HOSTP(A32(0));
+    return face < 6 && level < (uint32_t)t->levels ? D3D9_LEVEL(t, face, level) : NULL;
+}
+static void c_GetCubeMapSurface(void) {        /* (this, face, level, &surface) */
+    d3d9_surface *s = face_level(A32(1), A32(2));
+    if (!s || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
+    MEM32(A32(3)) = s->self;
+    COUNT(s->tex->self)++;
+    RET(D3D_OK, 4);
+}
+static void c_LockRect(void) {                 /* (this, face, level, &locked, rect, flags) */
+    d3d9_surface *s = face_level(A32(1), A32(2));
+    if (!s) RET(D3DERR_INVALIDCALL, 6);
+    RET(surface_lock(s, A32(3), A32(4), A32(5)), 6);
+}
+static void c_UnlockRect(void) {               /* (this, face, level) */
+    d3d9_surface *s = face_level(A32(1), A32(2));
+    if (!s) RET(D3DERR_INVALIDCALL, 3);
+    RET(surface_unlock(s), 3);
+}
+static void c_AddDirtyRect(void) {             /* (this, face, rect) */
+    d3d9_surface *s = face_level(A32(1), 0);
+    if (!s) RET(D3DERR_INVALIDCALL, 3);
+    int r[4];
+    rect_of(A32(2), s, r);
+    d3d9_surface_touched(s, r[0], r[1], r[2] - r[0], r[3] - r[1]);
+    RET(D3D_OK, 3);
+}
+
+/* A volume texture, and its levels (IDirect3DVolume9): depth slices of rows,
+ * locked as a box (D3DBOX: left, top, right, bottom, front, back). A write
+ * marks the whole level, which is sent again whole. */
+static void volume_desc_write(uint32_t p, const d3d9_surface *s) {             /* D3DVOLUME_DESC */
+    MEM32(p) = (uint32_t)s->fmt, MEM32(p + 4) = D3DRTYPE_VOLUME, MEM32(p + 8) = (uint32_t)s->usage, MEM32(p + 12) = (uint32_t)s->pool;
+    MEM32(p + 16) = (uint32_t)s->w, MEM32(p + 20) = (uint32_t)s->h, MEM32(p + 24) = (uint32_t)s->depth;
+}
+static uint32_t volume_lock(d3d9_surface *s, uint32_t out, uint32_t box, uint32_t flags) {      /* D3DLOCKED_BOX: row pitch, slice pitch, bits */
+    if (!out) return D3DERR_INVALIDCALL;
+    if (!d3d9_surface_bits(s)) return D3DERR_OUTOFVIDEOMEMORY;
+    uint32_t slice = (uint32_t)s->pitch * (uint32_t)s->h, at = s->bits;
+    if (box) at += MEM32(box + 16) * slice + MEM32(box + 4) * (uint32_t)s->pitch + MEM32(box) * (uint32_t)d3d9_fmt_bytes(s->fmt);
+    MEM32(out) = (uint32_t)s->pitch, MEM32(out + 4) = slice, MEM32(out + 8) = at;
+    s->locked = 1, s->lock_write = !(flags & D3DLOCK_READONLY);
+    return D3D_OK;
+}
+static uint32_t volume_unlock(d3d9_surface *s) {
+    if (!s->locked) return D3DERR_INVALIDCALL;
+    s->locked = 0;
+    if (s->lock_write) d3d9_surface_touched(s, 0, 0, s->w, s->h);
+    return D3D_OK;
+}
+static void vt_GetLevelDesc(void) {            /* (this, level, &desc) */
+    d3d9_texture *t = HOSTP(A32(0));
+    if (A32(1) >= (uint32_t)t->levels || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    volume_desc_write(A32(2), t->level[A32(1)]);
+    RET(D3D_OK, 3);
+}
+static void vt_GetVolumeLevel(void) {          /* (this, level, &volume) */
+    d3d9_texture *t = HOSTP(A32(0));
+    if (A32(1) >= (uint32_t)t->levels || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    MEM32(A32(2)) = t->level[A32(1)]->self;
+    COUNT(t->self)++;
+    RET(D3D_OK, 3);
+}
+static void vt_LockBox(void) {                 /* (this, level, &locked, box, flags) */
+    d3d9_texture *t = HOSTP(A32(0));
+    if (A32(1) >= (uint32_t)t->levels) RET(D3DERR_INVALIDCALL, 5);
+    RET(volume_lock(t->level[A32(1)], A32(2), A32(3), A32(4)), 5);
+}
+static void vt_UnlockBox(void) {               /* (this, level) */
+    d3d9_texture *t = HOSTP(A32(0));
+    if (A32(1) >= (uint32_t)t->levels) RET(D3DERR_INVALIDCALL, 2);
+    RET(volume_unlock(t->level[A32(1)]), 2);
+}
+static void vt_AddDirtyBox(void) {             /* (this, box) */
+    d3d9_surface *s = ((d3d9_texture *)HOSTP(A32(0)))->level[0];
+    d3d9_surface_touched(s, 0, 0, s->w, s->h);
+    RET(D3D_OK, 2);
+}
+static void vo_GetDesc(void) {                 /* (this, &desc) */
+    if (!A32(1)) RET(D3DERR_INVALIDCALL, 2);
+    volume_desc_write(A32(1), HOSTP(A32(0)));
+    RET(D3D_OK, 2);
+}
+static void vo_LockBox(void) { RET(volume_lock(HOSTP(A32(0)), A32(1), A32(2), A32(3)), 4); }   /* (this, &locked, box, flags) */
+static void vo_UnlockBox(void) { RET(volume_unlock(HOSTP(A32(0))), 1); }
 
 /* ---- vertex and index buffers ------------------------------------------------------ */
 static uint32_t buffer_new(int is_index, int size, int usage, int fmt_or_fvf, int pool) {
@@ -572,6 +690,7 @@ static uint32_t swap_setup(uint32_t pp) {
     if (MEM32(pp + 36) && MEM32(pp + 40)) d3d9.back_ds->fmt = (int)MEM32(pp + 40);
     state_defaults((int)MEM32(pp + 36));
     target_set(d3d9.back);
+    memset(d3d9.rt_more, 0, sizeof d3d9.rt_more);
     d3d9.ds = MEM32(pp + 36) ? d3d9.back_ds : NULL;
     fprintf(stderr, "[d3d9] back buffer %dx%d, %s, depth %s\n", w, h, MEM32(pp + 32) ? "windowed" : "full screen",
             MEM32(pp + 36) ? "yes" : "no");
@@ -615,6 +734,9 @@ static void caps_write(uint32_t p) {
     MEM32(p + 112) = fbits(1e10f);                                           /* the largest w */
     MEM32(p + 116) = MEM32(p + 120) = fbits(-32768.0f), MEM32(p + 124) = MEM32(p + 128) = fbits(32768.0f);
     MEM32(p + 176) = fbits(256.0f), MEM32(p + 208) = fbits(0.0f);
+    const gfx_caps *gc = d3d9_draw_caps();
+    MEM32(p + 240) = (uint32_t)(gc ? gc->max_targets : 4);                  /* NumSimultaneousRTs */
+    if (gc && !gc->write_mask_each) MEM32(p + 32) &= ~0x4000u;              /* D3DPMISCCAPS_INDEPENDENTWRITEMASKS */
 }
 static void dv_GetDeviceCaps(void) { if (!A32(1)) RET(D3DERR_INVALIDCALL, 2); caps_write(A32(1)); RET(D3D_OK, 2); }
 static void mode_write(uint32_t p, int w, int h) { MEM32(p) = (uint32_t)w, MEM32(p + 4) = (uint32_t)h, MEM32(p + 8) = 60, MEM32(p + 12) = D3DFMT_X8R8G8B8; }
@@ -653,6 +775,21 @@ static void dv_CreateTexture(void) {           /* (this, w, h, levels, usage, fo
     MEM32(A32(7)) = t;
     if (!t) { fprintf(stderr, "[d3d9] CreateTexture %ux%u format %u refused\n", A32(1), A32(2), A32(5)); RET(D3DERR_INVALIDCALL, 9); }
     RET(D3D_OK, 9);
+}
+static void dv_CreateCubeTexture(void) {       /* (this, edge, levels, usage, format, pool, &texture, shared) */
+    if (!A32(6)) RET(D3DERR_INVALIDCALL, 8);
+    uint32_t t = d3d9_texture_new_kind(D3D9_TEX_CUBE, (int)A32(1), (int)A32(1), 1, (int)A32(2), (int)A32(3), (int)A32(4), (int)A32(5));
+    MEM32(A32(6)) = t;
+    if (!t) { fprintf(stderr, "[d3d9] CreateCubeTexture %u format %u refused\n", A32(1), A32(4)); RET(D3DERR_INVALIDCALL, 8); }
+    if (A32(3) & D3DUSAGE_RENDERTARGET) once("cube textures drawn into (each face is drawn into alone; the cube reads as black)");
+    RET(D3D_OK, 8);
+}
+static void dv_CreateVolumeTexture(void) {     /* (this, w, h, depth, levels, usage, format, pool, &texture, shared) */
+    if (!A32(8)) RET(D3DERR_INVALIDCALL, 10);
+    uint32_t t = d3d9_texture_new_kind(D3D9_TEX_VOLUME, (int)A32(1), (int)A32(2), (int)A32(3), (int)A32(4), (int)A32(5), (int)A32(6), (int)A32(7));
+    MEM32(A32(8)) = t;
+    if (!t) { fprintf(stderr, "[d3d9] CreateVolumeTexture %ux%ux%u format %u refused\n", A32(1), A32(2), A32(3), A32(6)); RET(D3DERR_INVALIDCALL, 10); }
+    RET(D3D_OK, 10);
 }
 static void dv_CreateVertexBuffer(void) {      /* (this, bytes, usage, fvf, pool, &buffer, shared) */
     if (!A32(5)) RET(D3DERR_INVALIDCALL, 7);
@@ -719,11 +856,21 @@ static void dv_UpdateSurface(void) {           /* (this, from, its rect, to, its
 }
 static void dv_UpdateTexture(void) {           /* (this, from, to) */
     d3d9_texture *from = d3d9_texture_of(A32(1)), *to = d3d9_texture_of(A32(2));
-    if (!from || !to) RET(D3DERR_INVALIDCALL, 3);
-    for (int i = 0; i < from->levels && i < to->levels; i++) {
-        int fr[4] = { 0, 0, from->level[i]->w, from->level[i]->h }, tr[4] = { 0, 0, to->level[i]->w, to->level[i]->h };
-        copy_rect(from->level[i], fr, to->level[i], tr);
-    }
+    if (!from || !to || from->type != to->type) RET(D3DERR_INVALIDCALL, 3);
+    for (int f = 0; f < from->faces; f++)
+        for (int i = 0; i < from->levels && i < to->levels; i++) {
+            d3d9_surface *a = D3D9_LEVEL(from, f, i), *b = D3D9_LEVEL(to, f, i);
+            if (from->type == D3D9_TEX_VOLUME) {               /* a volume level as it is, slices and all */
+                size_t n = (size_t)a->pitch * (size_t)a->h * (size_t)a->depth;
+                if (a->bits && a->fmt == b->fmt && a->pitch == b->pitch && a->h == b->h && a->depth == b->depth && d3d9_surface_bits(b)) {
+                    memcpy(hle_ptr(b->bits), hle_ptr(a->bits), n);
+                    d3d9_surface_touched(b, 0, 0, b->w, b->h);
+                }
+                continue;
+            }
+            int fr[4] = { 0, 0, a->w, a->h }, tr[4] = { 0, 0, b->w, b->h };
+            copy_rect(a, fr, b, tr);
+        }
     RET(D3D_OK, 3);
 }
 static void dv_GetRenderTargetData(void) {     /* (this, target, to) */
@@ -753,16 +900,26 @@ static void dv_ColorFill(void) {               /* (this, surface, rect, colour) 
     free(px);
     RET(D3D_OK, 4);
 }
+/* Target 0 sets the viewport and scissor to itself; 1 to 3 (multiple render
+ * targets, written by a pixel shader's oC1 to oC3) may be none. */
 static void dv_SetRenderTarget(void) {         /* (this, number, surface) */
     d3d9_surface *s = d3d9_surface_of(A32(2));
-    if (A32(1) || !s) RET(D3DERR_INVALIDCALL, 3);
+    if (A32(1) > 3 || (!A32(1) && !s)) RET(D3DERR_INVALIDCALL, 3);
+    if (A32(1)) {
+        if (hle_d3d9_log) fprintf(stderr, "[d3d9] target %u: %s\n", A32(1), s ? "a texture" : "none");
+        d3d9.rt_more[A32(1) - 1] = s;
+        RET(D3D_OK, 3);
+    }
     if (hle_d3d9_log) fprintf(stderr, "[d3d9] target: %s, %dx%d\n", s == d3d9.back ? "the back buffer" : "a texture", s->w, s->h);
     target_set(s);
     RET(D3D_OK, 3);
 }
 static void dv_GetRenderTarget(void) {
-    if (A32(1) || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
-    MEM32(A32(2)) = d3d9.rt->self, surface_addref(d3d9.rt);
+    if (A32(1) > 3 || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
+    d3d9_surface *s = A32(1) ? d3d9.rt_more[A32(1) - 1] : d3d9.rt;
+    MEM32(A32(2)) = s ? s->self : 0;
+    if (!s) RET(0x88760866u, 3);                                         /* D3DERR_NOTFOUND */
+    surface_addref(s);
     RET(D3D_OK, 3);
 }
 static void dv_SetDepthStencilSurface(void) { d3d9.ds = d3d9_surface_of(A32(1)); RET(D3D_OK, 2); }
@@ -1063,8 +1220,9 @@ static void d3_CheckDeviceType(void) { RET(A32(1) || A32(2) != 1 ? D3DERR_NOTAVA
 static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapter format, usage, kind, format) */
     int fmt = (int)A32(6), ok = A32(2) == 1;
     if (A32(4) & D3DUSAGE_DEPTHSTENCIL) ok = ok && is_depth(fmt);
-    else if (A32(4) & D3DUSAGE_RENDERTARGET) ok = ok && (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8);
-    else ok = ok && A32(5) != 4 && A32(5) != 5 && d3d9_fmt_bytes(fmt);    /* no volume or cube textures */
+    else if (A32(4) & D3DUSAGE_RENDERTARGET)                               /* not into cubes or volumes */
+        ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE && (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8);
+    else ok = ok && d3d9_fmt_bytes(fmt);
     RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
 }
 static void d3_CheckDepthStencilMatch(void) { RET(A32(2) == 1 && is_depth((int)A32(5)) ? D3D_OK : D3DERR_NOTAVAILABLE, 6); }
@@ -1140,7 +1298,8 @@ static void make_vtables(void) {
         { "Reset", dv_Reset }, { "Present", dv_Present }, { "GetBackBuffer", dv_GetBackBuffer },
         { "GetRasterStatus", dv_GetRasterStatus }, { "SetDialogBoxMode", dv_SetDialogBoxMode },
         { "SetGammaRamp", dv_SetGammaRamp }, { "GetGammaRamp", dv_GetGammaRamp }, { "CreateTexture", dv_CreateTexture },
-        { "CreateVolumeTexture", NULL }, { "CreateCubeTexture", NULL }, { "CreateVertexBuffer", dv_CreateVertexBuffer },
+        { "CreateVolumeTexture", dv_CreateVolumeTexture }, { "CreateCubeTexture", dv_CreateCubeTexture },
+        { "CreateVertexBuffer", dv_CreateVertexBuffer },
         { "CreateIndexBuffer", dv_CreateIndexBuffer }, { "CreateRenderTarget", dv_CreateRenderTarget },
         { "CreateDepthStencilSurface", dv_CreateDepthStencilSurface }, { "UpdateSurface", dv_UpdateSurface },
         { "UpdateTexture", dv_UpdateTexture }, { "GetRenderTargetData", dv_GetRenderTargetData },
@@ -1185,6 +1344,23 @@ static void make_vtables(void) {
         { "GetSurfaceLevel", t_GetSurfaceLevel }, { "LockRect", t_LockRect }, { "UnlockRect", t_UnlockRect },
         { "AddDirtyRect", t_AddDirtyRect },
     };
+#define BASE_TEX \
+    RES_HEAD(t_Release, t_GetType), { "SetLOD", t_SetLOD }, { "GetLOD", t_GetLOD }, { "GetLevelCount", t_GetLevelCount }, \
+    { "SetAutoGenFilterType", t_SetAutoGenFilterType }, { "GetAutoGenFilterType", t_GetAutoGenFilterType }, \
+    { "GenerateMipSubLevels", t_GenerateMipSubLevels }
+    static const method cb[] = {
+        BASE_TEX, { "GetLevelDesc", t_GetLevelDesc }, { "GetCubeMapSurface", c_GetCubeMapSurface }, { "LockRect", c_LockRect },
+        { "UnlockRect", c_UnlockRect }, { "AddDirtyRect", c_AddDirtyRect },
+    };
+    static const method vx[] = {
+        BASE_TEX, { "GetLevelDesc", vt_GetLevelDesc }, { "GetVolumeLevel", vt_GetVolumeLevel }, { "LockBox", vt_LockBox },
+        { "UnlockBox", vt_UnlockBox }, { "AddDirtyBox", vt_AddDirtyBox },
+    };
+    static const method vo[] = {
+        { "QueryInterface", s_QueryInterface }, { "AddRef", s_AddRef }, { "Release", s_Release }, { "GetDevice", any_GetDevice },
+        { "SetPrivateData", NULL }, { "GetPrivateData", NULL }, { "FreePrivateData", NULL }, { "GetContainer", s_GetContainer },
+        { "GetDesc", vo_GetDesc }, { "LockBox", vo_LockBox }, { "UnlockBox", vo_UnlockBox },
+    };
     static const method sf[] = {
         { "QueryInterface", s_QueryInterface }, { "AddRef", s_AddRef }, { "Release", s_Release }, { "GetDevice", any_GetDevice },
         { "SetPrivateData", NULL }, { "GetPrivateData", NULL }, { "FreePrivateData", NULL }, { "SetPriority", any_SetPriority },
@@ -1201,6 +1377,7 @@ static void make_vtables(void) {
     g_vt_surf = VT("IDirect3DSurface9", sf), g_vt_vb = VT("IDirect3DVertexBuffer9", bf), g_vt_ib = VT("IDirect3DIndexBuffer9", bf);
     g_vt_vs = VT("IDirect3DVertexShader9", vs), g_vt_decl = VT("IDirect3DVertexDeclaration9", dc);
     g_vt_ps = VT("IDirect3DPixelShader9", vs);
+    g_vt_cube = VT("IDirect3DCubeTexture9", cb), g_vt_voltex = VT("IDirect3DVolumeTexture9", vx), g_vt_vol = VT("IDirect3DVolume9", vo);
     g_d3d = hle_com_new(g_vt_d3d, 16), g_dev = hle_com_new(g_vt_dev, 16);
 }
 

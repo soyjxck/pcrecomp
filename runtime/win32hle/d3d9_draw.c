@@ -73,9 +73,14 @@ int d3d9_draw_open(int w, int h, int headless) {
     return 0;
 }
 int d3d9_draw_max_texture(void) { return g_gfx ? g_caps.max_texture : 4096; }
+const gfx_caps *d3d9_draw_caps(void) { return g_gfx ? &g_caps : NULL; }
 
 /* ---- targets ---------------------------------------------------------------------- */
-static gfx_texture *hw_of(d3d9_surface *s) { return s->kind == D3D9_SURF_LEVEL ? &s->tex->hw : &s->hw; }
+/* A 2D texture's level 0 is drawn into as the texture itself; a cube's face
+ * drawn into is a target of its own (and the cube is not sampled from it). */
+static gfx_texture *hw_of(d3d9_surface *s) {
+    return s->kind == D3D9_SURF_LEVEL && s->tex->type == D3D9_TEX_2D ? &s->tex->hw : &s->hw;
+}
 static int drawn_into(d3d9_surface *s) { return *hw_of(s) != 0; }
 /* The backend's texture behind a surface that is drawn into, made on first
  * use (opaque black). */
@@ -97,7 +102,7 @@ static gfx_texture depth_of(d3d9_surface *s) {
     return s->hw;
 }
 void d3d9_draw_forget_surface(d3d9_surface *s) {
-    if (s->kind != D3D9_SURF_LEVEL && s->hw) {
+    if (hw_of(s) == &s->hw && s->hw) {
         if (g_gfx) g_gfx->texture_destroy(s->hw);
         s->hw = 0;
     }
@@ -276,7 +281,7 @@ static d3d9_picture *picture_make(const d3d9_surface *s, uint64_t hash, int four
         gfx_texture_desc d = { s->w, s->h, 1, four ? GFX_FMT_RGBA4 : GFX_FMT_RGBA8, GFX_USE_SAMPLED };
         p->hw = g_gfx->texture_create(&d);
     }
-    g_gfx->texture_upload(p->hw, 0, 0, 0, s->w, s->h, px, s->w * (four ? 2 : 4));
+    g_gfx->texture_upload(p->hw, 0, 0, 0, 0, s->w, s->h, px, s->w * (four ? 2 : 4));
     memcpy(p->bits, hle_ptr(s->bits), n);
     p->hash = hash, p->w = s->w, p->h = s->h, p->fmt = s->fmt, p->pitch = s->pitch, p->four = four;
     return p;
@@ -316,18 +321,41 @@ static gfx_texture sampled_texture(d3d9_texture *t) {   /* timed when there is s
     hle_perf.texture_ns += hle_now_ns() - t0, hle_perf.textures++;
     return h;
 }
+/* A cube's faces or a volume's levels: those written since, whole (a
+ * volume's a slice at a time). */
+static gfx_texture faces_ready(d3d9_texture *t, int fresh) {
+    int four = t->hw_four, bpp = four ? 2 : 4;
+    for (int f = 0; f < t->faces; f++)
+        for (int i = 0; i < t->levels; i++) {
+            d3d9_surface *s = D3D9_LEVEL(t, f, i);
+            if (!fresh && !s->dirty) continue;
+            s->dirty = 0;
+            uint8_t *px = s->bits ? scratch((size_t)s->w * (size_t)s->h * (size_t)bpp) : NULL;
+            if (!px) continue;                 /* never written: as the backend made it */
+            for (int z = 0; z < s->depth; z++) {
+                d3d9_surface slice = *s;
+                slice.bits = s->bits + (uint32_t)z * (uint32_t)s->pitch * (uint32_t)s->h;
+                level_rows(&slice, four, 0, 0, s->w, s->h, px);
+                g_gfx->texture_upload(t->hw, i, t->type == D3D9_TEX_CUBE ? f : z, 0, 0, s->w, s->h, px, s->w * bpp);
+            }
+        }
+    t->dirty = 0;
+    return t->hw;
+}
 static gfx_texture texture_ready(d3d9_texture *t) {
-    if (t->usage & D3DUSAGE_RENDERTARGET) return target_of(t->level[0]);
+    if (t->usage & D3DUSAGE_RENDERTARGET) return t->type == D3D9_TEX_2D ? target_of(t->level[0]) : 0;
     int fresh = !t->hw;
     if (fresh) {
         /* Made once, at the size and format it keeps, and filled again in
          * place: only what was written since. */
         int four = (hle_d3d9_upload & 1) && g_caps.rgba4 && four_bits(t->fmt);
-        gfx_texture_desc d = { t->w, t->h, t->levels, four ? GFX_FMT_RGBA4 : GFX_FMT_RGBA8, GFX_USE_SAMPLED };
+        gfx_texture_desc d = { t->w, t->h, t->levels, four ? GFX_FMT_RGBA4 : GFX_FMT_RGBA8, GFX_USE_SAMPLED,
+                               t->type == D3D9_TEX_CUBE ? GFX_TEX_CUBE : t->type == D3D9_TEX_VOLUME ? GFX_TEX_3D : GFX_TEX_2D, t->depth };
         if (!(t->hw = g_gfx->texture_create(&d))) return 0;
         t->hw_four = four;
     }
     if (!fresh && !t->dirty) return drawn_name(t);
+    if (t->type != D3D9_TEX_2D) return faces_ready(t, fresh);
     d3d9_surface *s0 = t->level[0];
     const int *r0 = s0->dirty_rect;
     int whole0 = s0->dirty && r0[0] == 0 && r0[1] == 0 && r0[2] == s0->w && r0[3] == s0->h;
@@ -360,13 +388,13 @@ static gfx_texture texture_ready(d3d9_texture *t) {
         int w = whole ? s->w : s->dirty_rect[2] - x, h = whole ? s->h : s->dirty_rect[3] - y;
         uint8_t *px = NULL;
         if (s->bits && (px = scratch((size_t)w * (size_t)h * (four ? 2 : 4))) != NULL) level_rows(s, four, x, y, w, h, px);
-        g_gfx->texture_upload(t->hw, i, x, y, w, h, px, w * (four ? 2 : 4));
+        g_gfx->texture_upload(t->hw, i, 0, x, y, w, h, px, w * (four ? 2 : 4));
         s->dirty = 0;
     }
     t->dirty = 0;
     return t->hw;
 }
-/* Sampler state 0, as the backend takes it. */
+/* A stage's sampler state, as the backend takes it. */
 static gfx_sampler sampler_now(int stage) {
     const uint32_t *ss = d3d9.ss[stage];
     gfx_sampler s;
@@ -376,6 +404,7 @@ static gfx_sampler sampler_now(int stage) {
     static const uint8_t wrap[] = { GFX_WRAP_REPEAT, GFX_WRAP_REPEAT, GFX_WRAP_MIRROR, GFX_WRAP_CLAMP, GFX_WRAP_BORDER, GFX_WRAP_CLAMP };
     s.u = wrap[ss[D3DSAMP_ADDRESSU] < 6 ? ss[D3DSAMP_ADDRESSU] : 0];
     s.v = wrap[ss[D3DSAMP_ADDRESSV] < 6 ? ss[D3DSAMP_ADDRESSV] : 0];
+    s.w = wrap[ss[D3DSAMP_ADDRESSW] < 6 ? ss[D3DSAMP_ADDRESSW] : 0];
     s.aniso = (uint8_t)(ss[D3DSAMP_MINFILTER] == D3DTEXF_ANISOTROPIC && ss[D3DSAMP_MAXANISOTROPY] > 1
                         ? (ss[D3DSAMP_MAXANISOTROPY] > 16 ? 16 : ss[D3DSAMP_MAXANISOTROPY]) : 1);
     return s;
@@ -400,7 +429,7 @@ void d3d9_draw_upload(d3d9_surface *s, int x, int y, int w, int h, const uint8_t
     memcpy(px, bgra, (size_t)w * (size_t)h * 4);
     swap_rb(px, (size_t)w * (size_t)h);
     if (!d3d9_fmt_alpha(s->fmt)) for (size_t i = 0; i < (size_t)w * (size_t)h; i++) px[4 * i + 3] = 255;
-    g_gfx->texture_upload(target_of(s), 0, x, y, w, h, px, w * 4);
+    g_gfx->texture_upload(target_of(s), 0, 0, x, y, w, h, px, w * 4);
 }
 void d3d9_draw_blit(d3d9_surface *from, const int *fr, d3d9_surface *to, const int *tr, int linear) {
     if (!g_gfx) return;
@@ -434,10 +463,34 @@ static uint8_t blend_of(uint32_t b, int dest) {
     return dest ? GFX_BLEND_ZERO : GFX_BLEND_ONE;
 }
 static uint8_t blendop_of(uint32_t op) { return op >= 1 && op <= 5 ? (uint8_t)(op - 1) : GFX_BLENDOP_ADD; }
+/* D3DSTENCILOP (KEEP = 1) and D3DCMPFUNC (NEVER = 1): the interface's orders, one lower. */
+static gfx_stencil_face stencil_face(uint32_t fail, uint32_t zfail, uint32_t pass, uint32_t func) {
+    gfx_stencil_face f;
+    f.fail = (uint8_t)(fail >= 1 && fail <= 8 ? fail - 1 : GFX_STENCIL_KEEP);
+    f.zfail = (uint8_t)(zfail >= 1 && zfail <= 8 ? zfail - 1 : GFX_STENCIL_KEEP);
+    f.pass = (uint8_t)(pass >= 1 && pass <= 8 ? pass - 1 : GFX_STENCIL_KEEP);
+    f.func = (uint8_t)(func >= 1 && func <= 8 ? func - 1 : GFX_CMP_ALWAYS);
+    return f;
+}
 
-/* The targets, viewport and scissor: dynamic in every backend. */
-static void dynamic_state(void) {
-    g_gfx->set_targets(target_of(d3d9.rt), depth_of(d3d9.ds));
+/* The colour targets a draw writes: target 0, then 1 to 3 up to the last
+ * one set (a gap, or one not the size of the first, is none). */
+static int targets_now(gfx_texture *c) {
+    int n = 1, most = g_caps.max_targets > 1 ? g_caps.max_targets : 1;
+    memset(c, 0, GFX_MAX_TARGETS * sizeof *c);
+    c[0] = target_of(d3d9.rt);
+    for (int i = 0; i < 3 && i + 1 < most; i++) {
+        d3d9_surface *s = d3d9.rt_more[i];
+        if (!s) continue;
+        if (s->w == d3d9.rt->w && s->h == d3d9.rt->h) c[i + 1] = target_of(s);
+        n = i + 2;
+    }
+    return n;
+}
+/* The targets, viewport, scissor and stencil reference: dynamic in every backend. */
+static void dynamic_state(const gfx_texture *c, int n) {
+    g_gfx->set_targets(c, n, depth_of(d3d9.ds));
+    g_gfx->set_stencil_ref(d3d9.rs[D3DRS_STENCILREF] & 255);
     g_gfx->set_viewport((int)d3d9.vp.x, (int)d3d9.vp.y, (int)d3d9.vp.w, (int)d3d9.vp.h, d3d9.vp.minz, d3d9.vp.maxz);
     g_gfx->set_scissor(d3d9.rs[D3DRS_SCISSORTESTENABLE] != 0, d3d9.scissor[0], d3d9.scissor[1],
                        d3d9.scissor[2] - d3d9.scissor[0], d3d9.scissor[3] - d3d9.scissor[1]);
@@ -446,7 +499,6 @@ static void dynamic_state(void) {
         color_of(d3d9.rs[D3DRS_BLENDFACTOR], f);
         g_gfx->set_blend_color(f);
     }
-    if (d3d9.rs[D3DRS_STENCILENABLE]) { static int said; if (!said++) fprintf(stderr, "[d3d9] not done: the stencil buffer\n"); }
 }
 
 void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil) {
@@ -456,7 +508,9 @@ void d3d9_draw_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil) 
     float f[4];
     color_of(color, f);
     if (!d3d9_fmt_alpha(d3d9.rt->fmt)) f[3] = 1.0f;
-    g_gfx->set_targets(target_of(d3d9.rt), depth_of(d3d9.ds));
+    gfx_texture c[GFX_MAX_TARGETS];
+    int n = targets_now(c);
+    g_gfx->set_targets(c, n, depth_of(d3d9.ds));              /* every target is cleared, as Direct3D 9 does */
     unsigned fl = (flags & D3DCLEAR_TARGET ? GFX_CLEAR_COLOR : 0) | (flags & D3DCLEAR_ZBUFFER ? GFX_CLEAR_DEPTH : 0) |
                   (flags & D3DCLEAR_STENCIL ? GFX_CLEAR_STENCIL : 0);
     g_gfx->clear(fl, f, z, stencil, (int)d3d9.vp.x, (int)d3d9.vp.y, (int)d3d9.vp.w, (int)d3d9.vp.h);   /* Direct3D clears the viewport */
@@ -476,6 +530,7 @@ typedef struct {
     uint8_t fog, fog_by;
     uint8_t cop, ca1, ca2, aop, aa1, aa2, sample;      /* texture stage 0, settled */
     uint8_t atest, spec_add;
+    uint8_t targets;                                   /* colour targets a pixel shader writes (oC0 to oC3) */
     int32_t vs, decl, ps;                              /* the shaders' numbers (0: fixed function) */
     uint32_t colors;                                   /* shader inputs that are D3DCOLOR, a bit each */
 } prog_key;
@@ -646,7 +701,7 @@ static void fragment_head(sbuf *b, int npc, uint32_t set) {
         sb(b, "#version 450\nlayout(set = 0, binding = 1, std140) uniform PC { vec4 u_pc[%d]; };\nlayout(location = 0) out vec4 o_color;\n", npc);
     else
         sb(b, "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler3D;\nprecision highp samplerCube;\n"
-              "uniform vec4 u_pc[%d];\nout vec4 o_color;\n", npc);
+              "uniform vec4 u_pc[%d];\nlayout(location = 0) out vec4 o_color;\n", npc);
     varyings(b, set, 0);
 }
 static void sampler_decl(sbuf *b, int slot, int type) {
@@ -703,6 +758,7 @@ static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t
     p->pc_fog = n, p->pc_aref = n + 1;
     sbuf b = { 0 };
     fragment_head(&b, p->npc, set);
+    for (int i = 1; i < k->targets; i++) sb(&b, "layout(location = %d) out vec4 o_color%d;\n", i, i);
     for (int s = 0; s < 8; s++) if (in->sampler[s]) sampler_decl(&b, s, in->sampler[s]), sb(&b, "#define s%d u_t%d\n", s, s);
     sb(&b, "#define c u_pc\n#define u_fogcolor u_pc[%d]\n#define u_aref u_pc[%d].x\n", p->pc_fog, p->pc_aref);
     int_bool_macros(&b, "u_pc", p->pc_ci, p->pc_cb);
@@ -724,6 +780,7 @@ static char *fragment_shader(const prog_key *k, const d3d9_vshader *ps, uint32_t
         else sb(&b, "  v%d = %s;\n", i, vary_name(s, nb, sizeof nb));
     }
     sb(&b, "%s  vec4 cur = oC0;\n", ps->glsl);
+    for (int i = 1; i < k->targets; i++) sb(&b, "  o_color%d = oC%d;\n", i, i);
     if (in->outputs & 0x10u) sb(&b, "  gl_FragDepth = oDepth;\n");
     fragment_end(&b, k, k->fog && in->major < 3);
     return b.s;
@@ -1111,8 +1168,10 @@ static void draw_one(const d3d9_draw *d) {
     memset(&k, 0, sizeof k);
     const elem *e_pos = lay->pos, *e_post = lay->post, *e_d0 = lay->d0, *e_d1 = lay->d1, *e_n = lay->n;
     d3d9_texture *tex = d3d9.tex[0];
-    if (ps) k.ps = ps->id;
-    else settle_stage(&k, tex != NULL);         /* a pixel shader takes the texture stages' place */
+    gfx_texture targets[GFX_MAX_TARGETS];
+    int nt = targets_now(targets);
+    if (ps) k.ps = ps->id, k.targets = (uint8_t)nt;
+    else settle_stage(&k, tex && tex->type == D3D9_TEX_2D);   /* a pixel shader takes the texture stages' place */
     int perspective = d3d9.proj[3] != 0.0f || d3d9.proj[7] != 0.0f || d3d9.proj[11] != 0.0f || d3d9.proj[15] != 1.0f;
     if (rs[D3DRS_FOGENABLE]) {
         uint32_t table = rs[D3DRS_FOGTABLEMODE], vertex = rs[D3DRS_FOGVERTEXMODE];
@@ -1148,7 +1207,9 @@ static void draw_one(const d3d9_draw *d) {
     DOING("filling a texture");
     gfx_texture hwtex = k.sample ? sampled_texture(tex) : 0;
     gfx_texture pstex[8] = { 0 };                 /* a pixel shader's samplers' textures */
-    if (ps) for (int s = 0; s < 8; s++) if (ps->info.sampler[s] && d3d9.tex[s]) pstex[s] = sampled_texture(d3d9.tex[s]);
+    /* each sampler's texture, if it is of the kind the shader declares (D3D9_SM_TEX_2D, _CUBE, _VOLUME in D3D9_TEX_* order) */
+    if (ps) for (int s = 0; s < 8; s++)
+        if (ps->info.sampler[s] && d3d9.tex[s] && ps->info.sampler[s] - D3D9_SM_TEX_2D == d3d9.tex[s]->type) pstex[s] = sampled_texture(d3d9.tex[s]);
     PHASE(0);
 
     /* the pipeline: programs, the vertex layout, the fixed state */
@@ -1180,13 +1241,28 @@ static void draw_one(const d3d9_draw *d) {
         pd.dst_a = separate ? blend_of(rs[D3DRS_DESTBLENDALPHA], 1) : pd.dst;
         pd.op = blendop_of(rs[D3DRS_BLENDOP]), pd.op_a = separate ? blendop_of(rs[D3DRS_BLENDOPALPHA]) : pd.op;
     }
-    uint32_t cw = rs[D3DRS_COLORWRITEENABLE];
-    pd.write_mask = (uint8_t)((cw & 7) | ((cw & 8) && d3d9_fmt_alpha(d3d9.rt->fmt) ? 8 : 0));
-    pd.color_fmt = GFX_FMT_RGBA8;
+    static const int cwrs[GFX_MAX_TARGETS] = { D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3 };
+    pd.ntargets = (uint8_t)nt;
+    for (int i = 0; i < nt; i++) {             /* alpha is not written where the format keeps none */
+        d3d9_surface *s = i ? d3d9.rt_more[i - 1] : d3d9.rt;
+        uint32_t cw = rs[cwrs[i]];
+        pd.write_mask[i] = (uint8_t)((cw & 7) | ((cw & 8) && s && d3d9_fmt_alpha(s->fmt) ? 8 : 0));
+        pd.color_fmt[i] = GFX_FMT_RGBA8;
+    }
     pd.depth_fmt = (uint8_t)(!d3d9.ds ? GFX_FMT_NONE : d3d9.ds->fmt == D3DFMT_D16 || d3d9.ds->fmt == D3DFMT_D16_LOCKABLE ? GFX_FMT_D16 : GFX_FMT_D24S8);
+    if (rs[D3DRS_STENCILENABLE] && pd.depth_fmt == GFX_FMT_D24S8) {
+        /* Clockwise faces take the stencil states; with two-sided stencil the
+         * counter-clockwise ones take the CCW_ states, else the same. */
+        pd.stencil = 1;
+        pd.front = stencil_face(rs[D3DRS_STENCILFAIL], rs[D3DRS_STENCILZFAIL], rs[D3DRS_STENCILPASS], rs[D3DRS_STENCILFUNC]);
+        pd.back = rs[D3DRS_TWOSIDEDSTENCILMODE]
+                  ? stencil_face(rs[D3DRS_CCW_STENCILFAIL], rs[D3DRS_CCW_STENCILZFAIL], rs[D3DRS_CCW_STENCILPASS], rs[D3DRS_CCW_STENCILFUNC])
+                  : pd.front;
+        pd.stencil_read = (uint8_t)rs[D3DRS_STENCILMASK], pd.stencil_write = (uint8_t)rs[D3DRS_STENCILWRITEMASK];
+    }
     gfx_pipeline pl = pipeline_for(&pd);
     if (!pl) return;
-    dynamic_state();
+    dynamic_state(targets, nt);
     g_gfx->set_pipeline(pl);
     if (ps) {
         for (int s = 0; s < 8; s++) {
@@ -1384,12 +1460,12 @@ int hle_d3d9_show_picture(const uint8_t *rgba, int w, int h) {
         pic = g_gfx->texture_create(&d), pw = w, ph = h;
         if (!pic) return -1;
     }
-    g_gfx->texture_upload(pic, 0, 0, 0, w, h, rgba, w * 4);
+    g_gfx->texture_upload(pic, 0, 0, 0, 0, w, h, rgba, w * 4);
     int dw = d3d9.w, dh = d3d9.w * h / w;                     /* as large as fits the back buffer */
     if (dh > d3d9.h) dh = d3d9.h, dw = d3d9.h * w / h;
     gfx_texture back = target_of(d3d9.back);
     static const float black[4] = { 0, 0, 0, 1 };
-    g_gfx->set_targets(back, 0);
+    g_gfx->set_targets(&back, 1, 0);
     g_gfx->clear(GFX_CLEAR_COLOR, black, 1.0f, 0, 0, 0, d3d9.w, d3d9.h);
     int fr[4] = { 0, 0, w, h }, tr[4] = { (d3d9.w - dw) / 2, (d3d9.h - dh) / 2, (d3d9.w - dw) / 2 + dw, (d3d9.h - dh) / 2 + dh };
     g_gfx->blit(pic, fr, back, tr, 1);

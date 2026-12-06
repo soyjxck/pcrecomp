@@ -31,20 +31,28 @@ for want of room. Static buffers and textures are filled by copies on the
 GPU's timeline; image layouts are tracked per texture; what is destroyed is
 freed when its frame has finished. A read-back submits and waits, as Direct3D
 9's own did. Present is a scaled copy into the swapchain image (letterboxed).
+Every texture slot a program declares gets a picture of its kind (a black 2D,
+cube or volume texture when the draw gives it nothing, another kind, or a
+target being drawn into): the backend reads the kinds from the shader's
+`sampler2D` / `samplerCube` / `sampler3D u_tN` declarations. A write mask per
+target where the device has `independentBlend`.
 
 ## The model
 
 The split follows Dolphin's VideoCommon and ps3recomp's draw engine: by what
 things are for, not a wrapper over one API's calls.
 
-- **Textures**: sampled pictures, render targets, depth buffers. Pictures are
-  stored top row first.
+- **Textures**: sampled pictures (2D, cube, 3D), render targets, depth
+  buffers. Pictures are stored top row first; an upload names the level and
+  the layer (a cube's face, a 3D texture's slice).
 - **Buffers**: static vertex and index buffers, and a **stream** for what a
   draw brings with it (`stream()` copies into a ring and says where).
 - **Shaders** and **pipelines**: a pipeline is the shaders, the vertex layout
-  and the state a pipeline API bakes in (cull, depth, blend, write mask, the
-  target formats). Its description is compared as bytes.
-- **Dynamic state**: targets, viewport, scissor, blend colour.
+  and the state a pipeline API bakes in (cull, depth, stencil, blend, a write
+  mask per target, the formats of up to four colour targets and the depth
+  target). Its description is compared as bytes.
+- **Dynamic state**: targets (up to four colour targets and a depth target),
+  viewport, scissor, blend colour, stencil reference.
 - **Constants**: one block of vec4s per stage, each with a version; a backend
   sends a program a block it does not already have.
 - **Textures and samplers** per slot, **draws**, **clears**, **blits** (a
@@ -67,7 +75,12 @@ backend whose context belongs to a thread (GL) hands it over itself
 - In a shader: vertex constants are `u_vc[]`, pixel constants `u_pc[]`,
   textures `u_t0` .. `u_t7` (Vulkan: set 0, bindings 0, 1 and 2..9).
 - Culling is named as the guest's screen shows the winding (`GFX_CULL_CW`),
-  comparisons and blend factors in Direct3D's order.
+  and so is stencil's front face (the guest's clockwise); comparisons, blend
+  factors and stencil operations are in Direct3D's order.
+- A pixel shader writes target N through its output of location N.
+- `caps.max_targets` says how many targets a draw may write (four in both
+  backends), `caps.write_mask_each` whether each keeps its own write mask
+  (OpenGL ES 3.0 has one for all).
 
 ## What a front end does with it
 
@@ -75,10 +88,12 @@ The Direct3D 9 one, per draw: the fixed-function program for the state (or
 the vertex shader's translation between the same head and tail), the vertex
 layout, a pipeline from those and the render states (cached by description),
 the dynamic state, the two constant blocks (made again only when what they are
-made from changed), the texture (refilled from guest memory when dirty; a page
-refilled whole with a picture sent before is drawn with that picture), the
-vertices (streamed when the guest rewrites them, else the backend's copy), the
-draw.
+made from changed), the textures (refilled from guest memory when dirty; a page
+refilled whole with a picture sent before is drawn with that picture; a cube's
+faces and a volume's slices sent whole), the vertices (streamed when the guest
+rewrites them, else the backend's copy), the draw. A pixel shader's sampler
+whose texture is of another kind than it declares reads black, as does a cube
+texture drawn into (each face is then a target of its own).
 
 ## Backends to come
 
@@ -88,7 +103,7 @@ draw.
 | Direct3D 12 | Windows | HLSL, from the SPIR-V by SPIRV-Cross, compiled by DXC |
 | Metal | macOS, iOS | MSL, from the SPIR-V by SPIRV-Cross |
 
-Direct3D 10/11 front ends add to the interface what they need (more targets,
+Direct3D 10/11 front ends add to the interface what they need (eight targets,
 texture views and arrays, compute and writable buffers, geometry and
 tessellation stages, stream output, queries, instanced and indirect draws); a
 backend that cannot do one says so in its caps. Metal has neither geometry
