@@ -7,6 +7,7 @@ PUSH32/POP32 macros, MEM* memory access, pattern-matched condition
 generation from flag-setters to flag-consumers.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 try:                                    # as tools.lift.lift32 (difftest) or from tools/lift
@@ -152,6 +153,9 @@ SETCC_MAP = {f'set{k[1:]}': v for k, v in COND_MAP.items()}
 
 # CMOVcc follows same pattern
 CMOVCC_MAP = {f'cmov{k[1:]}': v for k, v in COND_MAP.items()}
+# The x87 conditional moves and the jcc whose condition each one takes.
+FCMOV_JCC = {'fcmovb': 'jb', 'fcmovnb': 'jae', 'fcmove': 'je', 'fcmovne': 'jne',
+             'fcmovbe': 'jbe', 'fcmovnbe': 'ja', 'fcmovu': 'jp', 'fcmovnu': 'jnp'}
 
 
 _SEG_REGS = (X86_REG_CS, X86_REG_DS, X86_REG_ES, X86_REG_FS, X86_REG_GS, X86_REG_SS)
@@ -254,6 +258,10 @@ def _is_far_indirect(insn) -> bool:
     return i + 1 < len(b) and b[i] == 0xFF and ((b[i + 1] >> 3) & 7) in (3, 5)
 
 
+# LIFT32_W9X=1: Windows 9x system code (kernel32): a flat `retf` is a far jump
+# (see 'retf') and es is a real selector (it writes the LDT through an alias).
+W9X = __import__('os').environ.get('LIFT32_W9X') == '1'
+
 # Lifted only with Lifter(dos=True); see Lifter._lift_dos.
 DOS_OPS = {'int', 'iretd', 'in', 'out', 'insb', 'insw', 'insd', 'outsb', 'outsw', 'outsd',
            'cli', 'sti', 'hlt'}
@@ -267,7 +275,8 @@ class Lifter:
     def __init__(self, iat_map: dict = None, func_names: dict = None,
                  lifted: set = None, precise_sbb: bool = False,
                  patch_sites: set = None, precise_carry: bool = False,
-                 reloc=None, dos: bool = False, call_pop: set = None):
+                 reloc=None, dos: bool = False, call_pop: set = None,
+                 computed_ret: bool = False):
         """
         iat_map: VA -> (dll, func_name) for import resolution
         func_names: VA -> name for known function names
@@ -299,15 +308,45 @@ class Lifter:
         # A DOS-extender program (LE, see tools/le/): int, port I/O, cli/sti,
         # hlt and iretd call into the host instead of being dropped.
         self.dos = dos
+        # `ret` to an address the code pushed itself is a jump, not a return.
+        # Hand-written asm dispatches that way (Messiah's movie decoder:
+        # `push loop; push [h2]; jmp [h1]`, and each handler's `ret` goes to
+        # the next). Off by default: it costs a compare on every ret, and it
+        # needs RECOMP_RETADDR to be a value no such push makes. DOS mode
+        # always has it.
+        self.computed_ret = computed_ret
+        # LIFT32_W9X: `push <function>; ...; jmp <function>` is a call whose
+        # return is the pushed function (user32's window-proc relay BFF53955:
+        # push BFF53981; push proc; jmp BFF58150, an import jump). The jump
+        # comes back as a C return, so the pushed function runs next.
+        self._push_ret = None
+        self._push_jmp = False     # the last stack op was a push (see lift_instruction)
+        self._branch_targets = None   # generate.py: this body's branch targets
+        self._body_addrs = None       # generate.py: this body's instruction addresses
         # Call targets whose first instruction is `pop r32` (see the call case).
         self.call_pop = call_pop or set()
         self._patched_imm = None
         self._patched_disp = None   # (placeholder, expr) for a patched disp32
         self._labels = None        # block starts of the function being lifted
+        self._seg_fn = False       # LIFT32_W9X: this function reloads ds/es
+        self._ss_fn = False        # LIFT32_W9X: this function reloads ss
         self._jump_targets = None  # arms its switch tables dispatch to
         self._flag_state = None  # (setter_mnemonic, operands_str)
         self._flag_seq = 0       # bumped whenever the flags are written
         self._fp_depth = 0  # FPU stack depth tracking
+        # generate.py LIFT32_ABI: callee VA -> the callee-saved registers it
+        # keeps (1 ebx, 2 esi, 4 edi, 8 ebp); a direct call to one does not
+        # reload those (RECOMP_CALL_K).
+        self.abi_keep = {}
+
+    def _branch_to(self, target: int) -> str:
+        """The statement for a taken branch to `target`: a goto when the target
+        is a block of this function, else dispatch and return -- the rule jmp
+        and jcc follow, so a branch that leaves the function never becomes a
+        goto to a label that does not exist."""
+        if self._labels is not None and target not in self._labels:
+            return f"{{ RECOMP_ITAIL(0x{target:08X}u); return; }}"
+        return f"goto L_{target:08X};"
 
     def _mm_read(self, op) -> str:
         """Read an operand as a 64-bit MMX value."""
@@ -377,7 +416,13 @@ class Lifter:
             # Segment registers and FPU ST(i) - use as comment
             if X86_REG_ST0 <= r <= X86_REG_ST0 + 7:
                 return f"_st[{r - X86_REG_ST0}] = {value}"
-            if self.dos and r in DOS_SEG_IDX:
+            if W9X and r == X86_REG_SS:
+                return f"recomp_set_seg(2, {value})"
+            if self.dos and r == X86_REG_DS:
+                return f"recomp_set_seg(3, {value})"
+            if (self.dos and r in DOS_SEG_IDX) or (W9X and r in (X86_REG_ES, X86_REG_DS, X86_REG_FS, X86_REG_GS)):
+                if W9X and r == X86_REG_DS:
+                    return f"recomp_set_seg(3, {value})"
                 return f"recomp_set_seg({DOS_SEG_IDX[r]}, {value})"
             # Segment registers - no-op in flat mode
             if r in (11, 17, 28, 29, 30, 49):
@@ -387,7 +432,7 @@ class Lifter:
             return self._fmt_mem_write(op.mem, op.size, value)
         return f"??? = {value}"
 
-    def _fmt_mem_addr(self, mem) -> str:
+    def _fmt_mem_addr(self, mem, lea=False) -> str:
         """Format the effective address calculation for a memory operand."""
         parts = []
         if mem.base != 0:
@@ -411,6 +456,14 @@ class Lifter:
         if not parts:
             parts.append("0")
         addr = ' + '.join(parts)
+        # 67h in 32-bit code: a 16-bit address ([bx], [bp+si]...) wraps at 64K
+        # and ignores the registers' upper halves (kernel32's ThunkConnect16
+        # helper reads `gs:[bx]` after `lgs bx`, with ebx's high word set).
+        # ponytail: a bare 67h [disp16] (no register) is not caught.
+        if mem.base in REG_NAMES_16 or mem.index in REG_NAMES_16:
+            addr = f"(uint16_t)({addr})"
+        if lea:   # lea is the offset alone: no segment base (kernel32's `lea esi, ds:[esi+9]` on a 16-bit ds)
+            return addr
         # Segment override: fs/gs are thread-relative (TIB/TEB) and must NOT be
         # treated as flat. Route them through a runtime base so e.g. `fs:[0]`
         # (the SEH chain head) reads the simulated TIB instead of VA 0.
@@ -424,8 +477,17 @@ class Lifter:
         # the PSP and environment through it. ds/ss/cs stay flat (base 0).
         # ponytail: explicit es: overrides only; stos/movs still write flat
         # through edi, which holds while the program keeps es == ds for them.
-        if seg == X86_REG_ES and self.dos:
+        # A function that loads ss (Win9x QT_Thunk: the 16-bit stack is an
+        # alias of the 32-bit one, sp = esp - base) addresses esp/ebp through
+        # SS_BASE, 0 again once ss is flat.
+        if self._ss_fn and seg in (0, X86_REG_SS) and mem.base in (X86_REG_ESP, X86_REG_EBP):
+            return f"SS_BASE + ({addr})"
+        if self._seg_fn and seg in (0, X86_REG_DS) and mem.base not in (X86_REG_ESP, X86_REG_EBP):
+            return f"DS_BASE + ({addr})"
+        if seg == X86_REG_ES and (self.dos or W9X):
             return f"ES_BASE + ({addr})"
+        if seg == X86_REG_CS and self.dos:
+            return f"CS_BASE + ({addr})"
         return addr
 
     def _fmt_mem_read(self, mem, size: int) -> str:
@@ -456,7 +518,7 @@ class Lifter:
 
     def _fmt_lea(self, mem) -> str:
         """Format LEA (just the address calculation, no memory access)."""
-        return self._fmt_mem_addr(mem)
+        return self._fmt_mem_addr(mem, lea=True)
 
     @staticmethod
     def _string_cmp_base(insn, m):
@@ -747,8 +809,32 @@ class Lifter:
     def lift_instruction(self, insn) -> list:
         """Lift one instruction, recording the runtime flag kind if it wrote flags."""
         seq0 = self._flag_seq
+        stops = self._branch_targets if self._branch_targets is not None else self._labels
+        if stops is None or insn.address in stops:
+            self._push_jmp = False   # a ret others branch to returns for them
         self._insn_flag_width = 32    # only this instruction's _flag_capture narrows it
         lines = self._lift_instruction(insn)
+        self._prev_bytes = bytes(insn.bytes)
+        m, ops = insn.mnemonic, insn.operands
+        # `push x; [mov r, y]; ret` is a jump to x (ole32's delay-load failure
+        # path 7F44C4E7: `push [eax+8]; mov eax, 8; ret` into a `ret 18h` stub
+        # that pops the caller's arguments). Lifted as a return, the stub never
+        # ran and the caller's stack came back 1Ch short.
+        self._push_jmp = m == 'push' or (self._push_jmp and m in ('mov', 'movzx') and not (
+            ops and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_ESP, X86_REG_SP, X86_REG_EBP)))
+        if W9X:
+            if m == 'push' and ops and ops[0].type == X86_OP_IMM and self.lifted and ops[0].imm in self.lifted:
+                self._push_ret = ops[0].imm
+            elif not (m in ('push', 'mov', 'movzx', 'xchg') and not (ops and ops[0].type == X86_OP_REG
+                                                                   and ops[0].reg in (X86_REG_ESP, X86_REG_SP))):
+                self._push_ret = None
+        if self._seg_fn and next((b for b in insn.bytes if b not in (0x66, 0x67, 0xF2, 0xF3)), 0) in range(0xA4, 0xB0):
+            # a string op where ds/es are real selectors: es:[edi], ds:[esi]
+            fix = lambda t: (re.sub(r'\b(MEM8|MEM16|MEM32)\(edi\)', r'\1(ES_BASE + edi)', t)
+                             .replace('(esi)', '(DS_BASE + esi)')
+                             .replace('recomp_rep_movs(edi, esi', 'recomp_rep_movs(ES_BASE + edi, DS_BASE + esi')
+                             .replace('ADDR(edi', 'ADDR(ES_BASE + edi'))
+            lines = [fix(t) for t in lines]
         if self._flag_seq != seq0 and self._flag_state is not None:
             fk = FLAG_KIND.get(self._flag_state[0], 'FK_CMP')
             if self._insn_flag_width < 32:
@@ -807,7 +893,14 @@ class Lifter:
         if m == 'mov':
             if len(ops) == 2:
                 val = self._fmt_read(ops[1])
-                lines.append(f"{self._fmt_write(ops[0], val)}; {comment}")
+                if W9X and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_SP:
+                    # `mov ss, dx; mov sp, si` (kernel32's 16->32 return,
+                    # 0xBFF714AC): a 16-bit (B=0) stack uses sp alone, but
+                    # SS_BASE + esp reads all 32 bits, so the top goes then.
+                    # A 32-bit ss keeps it (the same code returns to one).
+                    lines.append(f"SET_LO16(esp, {val}); if (!recomp_ss_big()) esp &= 0xFFFFu; {comment}")
+                else:
+                    lines.append(f"{self._fmt_write(ops[0], val)}; {comment}")
 
         elif m == 'movzx':
             if len(ops) == 2:
@@ -874,7 +967,9 @@ class Lifter:
                     if ops[0].type == X86_OP_REG:
                         r = reg_name(ops[0].reg)
                         lines[-1] = f"{r} = POP32_VAL(esp); {comment}"
-                        if self.dos and ops[0].reg in DOS_SEG_IDX:
+                        if (W9X or self.dos) and ops[0].reg == X86_REG_DS:
+                            lines[-1] = f"recomp_set_seg(3, POP32_VAL(esp)); {comment}"
+                        elif (self.dos and ops[0].reg in DOS_SEG_IDX) or (W9X and ops[0].reg in (X86_REG_ES, X86_REG_FS, X86_REG_GS)):
                             lines[-1] = (f"recomp_set_seg({DOS_SEG_IDX[ops[0].reg]}, POP32_VAL(esp));"
                                          f" {comment}")
 
@@ -884,16 +979,26 @@ class Lifter:
         elif m in ('popad', 'popal'):      # Capstone spells POPAD as 'popal' in 32-bit
             lines.append(f"POPAD(); {comment}")
 
-        elif m == 'pushfd':
+        elif m in ('pushfd', 'pushf'):
             # Pushing a constant 0 was observable: the CRT's CPU detection
             # toggles a bit in the saved EFLAGS and reads it back to decide
             # whether CPUID exists, and a word that never changes answers
             # every such probe the same wrong way. The lazy tuple holds
             # everything the arithmetic flags derive from, so hand it over.
-            lines.append(f"PUSH32(esp, recomp_eflags(_flag_k, _flag_a, _flag_b, _cf, _df)); {comment}")
+            # pushf (16-bit, 66 9C) pushes a word. Under DOS the word carries
+            # IF too: `pushf; pop ax; cli ... push ax; popf` is how a DOS
+            # program saves and restores interrupts, and IF is the host's.
+            fl = "recomp_eflags(_flag_k, _flag_a, _flag_b, _cf, _df)"
+            if self.dos:
+                fl = f"(({fl} & ~0x200u) | recomp_get_if())"
+            push = 'PUSH16' if m == 'pushf' else 'PUSH32'
+            lines.append(f"{push}(esp, {fl}); {comment}")
 
-        elif m == 'popfd':
-            lines.append(f"{{ uint32_t _fl = POP32_VAL(esp); {comment}")
+        elif m in ('popfd', 'popf'):
+            pop = 'POP16_VAL' if m == 'popf' else 'POP32_VAL'
+            lines.append(f"{{ uint32_t _fl = {pop}(esp); {comment}")
+            if self.dos:
+                lines.append("  recomp_set_if(_fl & 0x200u);")
             lines.append(f"  _flag_k = FK_EFLAGS; _flag_a = _fl; _flag_b = 0;")
             lines.append(f"  _cf = _fl & 1u; _df = (_fl & 0x400u) ? -1 : 1; }}")
             # The restored word, not whatever instruction last set the flags,
@@ -956,7 +1061,7 @@ class Lifter:
                 # method dereferencing address 8. Unlike the cmp/sbb case
                 # below, NEG's carry is unambiguous and purely local.
                 lines.append(f"_cf = ({a}) != 0;")
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(-(int32_t){a})')}; {comment}")
+                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)(0u - (uint32_t){a})')}; {comment}")
                 self._flag_state = ('sub', "_flag_a, _flag_b")
 
         elif m == 'not':
@@ -996,14 +1101,19 @@ class Lifter:
             self._flag_state = None
 
         elif m == 'imul':
+            # The low half of a product is the same signed or unsigned, so the
+            # multiply is unsigned: a signed one that overflows is undefined in
+            # C, and an optimiser (clang without -fwrapv, MSVC's cl, which has
+            # no such switch) may assume it never does. Fixed-point code
+            # overflows on purpose (Sim Theme Park has 9,960 such multiplies).
             if len(ops) == 2:
                 a = self._fmt_read(ops[0])
                 b = self._fmt_read(ops[1])
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){a} * (int32_t){b})')}; {comment}")
+                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((uint32_t){a} * (uint32_t){b})')}; {comment}")
             elif len(ops) == 3:
                 b = self._fmt_read(ops[1])
                 c = self._fmt_read(ops[2])
-                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((int32_t){b} * (int32_t){c})')}; {comment}")
+                lines.append(f"{self._fmt_write(ops[0], f'(uint32_t)((uint32_t){b} * (uint32_t){c})')}; {comment}")
 
         elif m in ('div', 'idiv'):
             if len(ops) == 1:
@@ -1040,7 +1150,7 @@ class Lifter:
                     lines.append(f"  if (_dv) {{ eax = (uint32_t)(_dividend / _dv); edx = (uint32_t)(_dividend % _dv); }}")
                     lines.append(f"  else {{ eax = 0; edx = 0; }} }}")
                 else:
-                    lines.append(f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax; int32_t _dv = (int32_t){divisor}; {comment}")
+                    lines.append(f"{{ int64_t _dividend = (int64_t)(((uint64_t)edx << 32) | eax); int32_t _dv = (int32_t){divisor}; {comment}")
                     lines.append(f"  if (_dv && !(_dv == -1 && _dividend == INT64_MIN)) {{ eax = (uint32_t)((int32_t)(_dividend / _dv)); edx = (uint32_t)((int32_t)(_dividend % _dv)); }}")
                     lines.append(f"  else {{ eax = 0; edx = 0; }} }}")
 
@@ -1271,6 +1381,12 @@ class Lifter:
                     write = lambda v: self._fmt_write(ops[0], v)
                 lines.append(f"/* {m} {a}, {idx} */ {comment}")
                 lines.append(self._flag_capture(a, idx))
+                # CF is the bit, for whatever reads the carry next: the CRT's
+                # _ftol2 does `btr ecx, 15; sbb edx, edx` to take the sign, and
+                # a stale _cf there turned every negative float into its
+                # absolute value (Sven Co-op's surface extents, then
+                # "AllocBlock: full").
+                lines.append("_cf = (_flag_a >> _flag_b) & 1u;")
                 self._flag_state = ('bt', "_flag_a, _flag_b")
                 if m != 'bt':
                     op = {'bts': '|', 'btr': '& ~', 'btc': '^'}[m]
@@ -1377,15 +1493,15 @@ class Lifter:
                     # path for an overlapping blit, and it smashed the object
                     # sitting after its destination.
                     #
-                    # memmove, not memcpy: overlap is the whole reason the
-                    # backward form exists.
+                    # Overlap is the whole reason the backward form exists,
+                    # and a forward copy into itself is an idiom of its own:
+                    # recomp_rep_movs copies element by element when the copy
+                    # reads what it wrote, as the CPU does.
                     lines.append(
-                        f"{{ uint32_t _n = ecx, _b = _n * {esz}u; {comment}"
-                        f" if (_df > 0) {{ memmove((void*)ADDR(edi),"
-                        f" (void*)ADDR(esi), _b); esi += _b; edi += _b; }}"
-                        f" else {{ memmove((void*)ADDR(edi - _b + {esz}u),"
-                        f" (void*)ADDR(esi - _b + {esz}u), _b);"
-                        f" esi -= _b; edi -= _b; }} ecx = 0; }}")
+                        f"{{ uint32_t _b = ecx * {esz}u; {comment}"
+                        f" recomp_rep_movs(edi, esi, ecx, {esz}u, _df);"
+                        f" if (_df > 0) {{ esi += _b; edi += _b; }}"
+                        f" else {{ esi -= _b; edi -= _b; }} ecx = 0; }}")
                 elif esz == 1:
                     lines.append(f"MEM8(edi) = MEM8(esi); esi += _df; edi += _df; {comment}")
                 elif esz == 2:
@@ -1484,6 +1600,17 @@ class Lifter:
             lines.append(f"PUSH32(esp, 0x{insn.address + insn.size:08X}u); RECOMP_FLAGS_OUT();"
                          f" RECOMP_ITAIL(0x{target:08X}u); return; {comment}")
 
+        elif m == 'call' and not self.dos and bytes(insn.bytes) == b'\xff\x12' and \
+                getattr(self, '_prev_bytes', None) == b'\xba\x00\x03\xfe\x7f':
+            # Windows XP SP2+'s system call stub: `mov eax, N; mov edx, 7FFE0300h;
+            # call [edx]` goes through KUSER_SHARED_DATA's SystemCall to
+            # KiFastSystemCall's sysenter. The host's shared page has no such
+            # pointer (and the stub would run guest code to get there), so the
+            # call is the system call itself, with edx -> the arguments as
+            # Windows 2000's `lea edx, [esp+4]; int 2Eh` (native32 ntguest.h).
+            lines.append(f"edx = esp + 4; RECOMP_REGS_OUT(); recomp_syscall(0x2e); RECOMP_REGS_IN(); {comment}")
+            self._flag_state = None
+
         elif m == 'call':
             target = insn.get_branch_target()
             if target:
@@ -1496,6 +1623,9 @@ class Lifter:
                     lines.append(f"RECOMP_CALL(recomp_{self.func_names[target]}); {comment}")
                 elif self.lifted is not None and target not in self.lifted:
                     lines.append(f"RECOMP_ICALL(0x{target:08X}u); {comment} /* not lifted */")
+                elif self.abi_keep.get(target) and not self._ss_fn:
+                    # generate.py LIFT32_ABI: the callee keeps these for us
+                    lines.append(f"RECOMP_CALL_K(sub_{target:08X}, 0x{self.abi_keep[target]:X}u); {comment}")
                 else:
                     lines.append(f"RECOMP_CALL(sub_{target:08X}); {comment}")
             else:
@@ -1504,8 +1634,26 @@ class Lifter:
                     # call m16:32: CS goes on the stack under the return
                     # address, and the callee's retf takes both off. A DOS
                     # extender's timer and driver callbacks are called this way.
+                    # The selector's base counts: a driver the program loaded
+                    # at run time runs with cs on its buffer, and its offsets
+                    # (and cs: tables) are from there. 0 for the program's own.
                     addr = self._fmt_mem_addr(ops[0].mem)
-                    lines.append(f"PUSH32(esp, _seg_cs); RECOMP_ICALL(MEM32({addr})); {comment}")
+                    lines.append(f"{{ uint32_t _ocs = CS_BASE; PUSH32(esp, _seg_cs); {comment}")
+                    lines.append(f"  CS_BASE = recomp_sel_base(MEM16(({addr}) + 4));")
+                    lines.append(f"  RECOMP_ICALL(CS_BASE + MEM32({addr})); CS_BASE = _ocs; }}")
+                elif W9X and ops and ops[0].type == X86_OP_MEM and _is_far_indirect(insn):
+                    # call m16:32 in flat Win32 code: a call gate (Windows 9x
+                    # kernel32's VxDCall goes to VMM through one). The host
+                    # answers it (recomp_farcall32, native32 vxd32.c); nonzero
+                    # means it returned to the caller's caller (the gate pops
+                    # the service's arguments), so this body is done.
+                    # An inline gate call pushes its own continuation as that
+                    # return address (`push next; mov eax, id; call fword`,
+                    # kernel32 0xBFF9CAB4): then the body goes on after it.
+                    addr = self._fmt_mem_addr(ops[0].mem)
+                    nxt = insn.address + insn.size
+                    lines.append(f"RECOMP_REGS_OUT(); {{ uint32_t _gr = MEM32(esp); if (recomp_farcall32({addr})) {{ RECOMP_REGS_IN();"
+                                 f" if (_gr != 0x{nxt:08X}u) return; }} else RECOMP_REGS_IN(); }} {comment}")
                 elif ops and ops[0].type == X86_OP_MEM:
                     addr = self._fmt_mem_addr(ops[0].mem)
                     lines.append(f"RECOMP_ICALL(MEM32({addr})); {comment}")
@@ -1523,14 +1671,27 @@ class Lifter:
             # any stdcall callee-cleanup bytes (ret N -> esp += 4 + N). Without the
             # +4 the simulated ESP drifts down 4 bytes per call and eventually the
             # 0xDEAD0000 dummy return address gets read as a function argument.
-            if self.dos:
+            if (self.dos or self.computed_ret) and not self._push_jmp:
                 # `push target; ret` is a computed jump, and Watcom's int386x
                 # makes one into its table of `int N; ret` stubs. A return
                 # address the caller did not push is not ours to pop: it is
                 # where control goes, with the stack as it was before the push.
-                lines.append(f"if (MEM32(esp) != RECOMP_RETADDR) {{ uint32_t _rt = MEM32(esp); esp += 4;"
+                n = ops[0].imm if ops and ops[0].type == X86_OP_IMM else 0
+                at = "SS_BASE + esp" if self._ss_fn else "esp"
+                lines.append(f"if (MEM32({at}) != RECOMP_RETADDR) {{ uint32_t _rt = MEM32({at}); esp += {4 + n};"
                              f" RECOMP_FLAGS_OUT(); RECOMP_RET_JUMP(_rt); return; }}")
-            if ops and ops[0].type == X86_OP_IMM:
+            if self._push_jmp and not ops:
+                # Unless what was pushed is the dummy return address itself:
+                # MSVC's __EH_epilog3 pops its own return address, tears down
+                # the caller's frame and ends `push ecx; ret`. That is a plain
+                # return, and dispatching the dummy as a jump missed and
+                # zeroed eax, so every function using __EH_prolog3 returned 0
+                # (Sven Co-op's std::locale::_Init).
+                at = "SS_BASE + esp" if self._ss_fn else "esp"
+                lines.append(f"{{ uint32_t _rt = MEM32({at}); esp += 4; RECOMP_FLAGS_OUT();"
+                             f" if (_rt != RECOMP_RETADDR) RECOMP_RET_JUMP(_rt); return; }}"
+                             f" /* push; ret: a jump */ {comment}")
+            elif ops and ops[0].type == X86_OP_IMM:
                 n = ops[0].imm
                 lines.append(f"RECOMP_FLAGS_OUT(); esp += {4 + n}; return; {comment}")
             else:
@@ -1542,12 +1703,36 @@ class Lifter:
                 # above pushed both. Outside DOS mode nothing pushes a CS.
                 n = ops[0].imm if ops and ops[0].type == X86_OP_IMM else 0
                 lines.append(f"RECOMP_FLAGS_OUT(); esp += {8 + n}; return; /* far return */ {comment}")
+            elif W9X:
+                # Windows 9x kernel32 enters ring-0 helpers (VWIN32's table at
+                # its KEXP header) by `push cs; push ret; push target; retf`:
+                # a far jump. The host runs its own targets (recomp_retf32, a
+                # far routine that comes back by retf to the pushed return);
+                # anything else is guest code, tail-dispatched. The return
+                # points must be seeded functions.
+                # `66 CB` (o16 retf) pops a 16:16 target packed in one dword,
+                # into 16-bit code; the 16-bit side comes back by a 32-bit retf.
+                pop = 4 if bytes(insn.bytes)[0] == 0x66 else 8
+                if ops and ops[0].type == X86_OP_IMM:
+                    pop += ops[0].imm   # retf N: user32's relay return (BFF53912 `retf 6`) pops its 16-bit args
+                sp = "SS_BASE + esp" if self._ss_fn else "esp"
+                lines.append(f"{{ uint32_t _ft = MEM32({sp}); esp += {pop}; RECOMP_REGS_OUT(); {comment}")
+                lines.append(f"  if (recomp_retf32(_ft)) {{ RECOMP_REGS_IN(); _ft = MEM32({sp}); esp += 8; }} else RECOMP_REGS_IN();")
+                lines.append("  RECOMP_FLAGS_OUT();")
+                lines.append("RECOMP_ITAIL(_ft); return;")   # its own line: generate.py rewrites it whole
+                lines.append("}")
             else:
                 lines.append(f"return; /* far return */ {comment}")
 
         elif m == 'jmp':
             target = insn.get_branch_target()
-            if target and self._labels is not None and target not in self._labels:
+            # (Only a jump that leaves the body: shell32 7FCBD2BD `push [ebp+20h]; push IID; push IID;
+            # jmp 7FCBD0E6` jumps back into its own GetUIObjectOf with arguments, and the GUIDs are
+            # "functions" only because shell32's data sits in .text.)
+            if (W9X and target and self._push_ret is not None and self.lifted and target in self.lifted
+                    and target not in (self._labels if self._labels is not None else self._body_addrs or ())):
+                lines.append(f"RECOMP_ITAIL(0x{target:08X}u); RECOMP_ITAIL(0x{self._push_ret:08X}u); return; /* a call returning to the pushed function */ {comment}")
+            elif target and self._labels is not None and target not in self._labels:
                 # Branch leaves the function: a tail call, or a run of bytes that
                 # was never really code. Either way there is no label to jump to,
                 # so dispatch and return instead of emitting an undefined goto.
@@ -1563,6 +1748,13 @@ class Lifter:
                     lines.extend(self._computed_jump(
                         f"MEM32({self._fmt_mem_addr(ops[0].mem)})", comment))
                 elif ops and ops[0].type == X86_OP_REG:
+                    if self.computed_ret:
+                        # The other half of a computed return: `pop edx; ...;
+                        # jmp edx` returns by hand (Delphi's _DoneExcept). The
+                        # address it popped is the dummy one a lifted call
+                        # pushed, so it is a return to the lifted caller.
+                        lines.append(f"if ({self._fmt_read(ops[0])} == RECOMP_RETADDR) {{"
+                                     f" RECOMP_FLAGS_OUT(); return; }}")
                     lines.extend(self._computed_jump(self._fmt_read(ops[0]), comment))
                 else:
                     lines.append(f"RECOMP_ITAIL(0); return; /* unresolved */ {comment}")
@@ -1591,7 +1783,11 @@ class Lifter:
                         addr = self._fmt_mem_addr(ops[0].mem)
                         lines.append(f"fp_push(fp_ld80((const uint8_t*)ADDR({addr}))); {comment}")
                 else:
-                    lines.append(f"fp_push(_st[{ops[0].reg - X86_REG_ST0}]); {comment}")  # ST(i) hack
+                    # st(i) and its fild shadow both: Watcom's memset is
+                    # fild qword pattern, then fld st(0); fistp qword a loop
+                    i = ops[0].reg - X86_REG_ST0
+                    lines.append(f"{{ double _v = _st[{i}]; int64_t _s = g_st_i64[{i}]; fp_push(_v); "
+                                 f"g_st_i64[0] = _s; }} {comment}")
 
         elif m == 'fild':
             if ops and ops[0].type == X86_OP_MEM:
@@ -1632,6 +1828,13 @@ class Lifter:
                     lines.append(f"{{ float _v = (float)_st[0]; *(float*)ADDR({addr}) = _v; }} {comment}")
                 elif ops[0].size == 8:
                     lines.append(f"*(double*)ADDR({addr}) = _st[0]; {comment}")
+            elif ops:
+                # fst st(i): ST(i) <- ST(0), no pop. It used to lift to nothing,
+                # silently: Shadows of the Empire keeps 1/z in st(1) this way
+                # (fldz; fld; fdiv; fst st(1)), so every screen y was multiplied
+                # by the 0 left there and all 3D geometry collapsed onto one row.
+                i = ops[0].reg - X86_REG_ST0
+                lines.append(f"{{ _st[{i}] = _st[0]; g_st_i64[{i}] = g_st_i64[0]; }} {comment}")
 
         elif m in ('fistp', 'fist'):
             # Round by the control word (fp_to_int), not by C's truncating cast.
@@ -1691,7 +1894,10 @@ class Lifter:
 
         elif m == 'fdivp':
             d = self._fpu_popdst(ops)
-            lines.append(f"{{ double _v = fp_pop(); {d} = _v == 0.0 ? {d} : {d} / _v; }} {comment}")
+            # A zero divisor gives the IEEE answer, as on the masked x87 (inf,
+            # or NaN for 0/0) -- not the dividend, which this used to keep, and
+            # only here and in fdivrp (difftest --pe, Crazy Taxi's 0x431244).
+            lines.append(f"{{ double _v = fp_pop(); {d} = {d} / _v; }} {comment}")
 
         elif m == 'fdivr':
             if ops:
@@ -1699,7 +1905,7 @@ class Lifter:
 
         elif m == 'fdivrp':
             d = self._fpu_popdst(ops)
-            lines.append(f"{{ double _v = fp_pop(); {d} = {d} == 0.0 ? _v : _v / {d}; }} {comment}")
+            lines.append(f"{{ double _v = fp_pop(); {d} = _v / {d}; }} {comment}")
 
         elif m == 'fchs':
             lines.append(f"_st[0] = -_st[0]; {comment}")
@@ -1732,6 +1938,16 @@ class Lifter:
                 lines.append(f"fp_xch({i}); {comment}")
             else:
                 lines.append(f"fp_xch(1); {comment}")
+
+        # fcmovcc st(0), st(i): copy st(i) to st(0) on an EFLAGS condition,
+        # nothing pushed or popped. It reads the flags as the matching jcc
+        # does, almost always straight after fucomip. Serious Sam HD's
+        # float min/max/clamp is nothing but `fucomip; fcmovnb`: 6,088
+        # unlifted sites in SamHD.exe and 6,215 in SamHD_TSE.exe.
+        elif m in FCMOV_JCC:
+            i = ops[-1].reg - X86_REG_ST0 if ops else 1
+            lines.append(f"if ({self._make_condition(FCMOV_JCC[m])}) {{ _st[0] = _st[{i}]; g_st_i64[0] = g_st_i64[{i}]; }} "
+                         f"{comment}")
 
         # FPU stack-pointer ops. In our fixed-window stack (st[0] is always top),
         # `fincstp; ffree st(7)` is the standard "pop without storing" idiom, so we
@@ -1839,7 +2055,6 @@ class Lifter:
                          f"{self._fmt_write(ops[0], '_i')}; }} _flag_a = _flag_b = _v; }} _cf = 0; {comment}")
             self._flag_state = ('test', '_flag_a, _flag_b')
             self._flag_seq += 1
-
         # xadd and cmpxchg, nearly always behind `lock`: the inlined
         # InterlockedExchangeAdd / InterlockedCompareExchange of reference
         # counts and spin locks. lift32 had neither, so a release never
@@ -1867,6 +2082,24 @@ class Lifter:
             lines.append(f"{{ uint32_t _d = {d}; if ({acc} == _d) {{ {self._fmt_write(ops[0], self._fmt_read(ops[1]))}; }} "
                          f"else {{ {acc_w}; }} }} {comment}")
             self._flag_state = ('cmp', "_flag_a, _flag_b")
+
+        elif m == 'cmpxchg8b' and len(ops) == 1 and ops[0].type == X86_OP_MEM:
+            # Compare edx:eax with the qword; equal: ZF=1 and it takes ecx:ebx,
+            # else ZF=0 and edx:eax takes it. Only ZF changes. Unlifted it was a
+            # no-op whose following `cmp eax, old` still passed, so a lock-free
+            # list (Rockall's heap, behind every allocation in Rise of Legends)
+            # believed each push and pop happened, and its share-lock count
+            # drifted until a claim spun forever.
+            # The flags freeze into a word and only ZF (0x40) is rewritten, as
+            # the rotates do with CF.
+            addr = self._fmt_mem_addr(ops[0].mem)
+            lines.append(f"{{ uint32_t _a = {addr}, _zf; uint64_t _q = MEM64(_a); "
+                         f"if (_q == (((uint64_t)edx << 32) | eax)) {{ "
+                         f"MEM64(_a) = ((uint64_t)ecx << 32) | ebx; _zf = 0x40u; }} "
+                         f"else {{ eax = (uint32_t)_q; edx = (uint32_t)(_q >> 32); _zf = 0; }} "
+                         f"_flag_a = (recomp_eflags(_flag_k, _flag_a, _flag_b, _cf, _df) & ~0x40u) | _zf; "
+                         f"_flag_b = 0; _flag_k = FK_EFLAGS; }} {comment}")
+            self._flag_state = None
 
         elif m == 'sahf':
             # SF ZF AF PF CF <- ah bits 7 6 4 2 0. This was a comment, so a
@@ -1926,7 +2159,7 @@ class Lifter:
 
         elif m == 'fptan':
             # tan into ST(0), then push 1.0 -- the 8087 leaves a ratio behind.
-            lines.append(f"_st[0] = tan(_st[0]); fp_push(1.0); _fpu_cmp = 1; {comment}")
+            lines.append(f"if (fabs(_st[0]) >= 9223372036854775808.0 && !isinf(_st[0])) _fpu_cmp = 0x10400; else {{ _st[0] = tan(_st[0]); fp_push(1.0); _fpu_cmp = 1; }} {comment}")
 
         elif m == 'fpatan':
             lines.append(f"{{ double _x = fp_pop(); _st[0] = atan2(_st[0], _x); }} {comment}")
@@ -1950,6 +2183,21 @@ class Lifter:
             # both sides are no-ops the stack is exactly where it was.
             lines.append(f"/* {m}: FPU state is not a memory image here */ {comment}")
 
+        elif m == 'fbld':
+            addr = self._fmt_mem_addr(ops[0].mem)
+            lines.append(f"fp_push_i64(fp_bcd_ld((const uint8_t*)ADDR({addr}))); {comment}")
+
+        elif m == 'fbstp':
+            addr = self._fmt_mem_addr(ops[0].mem)
+            lines.append(f"{{ int64_t _q = fp_st0_to_i64(_st[0], g_st_i64[0], _fpu_cw); (void)fp_pop(); "
+                         f"fp_bcd_st((uint8_t*)ADDR({addr}), _q); }} {comment}")
+
+        elif m == 'fxtract':
+            # ST(0) = x becomes the exponent, then the significand is pushed:
+            # ST(0) in [1, 2), ST(1) the unbiased exponent (0: -inf, 0).
+            lines.append(f"{{ int _e; double _f = frexp(_st[0], &_e); "
+                         f"_st[0] = _f == 0.0 ? -INFINITY : (double)(_e - 1); fp_push(_f * 2.0); }} {comment}")
+
         elif m == 'fld1':
             lines.append(f"fp_push(1.0); {comment}")
 
@@ -1963,23 +2211,20 @@ class Lifter:
         # argument). The CRT tests it -- `fsin; fnstsw ax; sahf; jp reduce` --
         # and a C2 left over from its own fxam sent every call down the
         # reduction path. _fpu_cmp = 1 is the status word with C2 clear.
+        # Past 2^63 the x87 does not reduce at all: it sets C2 and leaves the
+        # stack as it was (difftest --pe found the lift pushing anyway, so the
+        # stack came out one deeper). 0x10400 is the raw status word, C2 set. A NaN
+        # or infinity is not out of range: it gives a NaN, pushed as usual.
         elif m == 'fsin':
-            lines.append(f"_st[0] = sin(_st[0]); _fpu_cmp = 1; {comment}")
+            lines.append(f"if (fabs(_st[0]) >= 9223372036854775808.0 && !isinf(_st[0])) _fpu_cmp = 0x10400; else {{ _st[0] = sin(_st[0]); _fpu_cmp = 1; }} {comment}")
 
         elif m == 'fcos':
-            lines.append(f"_st[0] = cos(_st[0]); _fpu_cmp = 1; {comment}")
+            lines.append(f"if (fabs(_st[0]) >= 9223372036854775808.0 && !isinf(_st[0])) _fpu_cmp = 0x10400; else {{ _st[0] = cos(_st[0]); _fpu_cmp = 1; }} {comment}")
 
         elif m == 'fsincos':
-            lines.append(f"{{ double _a = _st[0]; _st[0] = cos(_a); fp_push(sin(_a)); }} _fpu_cmp = 1; {comment}")
-
-        elif m == 'fpatan':
-            lines.append(f"{{ double _v = fp_pop(); _st[0] = atan2(_v, _st[0]); }} {comment}")
-
-        elif m == 'f2xm1':
-            lines.append(f"_st[0] = pow(2.0, _st[0]) - 1.0; {comment}")
-
-        elif m == 'fscale':
-            lines.append(f"_st[0] = _st[0] * pow(2.0, (int)_st[1]); {comment}")
+            # The sine replaces ST(0), then the cosine is pushed: ST(0)=cos,
+            # ST(1)=sin. Swapped, MechCommander 2's camera tilt came out wrong.
+            lines.append(f"{{ double _a = _st[0]; if (fabs(_a) >= 9223372036854775808.0 && !isinf(_a)) _fpu_cmp = 0x10400; else {{ _st[0] = sin(_a); fp_push(cos(_a)); _fpu_cmp = 1; }} }} {comment}")
 
         elif m == 'frndint':
             # Round by the control word, like fist. `(double)(int)x` always
@@ -1999,6 +2244,24 @@ class Lifter:
             # (see linear_disassemble_function's resume), and without this the
             # unreachable fallthrough would run the next block's code.
             lines.append(f"/* int3 breakpoint */ return; {comment}")
+
+        elif m == 'int' and not self.dos and ops and ops[0].imm in (0x2B, 0x2E):
+            # Windows NT's system call gate (not a #GP: NT 4/2000 user code
+            # enters the kernel by it): int 2Eh with the service number
+            # in eax and edx -> the arguments (ntdll's NtXxx stubs, user32's
+            # and gdi32's win32k stubs); int 2Bh is NtCallbackReturn. The
+            # host's syscall layer (native32 syscall32.c) answers both.
+            lines.append(f"RECOMP_REGS_OUT(); recomp_syscall({ops[0].imm:#04x}); RECOMP_REGS_IN(); {comment}")
+            self._flag_state = None
+
+        elif not self.dos and (m == 'int1' or (m == 'int' and insn.op_str not in ('3', '0x3'))):
+            # A software interrupt faults on NT: `int n` (n != 3) is a #GP,
+            # an access violation; `int1` (icebp) a single step. Protection
+            # code takes the __except block as "no debugger"; a no-op here was
+            # the debugger answer (Flash MX 2004's licensing then killed the
+            # process). RECOMP_TRAP offers the fault to the guest's handlers.
+            code = '0x80000004u' if m == 'int1' else '0xC0000005u'
+            lines.append(f"RECOMP_TRAP({code}, 0x{insn.address:08X}u); {comment}")
 
         elif m == 'cdq':
             lines.append(f"edx = ((int32_t)eax < 0) ? 0xFFFFFFFFu : 0; {comment}")
@@ -2046,6 +2309,20 @@ class Lifter:
                 size = self._fmt_read(ops[0])
                 lines.append(f"PUSH32(esp, ebp); ebp = esp; esp -= {size}; {comment}")
 
+        elif W9X and m in ('lsl', 'lar', 'verr', 'verw'):
+            # Selector queries against the host's LDT (native32 vxd32.c):
+            # kernel32's MapSL checks a selector's limit with lsl. ZF says valid.
+            sel = f"(uint16_t)({self._fmt_read(ops[-1])})"
+            if m in ('lsl', 'lar'):
+                dst = self._fmt_write(ops[0], "_v")
+                body = f"uint32_t _v; uint32_t _zf = recomp_{m}32({sel}, &_v) ? 0x40u : 0; if (_zf) {dst};"
+            else:
+                body = f"uint32_t _v; uint32_t _zf = recomp_lar32({sel}, &_v) ? 0x40u : 0;"
+            lines.append(f"{{ {body} "
+                         f"_flag_a = (recomp_eflags(_flag_k, _flag_a, _flag_b, _cf, _df) & ~0x40u) | _zf; "
+                         f"_flag_b = 0; _flag_k = FK_EFLAGS; }} {comment}")
+            self._flag_state = None
+
         elif m == 'cpuid':
             lines.append(f"CPUID(eax, ebx, ecx, edx); {comment}")
 
@@ -2056,7 +2333,7 @@ class Lifter:
             t = ops[0].imm if ops and ops[0].type == X86_OP_IMM else None
             reg = 'ecx' if m == 'jecxz' else 'LO16(ecx)'
             if t is not None:
-                lines.append(f"if ({reg} == 0) goto L_{t:08X}; {comment}")
+                lines.append(f"if ({reg} == 0) {self._branch_to(t)} {comment}")
 
         elif m in ('loop', 'loope', 'loopne'):
             # loope/loopne also test ZF (je/jne's condition), never CF. The
@@ -2067,10 +2344,10 @@ class Lifter:
             # from a corrupt destination.
             t = ops[0].imm if ops and ops[0].type == X86_OP_IMM else None
             if t is not None and m == 'loop':
-                lines.append(f"if (--ecx != 0) goto L_{t:08X}; {comment}")
+                lines.append(f"if (--ecx != 0) {self._branch_to(t)} {comment}")
             elif t is not None:
                 cond = self._make_condition('je' if m == 'loope' else 'jne')
-                lines.append(f"{{ int _zc = ({cond}); if (--ecx != 0 && _zc) goto L_{t:08X}; }} {comment}")
+                lines.append(f"{{ int _zc = ({cond}); if (--ecx != 0 && _zc) {self._branch_to(t)} }} {comment}")
 
         elif m == 'scasd':
             lines.append(f"_flag_a = eax; _flag_b = MEM32(edi); _flag_k = FK_CMP; "
@@ -2084,7 +2361,23 @@ class Lifter:
             if len(ops) >= 2 and ops[1].type == X86_OP_MEM:
                 addr = self._fmt_mem_addr(ops[1].mem)
                 seg = {'les': X86_REG_ES, 'lfs': X86_REG_FS, 'lgs': X86_REG_GS}.get(m)
-                if self.dos and seg:
+                if W9X:
+                    # The selector loads with its base (kernel32's 16->32
+                    # dispatcher goes back to the caller's stack by `lss sp,
+                    # [esp]`); a 16-bit destination takes m16:16. ponytail:
+                    # `lss sp` zero-extends esp, which a 16-bit (B=0) stack
+                    # ignores the top of anyway.
+                    w = ops[0].size == 2
+                    idx = {'les': 0, 'lss': 2, 'lds': 3, 'lfs': 4, 'lgs': 5}[m]
+                    dst = 'esp = _o' if (m == 'lss' and w) else self._fmt_write(ops[0], '_o')
+                    lines.append(f"{{ uint32_t _o = {'MEM16' if w else 'MEM32'}({addr}); "
+                                 f"uint16_t _s = MEM16({addr} + {2 if w else 4}); {dst}; "
+                                 f"recomp_set_seg({idx}, _s); }} {comment}")
+                elif self.dos and m == 'lds':
+                    # Both halves are read through the ds being replaced.
+                    lines.append(f"{{ uint32_t _o = MEM32({addr}); uint16_t _s = MEM16({addr} + 4); "
+                                 f"{self._fmt_write(ops[0], '_o')}; recomp_set_seg(3, _s); }} {comment}")
+                elif self.dos and seg:
                     lines.append(f"recomp_set_seg({DOS_SEG_IDX[seg]}, MEM16({addr} + 4)); "
                                  f"{self._fmt_write(ops[0], f'MEM32({addr})')}; {comment}")
                 else:
@@ -2111,7 +2404,11 @@ class Lifter:
                 lines.append(f"_fpu_cw = MEM16({addr}); {comment}")
 
         elif m == 'fninit' or m == 'finit':
-            lines.append(f"/* finit */ {comment}")
+            # The control word goes back to 0x037F. A no-op here left the
+            # runtime's own (Borland's 0x1332), and the classic FPU probe
+            # (`fninit; fnstcw; and 0x103F; cmp 0x3F`) concluded there was no
+            # FPU: kirikiri2 refused to start ("CPU family 4 or lesser").
+            lines.append(f"_fpu_cw = 0x037F; {comment}")
 
         elif m in MMX_BINOPS:
             expr = MMX_BINOPS[m].format(a=self._mm_read(ops[0]), b=self._mm_read(ops[1]))
@@ -2276,6 +2573,33 @@ class Lifter:
         lines.append("} }")
         return lines
 
+    @staticmethod
+    def ss_function(instructions) -> bool:
+        """LIFT32_W9X: a function that loads ss (QT_Thunk's switch to the
+        16-bit stack alias) addresses esp/ebp through SS_BASE."""
+        return W9X and any(i.mnemonic == 'lss' or
+                           (i.mnemonic in ('mov', 'pop') and i.op_str.split(',')[0].strip() == 'ss')
+                           for i in instructions)
+
+    @staticmethod
+    def ds_function(instructions) -> bool:
+        """DOS: a function that loads ds (a DOS extender's far-memory helpers: Watcom's
+        movedata and peek/poke load a selector into ds and copy through it). Its default-ds
+        operands and string ops go through DS_BASE; every other function stays flat."""
+        return any(i.mnemonic == 'lds' or
+                   (i.mnemonic in ('mov', 'pop') and i.op_str.split(',')[0].strip() == 'ds')
+                   for i in instructions)
+
+    @staticmethod
+    def seg_function(instructions) -> bool:
+        """LIFT32_W9X: a function that loads ds or es addresses through them
+        (kernel32 copies the DOS environment with ds = its selector). The rest
+        stay flat: es == ds == ss there."""
+        return W9X and any(
+            i.mnemonic in ('lds', 'les') or
+            (i.mnemonic in ('mov', 'pop') and i.op_str.split(',')[0].strip() in ('ds', 'es'))
+            for i in instructions)
+
     def lift_function(self, func) -> str:
         """Lift an entire function to C code."""
         lines = []
@@ -2292,6 +2616,10 @@ class Lifter:
         # A plain global store; the ring-buffer half only exists under -DRECOMP_TRACE.
         lines.append(f"    RECOMP_ENTER(0x{func.address:08X}u);")
         lines.append(f"")
+
+        _ins = [i for b in func.blocks.values() for i in b.instructions]
+        self._seg_fn = self.seg_function(_ins) or (self.dos and self.ds_function(_ins))
+        self._ss_fn = self.ss_function(_ins)
 
         # Emit blocks in address order
         self._labels = set(func.blocks.keys())

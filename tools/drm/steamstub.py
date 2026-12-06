@@ -1,4 +1,4 @@
-"""Remove SteamStub 2.x (x86) from a PE32, statically: nothing is run, Steam is not needed.
+"""Remove SteamStub 2.x and 3.x (x86) from a PE32, statically: nothing is run, Steam is not needed.
 
 SteamStub is the wrapper Steam puts on retail executables: the code section is
 AES-encrypted and the entry point moves into a `.bind` section. Every key it
@@ -38,7 +38,34 @@ build (unwrap_v20): no steamdrm.dll at all, the stub copies its header with
 `rep movsd`, the header's first dword is its own XOR seed, and the code section
 is the same running XOR again, keyed by a header field. Any other layout fails
 one of the checks below with a message saying which, rather than writing a
-broken file. emu_unpack.py is the
+broken file.
+
+3.x (Shadows of the Empire's Steam build) is simpler to unwrap, because the
+code key is in the header rather than in steamdrm.dll: the stub opens with
+`call $+5` to find itself, copies a 0xF0-byte header from just below its entry,
+undoes the running XOR (seeded by the header's first dword, signature
+0xC0DEC0DF), and hands it to steamdrm.dll. The header carries the OEP, the code
+section, the AES-256 key, an ECB-encrypted IV and the code's first 16 bytes
+(stolen from the section). The code decrypts as CBC over those 16 bytes plus
+the section. The layout was read from the stub's own code and checked by
+decrypting: the OEP disassembles to the MSVC CRT start.
+
+Two more 3.x forms (V3_LAYOUTS, V3_COPY_LOOP), from the Steam builds of the
+X-Wing games:
+
+  - A 0xD0-byte header with signature 0xC0DEC0DE and 32-bit fields (X-Wing vs
+    TIE Fighter, Balance of Power, X-Wing Alliance). Its layout was read from
+    the stub's code and the steamdrm.dll it decrypts (XTEA, the key at +0x88):
+    the stub returns to base + [+0x1C]; the DLL's export checks the signature
+    and skips the code step when flag 4 of [+0x34] is set, and otherwise
+    decrypts base + [+0x40], [+0x44] bytes with the 32-byte key at +0x48,
+    feeding the 32 bytes at +0x68 (the encrypted IV, then the stolen first
+    block) ahead of the section: the same scheme as above, at other offsets.
+  - An unoptimized build of the stub (X-Wing and TIE Fighter), whose header is
+    the 0xF0-byte one but is copied by a byte loop from `mov ecx, [ebp+8];
+    sub ecx, size` instead of `push size; lea eax, [ebx-size]`.
+
+emu_unpack.py is the
 fallback for a wrapper this cannot parse: it gets as far as SteamAPI_Init.
 """
 import argparse
@@ -121,7 +148,8 @@ def drm_field_offsets(dll, checksum):
 
     The export compares payload[0] with the checksum, then copies its fields
     out: five `mov r32, [eax+disp]`, then `lea r32, [eax+disp]` (the AES key)
-    and `add eax, disp` (the first encrypted block), in that order.
+    and `add eax, disp` (the first encrypted block), in that order. A build that
+    never encrypts the code (SimCity 4) compiles the last four as `[eax+0]`.
     """
     at = dll.find(b'\x81\x38' + struct.pack('<I', checksum))
     if at < 0:
@@ -135,7 +163,7 @@ def drm_field_offsets(dll, checksum):
             continue
         dst, src = ops
         if ins.mnemonic in ('mov', 'lea') and dst.type == X86_OP_REG and src.type == X86_OP_MEM \
-                and src.mem.base == X86_REG_EAX and src.mem.index == 0 and src.mem.disp:
+                and src.mem.base == X86_REG_EAX and src.mem.index == 0:
             found.append(src.mem.disp)
         elif ins.mnemonic == 'add' and dst.type == X86_OP_REG and dst.reg == X86_REG_EAX \
                 and src.type == X86_OP_IMM:
@@ -184,14 +212,119 @@ def unwrap_v20(raw, pe, entry_bytes):
                             encryption='XOR chain' if f['flags'] & V20_FLAG_CODE_XORED else None)
 
 
+# The 3.x x86 stub: `call $+5; push eax..ebp; mov eax, [esp+0x1C]; sub eax, 5`,
+# so eax is its own entry VA, which it hands to its main function. That copies
+# the header from just below the entry, and the header's first dword seeds the
+# same running XOR over the rest. Two copies are known: an optimized
+# build's `push size; lea eax, [ebx-size]; push eax` (Shadows of the Empire,
+# app 560170; X-Wing vs TIE Fighter) and an unoptimized build's byte loop from
+# `mov ecx, [ebp+8]; sub ecx, size` (X-Wing, TIE Fighter).
+V3_PROLOGUE = bytes.fromhex('e800000000505351525657558b44241c2d05000000')
+V3_COPY = re.compile(rb'\x68(.{4})\x8D\x83(.{4})\x50', re.S)      # push size; lea eax, [ebx-size]; push eax
+V3_COPY_LOOP = re.compile(rb'\x8B\x4D\x08\x81\xE9(.{4})', re.S)     # mov ecx, [ebp+8]; sub ecx, size
+
+# The header's fields, by its signature (offsets into the decoded header; the
+# OEP and the code section are RVAs). Each layout was read from a stub's code.
+V3_LAYOUTS = {
+    # 0xF0 bytes: Shadows of the Empire, X-Wing, TIE Fighter.
+    0xC0DEC0DF: dict(size=0xF0, image_base=0x08, oep=0x20, appid=0x38, flags=0x3C, code_va=0x48,
+                     code_size=0x50, aes_key=0x58, aes_iv=0x78, first_block=0x88, plain_flag=None),
+    # 0xD0 bytes, 32-bit fields: X-Wing vs TIE Fighter, Balance of Power, X-Wing
+    # Alliance. The stub returns to base + [+0x1C]; steamdrm.dll's export skips
+    # the code step when flag 4 of [+0x34] is set, else decrypts base + [+0x40],
+    # [+0x44] bytes with the key at +0x48 and the 32 bytes at +0x68 ahead of them.
+    0xC0DEC0DE: dict(size=0xD0, image_base=0x08, oep=0x1C, appid=0x30, flags=0x34, code_va=0x40,
+                     code_size=0x44, aes_key=0x48, aes_iv=0x68, first_block=0x78, plain_flag=4),
+}
+
+
+def v3_decrypt_code(hdr, enc, size, lay=V3_LAYOUTS[0xC0DEC0DF]):
+    """The code section, decrypted: AES-256-CBC over the header's stolen first
+    block followed by the section, IV ECB-decrypted from the header, PKCS#7."""
+    key = hdr[lay['aes_key']:lay['aes_key'] + 32]
+    iv = Cipher(algorithms.AES(key), modes.ECB()).decryptor().update(hdr[lay['aes_iv']:lay['aes_iv'] + 16])
+    plain = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor().update(
+        hdr[lay['first_block']:lay['first_block'] + 16] + enc[:size])
+    pad = plain[-1]
+    if not 1 <= pad <= 16 or plain[-pad:] != bytes([pad]) * pad or len(plain) - pad != size:
+        raise StubError('code section did not decrypt (bad padding): wrong key or layout')
+    return plain[:-pad]
+
+
+def v3_header_size(entry_bytes):
+    """The header size the 3.x stub copies, from either known copy."""
+    m = V3_COPY.search(entry_bytes, 0x80, 0xC0) or V3_COPY.search(entry_bytes)
+    if m:
+        size, neg = struct.unpack('<I', m.group(1))[0], struct.unpack('<i', m.group(2))[0]
+    else:
+        m = V3_COPY_LOOP.search(entry_bytes)
+        if not m:
+            raise StubError('3.x stub does not copy its header the known way')
+        size = struct.unpack('<I', m.group(1))[0]
+        neg = -size
+    if not 0x40 <= size <= 0x400 or neg != -size:
+        raise StubError('3.x header size 0x%X / 0x%X is not plausible' % (size, -neg))
+    return size
+
+
+def unwrap_v3(raw, pe, entry_bytes):
+    """(unwrapped file bytes, info dict) for the 3.x stub, or None if it is not one."""
+    if not entry_bytes.startswith(V3_PROLOGUE):
+        return None
+    size = v3_header_size(entry_bytes)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    ep = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    off = pe.get_offset_from_rva(ep - size)
+    seed = struct.unpack_from('<I', raw, off)[0]
+    hdr = struct.pack('<I', seed) + xor_chain(raw[off + 4:off + size], seed)
+    word = lambda o: struct.unpack_from('<I', hdr, o)[0]   # noqa: E731
+    lay = V3_LAYOUTS.get(word(4))
+    if lay is None:
+        raise StubError('3.x header signature 0x%08X is none of %s' % (
+            word(4), ', '.join('0x%08X' % s for s in V3_LAYOUTS)))
+    if size != lay['size']:
+        raise StubError('3.x header with signature 0x%08X is 0x%X bytes, not 0x%X' % (word(4), size, lay['size']))
+    if word(lay['image_base']) != base:
+        raise StubError('3.x header image base 0x%08X is not the PE\'s' % word(lay['image_base']))
+    f = {k: word(lay[k]) for k in ('flags', 'appid', 'code_size')}
+    f['oep'], f['code_va'] = base + word(lay['oep']), base + word(lay['code_va'])
+    code = next((s for s in pe.sections if s.VirtualAddress == word(lay['code_va'])), None)
+    if code is None:
+        raise StubError('code VA 0x%08X is not the start of a section' % f['code_va'])
+    if not f['code_va'] <= f['oep'] < f['code_va'] + code.Misc_VirtualSize:
+        raise StubError('OEP 0x%08X is outside the code section' % f['oep'])
+    if f['code_size'] > code.SizeOfRawData:
+        raise StubError('code size 0x%X is larger than the section on disk' % f['code_size'])
+    # ponytail: the 0xF0 layout's flags are not decoded (no unencrypted file has
+    # turned up; the padding check refuses one). The 0xD0 layout's code-step flag
+    # was read from its steamdrm.dll.
+    encrypted = not (lay['plain_flag'] and f['flags'] & lay['plain_flag'])
+    lo = code.PointerToRawData
+    out = bytearray(raw)
+    if encrypted:
+        out[lo:lo + f['code_size']] = v3_decrypt_code(hdr, raw[lo:lo + f['code_size']], f['code_size'], lay)
+    finish(out, pe, f['oep'])
+    return bytes(out), dict(f, variant='3.x', signature=word(4), header_va=base + ep - size,
+                            encryption='AES-256-CBC' if encrypted else None, section=code.Name.rstrip(b'\0').decode())
+
+
 def finish(out, pe, oep):
-    """Point the entry at the OEP and drop .bind when nothing follows it in the file:
-    left in, it is an executable section full of dead stub for every later tool."""
+    """Point the entry at the OEP and drop .bind when nothing follows it in the file
+    but, at most, the certificate table: left in, .bind is an executable section
+    full of dead stub for every later tool. The certificate (Authenticode) signed
+    the wrapped file, so it cannot match this one; it goes with .bind, and so
+    does its directory entry (which holds a file offset, not an RVA)."""
     opt = pe.OPTIONAL_HEADER.get_file_offset()
     struct.pack_into('<I', out, opt + 16, oep - pe.OPTIONAL_HEADER.ImageBase)   # AddressOfEntryPoint
     struct.pack_into('<I', out, opt + 64, 0)                                    # CheckSum: stale now
     bind = pe.sections[-1]
-    if bind.Name.rstrip(b'\0') == b'.bind' and bind.PointerToRawData + bind.SizeOfRawData >= len(out):
+    end = bind.PointerToRawData + bind.SizeOfRawData
+    dirs = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    cert = dirs[4] if len(dirs) > 4 else None       # IMAGE_DIRECTORY_ENTRY_SECURITY
+    signed = bool(cert and cert.Size and cert.VirtualAddress == end and end + cert.Size >= len(out))
+    if bind.Name.rstrip(b'\0') == b'.bind' and (end >= len(out) or signed):
+        if signed:
+            struct.pack_into('<II', out, cert.get_file_offset(), 0, 0)
         hdr = bind.get_file_offset()
         out[hdr:hdr + 40] = bytes(40)
         struct.pack_into('<H', out, pe.FILE_HEADER.get_file_offset() + 2, len(pe.sections) - 1)
@@ -211,9 +344,9 @@ def unwrap(raw):
         return raw[off:off + n]
 
     entry = base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
-    older = unwrap_v20(raw, pe, file_at(entry, 0x60))
-    if older:
-        return older
+    other = unwrap_v20(raw, pe, file_at(entry, 0x60)) or unwrap_v3(raw, pe, file_at(entry, 0x100))
+    if other:
+        return other
     hdr_va, ndw, seed = stub_constants(file_at(entry, 0x60))
     hdr = xor_chain(file_at(hdr_va, 4 * ndw), seed)
     word = lambda b, o: struct.unpack_from('<I', b, o)[0]   # noqa: E731
@@ -242,6 +375,13 @@ def unwrap(raw):
     appid = hdr[H_APPID:H_APPID + 12].split(b'\0')[0].decode('ascii', 'replace')
     if appid.isdigit() and int(appid) != f['appid']:
         raise StubError('payload app id %d does not match the header\'s %s' % (f['appid'], appid))
+    if f['flags'] & FLAG_CODE_NOT_ENCRYPTED:
+        # The code-range fields are unused then (SimCity 4 reads them all from
+        # payload+0), so the code section is the one holding the OEP.
+        code = next((s for s in pe.sections if s.contains_rva(f['oep'] - base)), None)
+        if code is None:
+            raise StubError('OEP 0x%08X is outside every section' % f['oep'])
+        f['code_va'], f['code_size'] = base + code.VirtualAddress, code.SizeOfRawData
     code = next((s for s in pe.sections if s.VirtualAddress == f['code_va'] - base), None)
     if code is None:
         raise StubError('code VA 0x%08X is not the start of a section' % f['code_va'])
@@ -304,6 +444,12 @@ def selftest():
         'f6c1028915386d0410a33c6d0410')
     assert drm_field_offsets(b'\xcc' * 16 + drm, 0x03C1C421) == dict(zip(
         DRM_FIELDS, (0xDF8, 0xE54, 0x6EC, 0xC98, 0xB34, 0x574, 0xBAC)))
+    # SimCity 4's steamdrm.dll (code not encrypted): the unused fields are [eax+0], still found.
+    sc4 = bytes.fromhex(
+        '8138ef5360d674076a51e9790300008b88d0080000890d286d04108b909c0200008915246d04108b90d40d'
+        '000089152c6d04108b90000000008915306d04108b90000000008915346d04108d90000000000500000000'
+        'f6c1028915386d0410a33c6d0410')
+    assert drm_field_offsets(sc4, 0xD66053EF) == dict(zip(DRM_FIELDS, (0x8D0, 0x29C, 0xDD4, 0, 0, 0, 0)))
     try:
         stub_constants(b'\x55\x8b\xec' + bytes(0x60))
         raise AssertionError('accepted a plain prologue')
@@ -314,6 +460,30 @@ def selftest():
     m = V20_COPY.match(ut, len(STUB_PROLOGUE))
     assert m and struct.unpack('<2I', m.group(1) + m.group(2)) == (0x10964380, 0xDD)
     assert not V20_COPY.match(stub, len(STUB_PROLOGUE))     # KotOR's stub is not the older one
+
+    # 3.x: both header copies, as the stubs of Shadows of the Empire (and X-Wing
+    # vs TIE Fighter, with 0xD0) and of X-Wing hold them, 0x80 into the entry
+    # bytes where the stub's main function starts; then each layout's code as a
+    # round trip (stolen first block + section, PKCS#7).
+    pad = bytes(0x80 - len(V3_PROLOGUE))
+    assert v3_header_size(V3_PROLOGUE + pad + bytes.fromhex('558bec81ece404000053' '68f00000008d8310ffffff50')) == 0xF0
+    assert v3_header_size(V3_PROLOGUE + pad + bytes.fromhex('558bec81ece404000053' '68d00000008d8330ffffff50')) == 0xD0
+    assert v3_header_size(V3_PROLOGUE + pad + bytes.fromhex(
+        '558bec81ec4008000056c785c0fefffff00000008d8540faffff898588fdffff8b4d0881e9f0000000')) == 0xF0
+    try:
+        v3_header_size(V3_PROLOGUE + bytes(0x100))
+        raise AssertionError('found a header copy in zeros')
+    except StubError:
+        pass
+    key, iv = bytes(range(32)), bytes(range(16, 32))
+    code = bytes(range(256)) * 2 + b'\xc3' * 16
+    enc_iv = Cipher(algorithms.AES(key), modes.ECB()).encryptor().update(iv)
+    ct = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor().update(code + b'\x10' * 16)
+    for sig, lay in V3_LAYOUTS.items():
+        hdr = bytearray(lay['size'])
+        hdr[lay['aes_key']:lay['aes_key'] + 32], hdr[lay['aes_iv']:lay['aes_iv'] + 16] = key, enc_iv
+        hdr[lay['first_block']:lay['first_block'] + 16] = ct[:16]
+        assert v3_decrypt_code(bytes(hdr), ct[16:], len(code), lay) == code, hex(sig)
     print('steamstub selftest: ok')
 
 
@@ -333,7 +503,8 @@ def main():
         print('SteamStub 2.x: app %d, header 0x%08X, steamdrm.dll 0x%08X (0x%X bytes)'
               % (info['appid'], info['header_va'], info['drm_va'], info['drm_size']))
     else:
-        print('SteamStub %s: app %d, header 0x%08X' % (info['variant'], info['appid'], info['header_va']))
+        sig = ' (signature 0x%08X)' % info['signature'] if 'signature' in info else ''
+        print('SteamStub %s%s: app %d, header 0x%08X' % (info['variant'], sig, info['appid'], info['header_va']))
     print('  %s 0x%08X+0x%X %s; OEP 0x%08X' % (
         info['section'], info['code_va'], info['code_size'],
         'decrypted (%s)' % info['encryption'] if info['encryption'] else 'not encrypted', info['oep']))

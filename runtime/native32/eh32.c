@@ -32,10 +32,32 @@
  * so the host's crash report sees it as before.
  *
  * Included at the end of native32.c, so hosts need no change to their build.
+ * Another recomp32 host (Gunman's, Sven Co-op's) compiles it on its own with
+ * EH32_STANDALONE defined, calls eh32_standalone_init() before guest code
+ * runs, and sends RaiseException(0xE06D7363, ...) to native32_cxx_raise.
+ * native32's __try/__except frames (seh32.c) and callback guards are not
+ * there, so only C++ frames are caught.
  *
- * ponytail: C++ frames only. A __try/__except (SEH, _except_handler3) frame
- * is skipped, not asked: its filter could catch a C++ throw, and its __finally
- * blocks do not run on the way past. Add when a title catches that way.
+ * A frame's ebp is the record + 12 whichever way its function was compiled:
+ * with `push ebp; mov ebp, esp` first, that is the function's own ebp (entry
+ * esp - 4); in a frame-pointer-omitted function (VC6 /O2 builds most C++
+ * frames that way: 488 of 489 in Galactic Battlegrounds) it is entry esp
+ * itself. The lifter says which (RECOMP_EH_FRAME's `off`).
+ *
+ * A game with the CRT linked in statically has no _CxxThrowException import:
+ * its own copy raises 0xE06D7363 with RaiseException, and native32_cxx_raise
+ * takes that to the same dispatch.
+ *
+ * __try/__except (_except_handler3) frames are guest code end to end, run by
+ * seh32.c over the guest's chain. The one step that is not an ordinary call
+ * is the handler's entry into the __except block, an indirect call to an
+ * address inside the function that installed the frame; recomp_eh_jump below
+ * takes it back to that body's landing pad, as it does __CxxFrameHandler's
+ * jump to a catch's continuation when the guest's own frame handler runs.
+ *
+ * ponytail: the C++ dispatch skips __try frames, not asks them: a filter
+ * could take a C++ throw, and __finally blocks do not run on the way past.
+ * Add when a title catches that way.
  */
 /* Built two ways: as part of native32.c on Windows (the flat 32-bit host, a
  * guest address IS a host address), and on its own for a host that keeps the
@@ -68,6 +90,11 @@ static int eh_readable(uint32_t va, uint32_t n) {
 #endif
 }
 
+#ifdef EH32_STANDALONE
+#include <setjmp.h>
+static const int seh_trace = 0;   /* native32's seh32.c */
+#endif
+
 #define EH_MAGIC_VC6   0x19930520u
 #define EH_MAGIC_VC7   0x19930521u
 #define EH_MAGIC_VC8   0x19930522u
@@ -84,16 +111,78 @@ void recomp_eh_pop(recomp_ehframe_t* f) {
         if (p == f) { t_frames = f->prev; return; }
 }
 
-/* The FuncInfo a C++ frame's handler stub names, or 0 if it is not one. */
+/* Guest setjmp/longjmp. The guest's setjmp saves its caller's registers and
+ * esp, and longjmp puts them back and returns from setjmp a second time: in
+ * a lifted program that is a jump into the middle of a body further up the
+ * host stack. The caller of setjmp gets a landing pad like a catching frame
+ * (a label after the call), and the host's longjmp shim finds it here: the
+ * newest frame entered above the saved esp is the one that called setjmp.
+ * House of the Dead's task scheduler (sub_0043E354) is run this way. */
+recomp_ehframe_t* recomp_eh_owner(uint32_t esp) {
+    for (recomp_ehframe_t* f = t_frames; f; f = f->prev)
+        if (f->entry_esp > esp) return f;
+    return NULL;
+}
+
+void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume) {
+    t_frames = f;
+    f->resume = resume;
+    g_cur_func = f->func;
+    longjmp(f->jb, 1);
+}
+
+/* The frame whose handlers use guest ebp `ebp`: its body is the one live on
+ * the host stack. */
+static recomp_ehframe_t* eh_frame_at(uint32_t ebp) {
+    for (recomp_ehframe_t* f = t_frames; f; f = f->prev)
+        if (f->entry_esp == ebp + f->off) return f;
+    return NULL;
+}
+
+/* The frame whose body continues at `va` with guest ebp `ebp`, or NULL. */
+recomp_ehframe_t* recomp_eh_find(uint32_t va, uint32_t ebp) {
+    for (recomp_ehframe_t* f = t_frames; f; f = f->prev) {
+        if (!f->resume_at || f->entry_esp != ebp + f->off) continue;
+        for (const uint32_t* r = f->resume_at; *r; r++)
+            if (*r == va) return f;
+    }
+    return NULL;
+}
+
+static int eh_trace = -1;
+
+/* recomp_eh_jump_hook: a guest handler continuing at `va` with the frame's
+ * ebp. Only an address the frame lists, so a genuinely unresolved target is
+ * still reported as one. */
+static int recomp_eh_jump(uint32_t va) {
+    if (eh_trace < 0) eh_trace = getenv("NATIVE32_TRACE_EH") != NULL;
+    if (eh_trace > 0 || seh_trace > 0)
+        fprintf(stderr, "[eh32] miss at 0x%08X with ebp 0x%08X: is it a handler's continuation?\n", va, g_ebp);
+    recomp_ehframe_t* f = recomp_eh_find(va, g_ebp);
+    if (!f) return 0;
+    if (eh_trace > 0)
+        fprintf(stderr, "[eh32] continue at 0x%08X in sub_%08X (ebp 0x%08X)\n", va, f->func, g_ebp);
+    recomp_eh_resume(f, va);
+    return 0;
+}
+
+/* The FuncInfo a C++ frame's handler stub names, or 0 if it is not one. The
+ * stub is `mov eax, FuncInfo; jmp __CxxFrameHandler`, after a /GS cookie
+ * check in VC8 and later, so the mov is looked for in its first 40 bytes. */
 static uint32_t funcinfo(uint32_t handler) {
-    if (!eh_readable(handler, 11)) return 0;
+    /* The handler is `mov eax, FuncInfo; jmp __CxxFrameHandler`, after a
+     * prologue of a few instructions in VC8+ frames (__EH_prolog3 and the
+     * like): looked for in its first 40 bytes. */
+    if (!eh_readable(handler, 47)) return 0;
     const uint8_t* h = (const uint8_t*)(uintptr_t)ADDR(handler);
-    if (h[0] != 0xB8) return 0;
-    if (h[5] != 0xE9 && !(h[5] == 0xFF && h[6] == 0x25)) return 0;
-    uint32_t fi = MEM32(handler + 1);
-    if (!eh_readable(fi, 20)) return 0;
-    uint32_t magic = MEM32(fi);
-    return magic == EH_MAGIC_VC6 || magic == EH_MAGIC_VC7 || magic == EH_MAGIC_VC8 ? fi : 0;
+    for (int k = 0; k < 40; k++) {
+        if (h[k] != 0xB8 || (h[k + 5] != 0xE9 && !(h[k + 5] == 0xFF && h[k + 6] == 0x25))) continue;
+        uint32_t fi = MEM32(handler + (uint32_t)k + 1);
+        if (!eh_readable(fi, 20)) continue;
+        uint32_t magic = MEM32(fi);
+        if (magic == EH_MAGIC_VC6 || magic == EH_MAGIC_VC7 || magic == EH_MAGIC_VC8) return fi;
+    }
+    return 0;
 }
 
 /* Run guest code at va as MSVC's _CallSettingFrame does: ebp = the frame's,
@@ -160,6 +249,13 @@ static void bind_catch_object(uint32_t handler, uint32_t ct, uint32_t obj, uint3
     }
 }
 
+/* NATIVE32_TRACE_EH=1: one line per guest throw, and where it lands. */
+
+static const char* throw_type(uint32_t info) {
+    uint32_t arr = info ? MEM32(info + 12) : 0;
+    return arr && MEM32(arr) ? (const char*)(uintptr_t)ADDR(MEM32(MEM32(arr + 4) + 4) + 8) : "?";
+}
+
 static int dispatch(uint32_t obj, uint32_t info) {
     uint32_t top = MEM32(g_fs_base);
     for (uint32_t rec = top; rec && rec != 0xFFFFFFFFu; rec = MEM32(rec)) {
@@ -177,6 +273,9 @@ static int dispatch(uint32_t obj, uint32_t info) {
                 uint32_t type = MEM32(h + 4);
                 uint32_t ct = type ? catchable(info, type) : 0;
                 if (type && !ct) continue;
+                if (eh_trace)
+                    fprintf(stderr, "[eh32] %s caught by the frame at 0x%08X (catch funclet 0x%08X)\n",
+                            throw_type(info), rec + 12, MEM32(h + 12));
                 /* Caught: unwind everything above, then this frame to the try. */
                 for (uint32_t r = top; r != rec; r = MEM32(r)) {
                     uint32_t f = funcinfo(MEM32(r + 4));
@@ -193,14 +292,12 @@ static int dispatch(uint32_t obj, uint32_t info) {
                 t_cur_obj = prev_obj, t_cur_info = prev_info;
                 /* The catch returned: continue in the frame's own function,
                  * on its stack as its prologue left it ([ebp-0x10]). */
-                for (recomp_ehframe_t* f = t_frames; f; f = f->prev) {
-                    if (f->entry_esp != ebp + 4) continue;
-                    t_frames = f;
+                recomp_ehframe_t* f = eh_frame_at(ebp);
+                if (f) {
                     g_ebp = ebp;
                     g_esp = MEM32(ebp - 0x10);
                     g_eax = resume;
-                    f->resume = resume;
-                    longjmp(f->jb, 1);
+                    recomp_eh_resume(f, resume);
                 }
                 fprintf(stderr, "[eh32] frame 0x%08X caught, but no lifted body owns it (resume 0x%08X)\n",
                         ebp, resume);
@@ -245,7 +342,7 @@ static int foreign_throw_filter(EXCEPTION_POINTERS* ep, uint32_t* obj, uint32_t*
 
 static void foreign_throw(uint32_t obj, uint32_t info, const char* callee) {
     uint32_t ct = MEM32(MEM32(info + 12) + 4);
-    const char* type = (const char*)(uintptr_t)(MEM32(ct + 4) + 8);
+    const char* type = (const char*)(uintptr_t)ADDR(MEM32(ct + 4) + 8);
     dispatch(obj, info);                                    /* returns only if nothing catches */
     fprintf(stderr, "\n[eh32] %s threw %s and nothing in the guest catches it (called from sub_%08X)\n",
             callee, type, g_cur_func);
@@ -259,12 +356,16 @@ typedef void (__stdcall *cxx_throw_t)(void*, void*);
 /* _CxxThrowException(object, ThrowInfo), stdcall, in the lifted model. */
 void native32_shim_CxxThrowException(void) {
     uint32_t obj = MEM32(g_esp + 4), info = MEM32(g_esp + 8);
+    if (eh_trace < 0) eh_trace = getenv("NATIVE32_TRACE_EH") != NULL;
+    if (eh_trace)
+        fprintf(stderr, "[eh32] %s 0x%08X from sub_%08X%s\n", info ? "throw" : "rethrow",
+                info ? obj : t_cur_obj, g_cur_func, !info && !t_cur_info ? " with no exception active" : "");
     if (!info) obj = t_cur_obj, info = t_cur_info;          /* `throw;` */
     g_esp += 4;                                             /* the call's return address */
     if (info) dispatch(obj, info);
-    /* Nothing in the guest catches it. */
+    /* Nothing in the guest catches it: the host's crash report does. */
+    if (eh_trace) fprintf(stderr, "[eh32] %s: no guest frame catches it\n", throw_type(info));
 #ifdef _WIN32
-    /* The host's crash report sees the real throw. */
     static cxx_throw_t real;
     if (!real) real = (cxx_throw_t)GetProcAddress(LoadLibraryA("msvcrt.dll"), "_CxxThrowException");
     real((void*)(uintptr_t)obj, (void*)(uintptr_t)info);
@@ -278,3 +379,102 @@ void native32_shim_CxxThrowException(void) {
     }
 #endif
 }
+
+#ifndef EH32_STANDALONE
+/* msvcrt's setjmp and longjmp, imported. The real ones save and restore the
+ * host's registers at the bridge, so a guest longjmp landed in the host
+ * (Unreal Tournament 2004's Karma: qhull reports a degenerate hull with
+ * longjmp back to qh_new_qhull's setjmp, and the process faulted). These keep
+ * the guest's: setjmp stores its caller's ebx/esi/edi/ebp and the esp it
+ * returns with; longjmp puts them back and resumes the body that owns that
+ * esp (the newest landing pad entered above it) after its call to setjmp,
+ * through the landing
+ * pad the lifter gives every setjmp call site (tools/lift/drive32.py puts the
+ * site in the body's resume list). The buffer is the guest's own jmp_buf (16
+ * dwords); only these two read it.
+ * ponytail: one setjmp call site per function is told apart; a function with
+ * two resumes at the first. */
+static int is_setjmp_site(uint32_t va) {
+    static uint32_t sj[3];
+    uint32_t slot;
+    if (!sj[0]) sj[0] = native32_shim_va("_setjmp3"), sj[1] = native32_shim_va("_setjmp"),
+                sj[2] = native32_shim_va("setjmp");
+    if (MEM8(va - 6) == 0xFF && MEM8(va - 5) == 0x15) slot = MEM32(va - 4);   /* call dword ptr [slot] */
+    else if (MEM8(va - 5) == 0xE8) {                                          /* call thunk: jmp [slot] */
+        uint32_t t = va + MEM32(va - 4);
+        if (!native32_in_guest(t) || MEM8(t) != 0xFF || MEM8(t + 1) != 0x25) return 0;
+        slot = MEM32(t + 2);
+    } else return 0;
+    uint32_t target = native32_in_guest(slot) ? MEM32(slot) : 0;
+    return target && (target == sj[0] || target == sj[1] || target == sj[2]);
+}
+
+/* _setjmp3(jmp_buf, count, ...), _setjmp(jmp_buf): cdecl */
+void native32_shim_setjmp(void) {
+    uint32_t jb = MEM32(g_esp + 4);
+    MEM32(jb) = g_ebp, MEM32(jb + 4) = g_ebx, MEM32(jb + 8) = g_edi, MEM32(jb + 12) = g_esi;
+    MEM32(jb + 16) = g_esp + 4;                             /* esp once setjmp has returned */
+    MEM32(jb + 20) = g_cur_func;                            /* for the report: often the import thunk */
+    g_eax = 0;
+    g_esp += 4;
+}
+
+/* longjmp(jmp_buf, value): cdecl, never returns */
+void native32_shim_longjmp(void) {
+    uint32_t jb = MEM32(g_esp + 4), val = MEM32(g_esp + 8), esp = MEM32(jb + 16), func = MEM32(jb + 20);
+    recomp_ehframe_t* f = recomp_eh_owner(esp);
+    uint32_t resume = 0;
+    for (const uint32_t* r = f ? f->resume_at : NULL; r && *r && !resume; r++)
+        if (is_setjmp_site(*r)) resume = *r;
+    if (!resume) {
+        fprintf(stderr, "[longjmp] buffer 0x%08X (esp 0x%08X, sub_%08X): no lifted setjmp site to resume\n",
+                jb, esp, func);
+        TerminateProcess(GetCurrentProcess(), 3);
+    }
+    g_ebp = MEM32(jb), g_ebx = MEM32(jb + 4), g_edi = MEM32(jb + 8), g_esi = MEM32(jb + 12);
+    g_esp = esp;
+    g_eax = val ? val : 1;
+    recomp_eh_resume(f, resume);
+}
+#endif
+
+/* RaiseException(0xE06D7363, ...): a throw from a statically linked CRT's
+ * _CxxThrowException. ExceptionInformation is {magic, object, ThrowInfo}.
+ * Returns only if no guest frame catches it. */
+int native32_cxx_raise(uint32_t n, uint32_t args) {
+    if (eh_trace < 0) eh_trace = getenv("NATIVE32_TRACE_EH") != NULL;
+    if (n < 3 || !args) return 0;
+    uint32_t magic = MEM32(args), obj = MEM32(args + 4), info = MEM32(args + 8);
+    if (magic != EH_MAGIC_VC6 && magic != EH_MAGIC_VC7 && magic != EH_MAGIC_VC8) return 0;
+    if (eh_trace)
+        fprintf(stderr, "[eh32] raise %s 0x%08X (first word 0x%08X) from sub_%08X\n",
+                info ? throw_type(info) : "(rethrow)", obj, obj ? MEM32(obj) : 0, g_cur_func);
+    if (!info) obj = t_cur_obj, info = t_cur_info;          /* `throw;` */
+    if (info) dispatch(obj, info);
+    if (eh_trace) fprintf(stderr, "[eh32] %s: no guest frame catches it\n", throw_type(info));
+#ifndef EH32_STANDALONE
+    if (t_cb_guard) {
+        /* Inside a callback: unwind the guest frames it entered and end it
+         * (cb_run's guard). */
+        cb_guard_t* g = t_cb_guard;
+        for (uint32_t r = MEM32(g_fs_base); r && r != 0xFFFFFFFFu && r != g->chain; r = MEM32(r)) {
+            uint32_t f = funcinfo(MEM32(r + 4));
+            if (f) unwind_to(r, f, -1);
+        }
+        MEM32(g_fs_base) = g->chain;
+        t_frames = g->frames;
+        longjmp(g->jb, 1);
+    }
+#endif
+    return 0;
+}
+
+#ifdef EH32_STANDALONE
+/* Set once, before any guest code runs. */
+void eh32_standalone_init(void) { recomp_eh_jump_hook = recomp_eh_jump; }
+#else
+static struct recomp_ehframe* eh32_frames(void) { return t_frames; }
+
+/* Set once, before any guest code runs (native32_init). */
+static void eh32_init(void) { recomp_eh_jump_hook = recomp_eh_jump; recomp_trap_hook = seh_trap; }
+#endif

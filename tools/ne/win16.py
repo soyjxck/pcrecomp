@@ -94,8 +94,9 @@ _CATEGORY_BY_MODULE = {
 _SEED = {
     'KERNEL': {
         5: 'LocalAlloc', 6: 'LocalLock', 7: 'LocalFree', 8: 'LocalUnlock',
-        15: 'GlobalAlloc', 16: 'GlobalFree', 17: 'GlobalReAlloc', 18: 'GlobalLock',
-        19: 'GlobalUnlock', 20: 'GlobalSize', 23: 'LockSegment', 24: 'UnlockSegment',
+        15: 'GlobalAlloc', 16: 'GlobalReAlloc', 17: 'GlobalFree', 18: 'GlobalLock',
+        19: 'GlobalUnlock', 20: 'GlobalSize', 21: 'GlobalHandle', 22: 'GlobalFlags',
+        23: 'LockSegment', 24: 'UnlockSegment',
         30: 'WaitEvent', 47: 'GetModuleHandle', 49: 'GetModuleFileName',
         50: 'GetProcAddress', 51: 'MakeProcInstance', 52: 'FreeProcInstance',
         74: 'OpenFile', 81: '_lclose', 82: '_lread', 83: '_lcreat', 84: '_llseek',
@@ -103,6 +104,9 @@ _SEED = {
         91: 'InitTask', 95: 'LoadLibrary', 96: 'FreeLibrary', 97: 'GetTempDrive',
         127: 'GetPrivateProfileInt', 128: 'GetPrivateProfileString',
         129: 'WritePrivateProfileString', 130: 'GetProfileInt', 131: 'GetProfileString',
+        132: 'GetWinFlags', 170: 'AllocCStoDSAlias', 171: 'AllocDStoCSAlias',
+        175: 'AllocSelector', 176: 'FreeSelector', 177: 'PrestoChangoSelector',
+        184: 'GlobalDOSAlloc', 185: 'GlobalDOSFree',
     },
     'GDI': {
         27: 'CreateCompatibleDC', 31: 'SetPixel', 34: 'BitBlt', 35: 'StretchBlt',
@@ -137,7 +141,7 @@ PURGE = {
     # unreadable, so every ball plotted as colour 0 (a black cat on black).
     # HMI Sound Operating System: PASCAL too -- the call sites push and never
     # 'add sp' afterwards.
-    ('SOSLIB03', 'SOSDIGIDETECTINIT'): 4, ('SOSLIB03', 'SOSDIGIUSERSERVICE'): 2,
+    ('SOSLIB03', 'SOSDIGIDETECTINIT'): 6, ('SOSLIB03', 'SOSDIGIUSERSERVICE'): 2,
     ('USER', 'GETCURSORPOS'): 4,        ('USER', 'BRINGWINDOWTOTOP'): 2,
     ('USER', 'CHECKDLGBUTTON'): 6,      ('USER', 'DESTROYICON'): 2,
     ('USER', 'ENABLEWINDOW'): 4,        ('USER', 'GETACTIVEWINDOW'): 0,
@@ -230,7 +234,11 @@ PURGE = {
     ('GDI', 'GETSTOCKOBJECT'): 2, ('GDI', 'GETTEXTEXTENT'): 8,
     # ---- MMSYSTEM ----
     ('MMSYSTEM', 'SNDPLAYSOUND'): 6, ('MMSYSTEM', 'TIMEGETDEVCAPS'): 6,
-    ('MMSYSTEM', 'TIMEGETTIME'): 0,
+    ('MMSYSTEM', 'TIMEGETTIME'): 0, ('MMSYSTEM', 'MCISENDSTRING'): 12,
+    ('GDI', 'SETTEXTJUSTIFICATION'): 6,
+    # Johnny Castaway (SCRANTIC.SCR, 1992).
+    ('GDI', 'SETPIXEL'): 10, ('GDI', 'CREATEBITMAPINDIRECT'): 4,
+    ('GDI', 'CREATEDIBPATTERNBRUSH'): 4,
     # ---- TOOLHELP ----
     ('TOOLHELP', 'GLOBALENTRYHANDLE'): 6, ('TOOLHELP', 'TIMERCOUNT'): 4,
     # ---- WIN87EM ---- (FP emulator hook; not a PASCAL call, no arg purge)
@@ -257,6 +265,193 @@ PURGE = {
 # walk lands in the wrong tile.
 SELECTOR_STEP = 1       # selector delta per 64 KB tile in the host model
 WINFLAGS = 0x0403       # WF_ENHANCED | WF_PMODE | WF_80x87, as GetWinFlags reports
+
+
+# Space Bucks (Sierra, 1996). The GDI/USER/WinG sizes are the documented
+# Win16 prototypes. Smacker (SMACKW16) and Miles (WAIL16) are imported BY
+# NAME; their sizes are each export's own `retf N`, read off the shipped DLLs
+# (spacebucks-recomp tools/dll_purges.py).
+PURGE.update({
+    # CivNet: from the Windows 3.1 SDK prototypes,
+    # checked against CIVNET.EXE's call sites (civnet-recomp tools/callsite_purges.py).
+    ('COMMDLG', 'COMMDLGEXTENDEDERROR'): 0,
+    ('GDI', 'ENUMFONTFAMILIES'): 14, ('GDI', 'GETBITMAPDIMENSIONEX'): 6,
+    ('GDI', 'GETTEXTALIGN'): 2, ('GDI', 'GETTEXTEXTENTPOINT'): 12,
+    ('KERNEL', 'ISBADHUGEREADPTR'): 8, ('KERNEL', 'ISBADSTRINGPTR'): 6,
+    ('MMSYSTEM', 'MCIGETDEVICEID'): 4, ('MMSYSTEM', 'MCISENDCOMMAND'): 12,
+    ('TOOLHELP', 'MEMMANINFO'): 4, ('TOOLHELP', 'MODULEFINDHANDLE'): 6,
+    ('TOOLHELP', 'STACKTRACECSIPFIRST'): 12, ('TOOLHELP', 'STACKTRACENEXT'): 4,
+    ('USER', 'CREATECARET'): 8, ('USER', 'DESTROYCARET'): 0, ('USER', 'HIDECARET'): 2,
+    ('USER', 'SHOWCARET'): 2, ('USER', 'GETFREESYSTEMRESOURCES'): 2,
+    ('USER', 'MAPWINDOWPOINTS'): 10, ('USER', 'SCROLLWINDOWEX'): 22, ('USER', 'SHOWSCROLLBAR'): 6,
+    # The serial port (modem play).
+    ('USER', 'OPENCOMM'): 8, ('USER', 'CLOSECOMM'): 2, ('USER', 'READCOMM'): 8,
+    ('USER', 'WRITECOMM'): 8, ('USER', 'FLUSHCOMM'): 4, ('USER', 'GETCOMMERROR'): 6,
+    ('USER', 'GETCOMMSTATE'): 6, ('USER', 'SETCOMMSTATE'): 4, ('USER', 'GETCOMMEVENTMASK'): 4,
+    ('USER', 'SETCOMMEVENTMASK'): 4, ('USER', 'ENABLECOMMNOTIFICATION'): 8,
+    ('USER', 'ESCAPECOMMFUNCTION'): 4, ('USER', 'SETCOMMBREAK'): 2, ('USER', 'CLEARCOMMBREAK'): 2,
+    ('USER', 'UNGETCOMMCHAR'): 4,
+})
+
+PURGE.update({
+    ('GDI', 'ANIMATEPALETTE'): 10,     ('GDI', 'SETPALETTEENTRIES'): 10,
+    ('GDI', 'CREATEPOLYGONRGN'): 8,    ('GDI', 'DPTOLP'): 8,
+    ('GDI', 'GETMAPMODE'): 2,          ('GDI', 'PTINREGION'): 6,
+    ('USER', 'GETWINDOWDC'): 2,
+    ('WING', 'WINGGETDIBPOINTER'): 6,  ('WING', 'WINGSETDIBCOLORTABLE'): 10,
+    ('WING', 'WINGGETDIBCOLORTABLE'): 10, ('WING', 'WINGBITBLT'): 16,
+    ('WING', 'WINGCREATEHALFTONEPALETTE'): 0, ('WING', 'WINGCREATEHALFTONEBRUSH'): 6,
+    ('SMACKW16', 'DISPDIBPROC'): 10,
+    ('SMACKW16', 'SMACKBUFFERBLIT'): 18,
+    ('SMACKW16', 'SMACKBUFFERCLEAR'): 6,
+    ('SMACKW16', 'SMACKBUFFERCLOSE'): 4,
+    ('SMACKW16', 'SMACKBUFFERCOPYPALETTE'): 10,
+    ('SMACKW16', 'SMACKBUFFERFOCUSED'): 4,
+    ('SMACKW16', 'SMACKBUFFERFROMSCREEN'): 10,
+    ('SMACKW16', 'SMACKBUFFERGET'): 8,
+    ('SMACKW16', 'SMACKBUFFERNEWPALETTE'): 10,
+    ('SMACKW16', 'SMACKBUFFEROPEN'): 12,
+    ('SMACKW16', 'SMACKBUFFERSETPALETTE'): 4,
+    ('SMACKW16', 'SMACKBUFFERSTRING'): 6,
+    ('SMACKW16', 'SMACKBUFFERTOBUFFER'): 20,
+    ('SMACKW16', 'SMACKBUFFERTOBUFFERTRANS'): 22,
+    ('SMACKW16', 'SMACKCLOSE'): 4,
+    ('SMACKW16', 'SMACKCOLORREMAP'): 16,
+    ('SMACKW16', 'SMACKCOLORTRANS'): 8,
+    ('SMACKW16', 'SMACKDOFRAME'): 4,
+    ('SMACKW16', 'SMACKFRAMERATE'): 4,
+    ('SMACKW16', 'SMACKGET'): 8,
+    ('SMACKW16', 'SMACKGETTRACKDATA'): 12,
+    ('SMACKW16', 'SMACKGOTO'): 8,
+    ('SMACKW16', 'SMACKNEXTFRAME'): 4,
+    ('SMACKW16', 'SMACKOPEN'): 12,
+    ('SMACKW16', 'SMACKSIMULATE'): 4,
+    ('SMACKW16', 'SMACKSOUNDCHECK'): 0,
+    ('SMACKW16', 'SMACKSOUNDINTRACK'): 8,
+    ('SMACKW16', 'SMACKSOUNDONOFF'): 8,
+    ('SMACKW16', 'SMACKSOUNDUSEMSS'): 4,
+    ('SMACKW16', 'SMACKSUMMARY'): 8,
+    ('SMACKW16', 'SMACKTOBUFFER'): 28,
+    ('SMACKW16', 'SMACKTOBUFFERRECT'): 8,
+    ('SMACKW16', 'SMACKTOSCREEN'): 24,
+    ('SMACKW16', 'SMACKVOLUMEPAN'): 16,
+    ('SMACKW16', 'SMACKWAIT'): 4,
+    ('WAIL16', 'AIL_ACTIVE_SAMPLE_COUNT'): 4,
+    ('WAIL16', 'AIL_ACTIVE_SEQUENCE_COUNT'): 4,
+    ('WAIL16', 'AIL_ALLOCATE_FILE_SAMPLE'): 12,
+    ('WAIL16', 'AIL_ALLOCATE_SAMPLE_HANDLE'): 4,
+    ('WAIL16', 'AIL_ALLOCATE_SEQUENCE_HANDLE'): 4,
+    ('WAIL16', 'AIL_BACKGROUND'): 0,
+    ('WAIL16', 'AIL_BRANCH_INDEX'): 8,
+    ('WAIL16', 'AIL_CHANNEL_NOTES'): 8,
+    ('WAIL16', 'AIL_CONTROLLER_VALUE'): 12,
+    ('WAIL16', 'AIL_CREATE_WAVE_SYNTHESIZER'): 16,
+    ('WAIL16', 'AIL_DELAY'): 4,
+    ('WAIL16', 'AIL_DESTROY_WAVE_SYNTHESIZER'): 4,
+    ('WAIL16', 'AIL_DIGITAL_MASTER_VOLUME'): 4,
+    ('WAIL16', 'AIL_END_SAMPLE'): 4,
+    ('WAIL16', 'AIL_END_SEQUENCE'): 4,
+    ('WAIL16', 'AIL_GET_PREFERENCE'): 4,
+    ('WAIL16', 'AIL_INIT_SAMPLE'): 4,
+    ('WAIL16', 'AIL_INIT_SEQUENCE'): 12,
+    ('WAIL16', 'AIL_LAST_ERROR'): 0,
+    ('WAIL16', 'AIL_LOAD_SAMPLE_BUFFER'): 16,
+    ('WAIL16', 'AIL_LOCK'): 0,
+    ('WAIL16', 'AIL_LOCK_CHANNEL'): 4,
+    ('WAIL16', 'AIL_MAP_SEQUENCE_CHANNEL'): 12,
+    ('WAIL16', 'AIL_MIDIOUTCLOSE'): 4,
+    ('WAIL16', 'AIL_MIDIOUTOPEN'): 12,
+    ('WAIL16', 'AIL_MINIMUM_SAMPLE_BUFFER_SIZE'): 12,
+    ('WAIL16', 'AIL_REGISTER_BEAT_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_EOB_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_EOF_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_EOS_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_EVENT_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_ICA_ARRAY'): 8,
+    ('WAIL16', 'AIL_REGISTER_PREFIX_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_SEQUENCE_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_SOB_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_TIMBRE_CALLBACK'): 8,
+    ('WAIL16', 'AIL_REGISTER_TIMER'): 4,
+    ('WAIL16', 'AIL_REGISTER_TRIGGER_CALLBACK'): 8,
+    ('WAIL16', 'AIL_RELEASE_ALL_TIMERS'): 0,
+    ('WAIL16', 'AIL_RELEASE_CHANNEL'): 8,
+    ('WAIL16', 'AIL_RELEASE_SAMPLE_HANDLE'): 4,
+    ('WAIL16', 'AIL_RELEASE_SEQUENCE_HANDLE'): 4,
+    ('WAIL16', 'AIL_RELEASE_TIMER_HANDLE'): 4,
+    ('WAIL16', 'AIL_RESUME_SAMPLE'): 4,
+    ('WAIL16', 'AIL_RESUME_SEQUENCE'): 4,
+    ('WAIL16', 'AIL_SAMPLE_BUFFER_READY'): 4,
+    ('WAIL16', 'AIL_SAMPLE_LOOP_COUNT'): 4,
+    ('WAIL16', 'AIL_SAMPLE_PAN'): 4,
+    ('WAIL16', 'AIL_SAMPLE_PLAYBACK_RATE'): 4,
+    ('WAIL16', 'AIL_SAMPLE_POSITION'): 4,
+    ('WAIL16', 'AIL_SAMPLE_STATUS'): 4,
+    ('WAIL16', 'AIL_SAMPLE_USER_DATA'): 8,
+    ('WAIL16', 'AIL_SAMPLE_VOLUME'): 4,
+    ('WAIL16', 'AIL_SEND_CHANNEL_VOICE_MESSAGE'): 20,
+    ('WAIL16', 'AIL_SEND_SYSEX_MESSAGE'): 8,
+    ('WAIL16', 'AIL_SEQUENCE_LOOP_COUNT'): 4,
+    ('WAIL16', 'AIL_SEQUENCE_POSITION'): 12,
+    ('WAIL16', 'AIL_SEQUENCE_STATUS'): 4,
+    ('WAIL16', 'AIL_SEQUENCE_TEMPO'): 4,
+    ('WAIL16', 'AIL_SEQUENCE_USER_DATA'): 8,
+    ('WAIL16', 'AIL_SEQUENCE_VOLUME'): 4,
+    ('WAIL16', 'AIL_SERVE'): 0,
+    ('WAIL16', 'AIL_SET_DIGITAL_MASTER_VOLUME'): 8,
+    ('WAIL16', 'AIL_SET_ERROR'): 4,
+    ('WAIL16', 'AIL_SET_PREFERENCE'): 8,
+    ('WAIL16', 'AIL_SET_SAMPLE_ADDRESS'): 12,
+    ('WAIL16', 'AIL_SET_SAMPLE_FILE'): 12,
+    ('WAIL16', 'AIL_SET_SAMPLE_LOOP_COUNT'): 8,
+    ('WAIL16', 'AIL_SET_SAMPLE_PAN'): 8,
+    ('WAIL16', 'AIL_SET_SAMPLE_PLAYBACK_RATE'): 8,
+    ('WAIL16', 'AIL_SET_SAMPLE_POSITION'): 8,
+    ('WAIL16', 'AIL_SET_SAMPLE_TYPE'): 12,
+    ('WAIL16', 'AIL_SET_SAMPLE_USER_DATA'): 12,
+    ('WAIL16', 'AIL_SET_SAMPLE_VOLUME'): 8,
+    ('WAIL16', 'AIL_SET_SEQUENCE_LOOP_COUNT'): 8,
+    ('WAIL16', 'AIL_SET_SEQUENCE_TEMPO'): 12,
+    ('WAIL16', 'AIL_SET_SEQUENCE_USER_DATA'): 12,
+    ('WAIL16', 'AIL_SET_SEQUENCE_VOLUME'): 12,
+    ('WAIL16', 'AIL_SET_TIMER_DIVISOR'): 8,
+    ('WAIL16', 'AIL_SET_TIMER_FREQUENCY'): 8,
+    ('WAIL16', 'AIL_SET_TIMER_PERIOD'): 8,
+    ('WAIL16', 'AIL_SET_TIMER_USER'): 8,
+    ('WAIL16', 'AIL_SET_XMIDI_MASTER_VOLUME'): 8,
+    ('WAIL16', 'AIL_SHUTDOWN'): 0,
+    ('WAIL16', 'AIL_STARTUP'): 0,
+    ('WAIL16', 'AIL_START_ALL_TIMERS'): 0,
+    ('WAIL16', 'AIL_START_SAMPLE'): 4,
+    ('WAIL16', 'AIL_START_SEQUENCE'): 4,
+    ('WAIL16', 'AIL_START_TIMER'): 4,
+    ('WAIL16', 'AIL_STOP_ALL_TIMERS'): 0,
+    ('WAIL16', 'AIL_STOP_SAMPLE'): 4,
+    ('WAIL16', 'AIL_STOP_SEQUENCE'): 4,
+    ('WAIL16', 'AIL_STOP_TIMER'): 4,
+    ('WAIL16', 'AIL_TRUE_SEQUENCE_CHANNEL'): 8,
+    ('WAIL16', 'AIL_UNLOCK'): 0,
+    ('WAIL16', 'AIL_VOC_EOS'): 4,
+    ('WAIL16', 'AIL_WAVEOUTCLOSE'): 4,
+    ('WAIL16', 'AIL_WAVEOUTOPEN'): 16,
+    ('WAIL16', 'AIL_WAV_EOS'): 4,
+    ('WAIL16', 'AIL_XMIDI_MASTER_VOLUME'): 4,
+    ('WAIL16', 'API_TIMER'): 16,
+    ('WAIL16', 'FILE_ERROR'): 0,
+    ('WAIL16', 'FILE_READ'): 8,
+    ('WAIL16', 'FILE_SIZE'): 4,
+    ('WAIL16', 'FILE_WRITE'): 12,
+    ('WAIL16', 'MEM_ALLOC_LOCK'): 4,
+    ('WAIL16', 'MEM_FREE_LOCK'): 4,
+    ('WAIL16', 'SS_FOREGROUND_SERVICE'): 10,
+    ('WAIL16', 'SS_SERVE'): 4,
+    ('WAIL16', 'SS_WOM_DONE'): 16,
+    ('WAIL16', 'TIME_CALLBACK'): 4,
+    ('WAIL16', 'XDIG_MIDI_TRAP'): 20,
+    ('WAIL16', 'XDIG_TIMB_TRAP'): 12,
+    ('WAIL16', 'XMI_SERVE'): 4,
+    ('WAIL16', '___EXPORTEDSTUB'): 0,
+})
 
 
 def get_value(module: str, api: str):
@@ -310,15 +505,22 @@ def _sanitize(api: str) -> str:
     return ''.join(out)
 
 
-def get_import(module: str, ordinal: int) -> Win16Import:
-    """Resolve a (module, ordinal) import to a Win16Import shim descriptor."""
+def get_import(module: str, ordinal: int, name: str = '') -> Win16Import:
+    """Resolve a (module, ordinal) import to a Win16Import shim descriptor.
+
+    `name` is set for an import BY NAME (the relocation's `name`): then
+    `ordinal` is only an offset into the importer's name table, and the name
+    is the answer. Smacker and Miles' WAIL16 are imported this way."""
     mod = (module or 'UNK').upper()
     cat = _CATEGORY_BY_MODULE.get(mod, 'unknown')
 
     api = None
     known = False
     idamap = _load_map().get(mod)
-    if idamap and ordinal in idamap:
+    if name:
+        api = name
+        known = True
+    elif idamap and ordinal in idamap:
         api = idamap[ordinal]
         known = True
     elif mod in _SEED and ordinal in _SEED[mod]:
@@ -418,6 +620,49 @@ PURGE.update({
     ('USER', 'CALLNEXTHOOKEX'): 10,       # HHOOK, int, WPARAM(2), LPARAM(4)
 })
 
+# ---------------------------------------------------------------------------
+# What SimAnt (Maxis, 1991) reaches that nothing before it did, from the same
+# Win16 signatures. SOUND.DRV is the Windows 1-3 voice-queue API (the PC
+# speaker, or a driver standing in for it), long gone from Win32.
+PURGE.update({
+    ('GDI', 'ADDFONTRESOURCE'): 4,        # LPCSTR
+    ('GDI', 'REMOVEFONTRESOURCE'): 4,     # LPCSTR
+    ('GDI', 'RECTINREGION'): 6,           # HRGN, const RECT FAR*
+    ('GDI', 'SELECTCLIPRGN'): 4,          # HDC, HRGN
+    ('GDI', 'SETMAPPERFLAGS'): 6,         # HDC, DWORD
+    ('GDI', 'SETSYSTEMPALETTEUSE'): 4,    # HDC, UINT
+    ('GDI', 'SETTEXTALIGN'): 4,           # HDC, UINT
+    ('GDI', 'TEXTOUT'): 12,               # HDC, int, int, LPCSTR, int
+    ('KERNEL', 'GLOBALCOMPACT'): 4,       # DWORD
+    ('KERNEL', 'GLOBALLRUNEWEST'): 2,     # HGLOBAL
+    ('KERNEL', 'GLOBALPAGELOCK'): 2,      # HGLOBAL
+    ('KERNEL', 'GLOBALPAGEUNLOCK'): 2,    # HGLOBAL
+    ('KERNEL', 'GLOBALWIRE'): 2,          # HGLOBAL
+    ('KERNEL', 'GLOBALUNWIRE'): 2,        # HGLOBAL
+    ('KERNEL', 'LOCALCOMPACT'): 2,        # UINT
+    ('KERNEL', 'NETBIOSCALL'): 0,         # INT 5Ch passthrough: all in registers
+    ('KEYBOARD', 'MAPVIRTUALKEY'): 4,     # UINT, UINT
+    ('SOUND', 'OPENSOUND'): 0,
+    ('SOUND', 'CLOSESOUND'): 0,
+    ('SOUND', 'STARTSOUND'): 0,
+    ('SOUND', 'SETVOICEQUEUESIZE'): 4,    # int voice, int bytes
+    ('SOUND', 'SETVOICENOTE'): 8,         # int voice, int value, int length, int cdots
+    ('USER', 'ENUMCHILDWINDOWS'): 10,     # HWND, WNDENUMPROC, LPARAM
+    ('USER', 'EQUALRECT'): 8,             # const RECT FAR*, const RECT FAR*
+    ('USER', 'GETPROP'): 6,               # HWND, LPCSTR
+    ('USER', 'SETPROP'): 8,               # HWND, LPCSTR, HANDLE
+    ('USER', 'REMOVEPROP'): 6,            # HWND, LPCSTR
+    ('USER', 'GETSCROLLRANGE'): 12,       # HWND, int, int FAR*, int FAR*
+    ('USER', 'GETTOPWINDOW'): 2,          # HWND
+    ('USER', 'INVERTRECT'): 6,            # HDC, const RECT FAR*
+    ('USER', 'LOADACCELERATORS'): 6,      # HINSTANCE, LPCSTR
+    ('USER', 'TRANSLATEACCELERATOR'): 8,  # HWND, HACCEL, MSG FAR*
+    ('USER', 'SCROLLWINDOW'): 14,         # HWND, int, int, const RECT FAR*, const RECT FAR*
+    ('USER', 'SETSYSCOLORS'): 10,         # int, const int FAR*, const COLORREF FAR*
+    ('USER', 'VALIDATERGN'): 4,           # HWND, HRGN
+    ('USER', 'WVSPRINTF'): 12,            # LPSTR, LPCSTR, const void FAR* (PASCAL, unlike wsprintf)
+})
+
 
 # The dialog/drawing leftovers. Every purge here was read off a real call site
 # (BangBang, 1990) by counting the pushes ahead of the far call, then checked
@@ -487,6 +732,35 @@ PURGE.update({
 _W, _D = 2, 4   # WORD-sized / DWORD-sized argument
 
 _PROTO = {
+    # ---- COMMDLG ---- each takes one far pointer to its struct
+    'COMMDLG.CHOOSECOLOR': [_D],
+    'COMMDLG.CHOOSEFONT': [_D],
+    'COMMDLG.GETOPENFILENAME': [_D],
+    'COMMDLG.GETSAVEFILENAME': [_D],
+    'COMMDLG.PRINTDLG': [_D],
+    # ---- first seen in Dogz ----
+    'GDI.MOVETOEX': [_W,_W,_W,_D],                    # hdc, x, y, POINT FAR*
+    # dwExStyle, class, title, dwStyle, x, y, cx, cy, parent, menu, hinst, lpParam
+    'USER.CREATEWINDOWEX': [_D,_D,_D,_D,_W,_W,_W,_W,_W,_W,_W,_D],
+    'USER.GETDLGCTRLID': [_W],
+    'USER.GLOBALADDATOM': [_D],
+    'USER.GLOBALDELETEATOM': [_W],
+    'USER.GLOBALGETATOMNAME': [_W,_D,_W],             # atom, buffer, size
+    # ---- first seen in Oddballz ----
+    'CTL3DV2.CTL3DCOLORCHANGE': [],
+    'CTL3DV2.CTL3DUNREGISTER': [_W],
+    # height, width, escapement, orientation, weight, then eight BYTE flags
+    # (each pushed as a word), then the face name
+    'GDI.CREATEFONT': [_W,_W,_W,_W,_W, _W,_W,_W,_W,_W,_W,_W,_W, _D],
+    'GDI.GETBKMODE': [_W],
+    'KERNEL.DEBUGBREAK': [],
+    'SHELL.REGCREATEKEY': [_D,_D,_D],                  # HKEY, subkey, HKEY FAR*
+    'SHELL.REGSETVALUE': [_D,_D,_D,_D,_D],             # HKEY, subkey, type, data, cb
+    'USER.ENABLESCROLLBAR': [_W,_W,_W],
+    'USER.LOADMENU': [_W,_D],
+    'USER.SHOWCURSOR': [_W],
+    'USER.SUBTRACTRECT': [_D,_D,_D],
+    'USER.UNREGISTERCLASS': [_D,_W],
     # ---- GDI ----
     'GDI.ARC': [_W,_W,_W,_W,_W,_W,_W,_W,_W],
     'GDI.COMBINERGN': [_W,_W,_W,_W],

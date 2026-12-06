@@ -1,5 +1,6 @@
 /*
- * winmm.c - win32hle WINMM: multimedia timers, joystick, waveOut audio, MCI.
+ * winmm.c - win32hle WINMM: multimedia timers, joystick, waveOut audio, MCI;
+ * no mixer and no recording device.
  * On libc for timing; audio is "accept and retire" (a silent device that
  * completes every buffer immediately, so a game's double-buffered mixer thread
  * keeps cycling without a real sound card); no joystick; MCI stubbed. Real SDL
@@ -10,6 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "win32hle.h"
 
 #define MMSYSERR_NOERROR  0u
@@ -39,7 +43,9 @@ static void m_timeGetDevCaps(void) {           /* (&TIMECAPS, size) */
 #define MAX_MMTIMERS 32
 static struct { volatile int used, killed, inflight; uint32_t id, delay, proc, user, flags; pthread_t thread; } g_mmt[MAX_MMTIMERS];
 static uint32_t g_mmt_next = 1;
+volatile unsigned hle_mmt_fired, hle_mmt_started;      /* a host's diagnostics */
 static void *mmtimer(void *arg) {
+    __sync_fetch_and_add(&hle_mmt_started, 1);
     int i = (int)(intptr_t)arg;
     hle_thread_aside();
     uint32_t due = hle_ticks_ms() + g_mmt[i].delay;
@@ -57,6 +63,7 @@ static void *mmtimer(void *arg) {
             } else {
                 uint32_t a[5] = { g_mmt[i].id, 0, g_mmt[i].user, 0, 0 };
                 hle_call_guest(g_mmt[i].proc, 5, a);
+                __sync_fetch_and_add(&hle_mmt_fired, 1);
             }
         }
         __sync_fetch_and_sub(&g_mmt[i].inflight, 1);
@@ -116,71 +123,176 @@ static void m_waveOutClose(void)       { RET(MMSYSERR_NOERROR, 1); }
 static void m_waveOutGetNumDevs(void)  { RET(1, 0); }          /* one (silent) device */
 static void m_waveOutGetDevCapsA(void) { RET(MMSYSERR_NOERROR, 3); }
 
+/* The device's own volume, the id behind a handle: the one device, at full
+ * volume (a caller's level is its own business: dsound.c mixes at the level
+ * a buffer asks for). */
+static void m_waveOutSetVolume(void)  { RET(MMSYSERR_NOERROR, 2); }
+static void m_waveOutGetVolume(void)  { if (A32(1)) MEM32(A32(1)) = 0xFFFFFFFFu; RET(MMSYSERR_NOERROR, 2); }
+static void m_waveOutGetID(void)      { if (A32(1)) MEM32(A32(1)) = 0; RET(MMSYSERR_NOERROR, 2); }
+
+/* --- no mixer, no recording device ---
+ * What Windows answers on a PC without either: no devices, an open of device
+ * 0 refused as a bad id, and anything given a handle told it is not one. A
+ * program that sets its card's levels through the mixer, or enumerates
+ * inputs for a record page, carries on without them. */
+#define MMSYSERR_BADDEVICEID  2u
+#define MMSYSERR_INVALHANDLE  5u
+static void m_none0(void)       { RET(0, 0); }                        /* mixerGetNumDevs, waveInGetNumDevs */
+static void m_mixerOpen(void)   { if (A32(0)) MEM32(A32(0)) = 0; RET(MMSYSERR_BADDEVICEID, 5); }
+static void m_waveInOpen(void)  { if (A32(0)) MEM32(A32(0)) = 0; RET(MMSYSERR_BADDEVICEID, 6); }
+static void m_badhandle1(void)  { RET(MMSYSERR_INVALHANDLE, 1); }     /* (h) */
+static void m_badhandle3(void)  { RET(MMSYSERR_INVALHANDLE, 3); }     /* (h, struct, size or flags) */
+
 /* --- MCI (CD audio / command strings): not available --- */
 static void m_mciSendStringA(void)     { RET(MMSYSERR_ERROR, 4); }
 static void m_mciGetErrorStringA(void) { RET(0, 3); }          /* FALSE: no string */
 
-/* --- mmio: a RIFF file read chunk by chunk (a wave file's format, then its
- * samples). Files on disk only; a file in memory is refused. --- */
-#define MAX_MMIO 16
-#define MMIO_BASE 0x00770000u
+/* --- mmio: RIFF files (WAVs) for reading ---
+ * A file is read whole into memory at mmioOpenA, or a caller's buffer is
+ * used as it stands (FOURCC_MEM). The direct-buffer calls (mmioGetInfo,
+ * mmioAdvance, mmioSetInfo) then hand out that one buffer, which is the
+ * whole file, so an advance never has to refill it. Writing is not done:
+ * opening for write fails, as with a read-only disk. */
+#define MMIOERR_CANNOTOPEN    257u
 #define MMIOERR_CHUNKNOTFOUND 265u
-static FILE *g_mmio[MAX_MMIO];
-static FILE *mmio_of(uint32_t h) { return h >= MMIO_BASE && h < MMIO_BASE + MAX_MMIO ? g_mmio[h - MMIO_BASE] : NULL; }
-static void m_mmioOpenW(void) {                /* (wide name, &MMIOINFO, flags) */
-    char guest[600], host[1024];
-    uint32_t name = A32(0), n = 0;
-    int seat = -1;
-    for (int i = 0; i < MAX_MMIO; i++) if (!g_mmio[i]) { seat = i; break; }
-    if (!name || seat < 0) RET(0, 3);
-    for (; n < sizeof guest - 1 && MEM16(name + 2 * n); n++) guest[n] = (char)MEM16(name + 2 * n);
-    guest[n] = 0;
-    if (!hle_host_path(guest, host, sizeof host) || !(g_mmio[seat] = fopen(host, "rb"))) RET(0, 3);
-    RET(MMIO_BASE + (uint32_t)seat, 3);
+#define FOURCC_MEM  0x204D454Du
+#define FOURCC_RIFF 0x46464952u
+#define FOURCC_LIST 0x5453494Cu
+typedef struct { uint8_t *data; uint32_t len, pos; int owns; } hmmio;
+static hmmio *MMIO(uint32_t h) { return (hmmio *)hle_handle_obj(h, HLE_H_MMIO); }
+static void mmio_info(const hmmio *m, uint32_t info, uint32_t h) {   /* MMIOINFO over the whole file */
+    MEM32(info + 20) = m->len, MEM32(info + 24) = hle_va(m->data);
+    MEM32(info + 28) = hle_va(m->data) + m->pos, MEM32(info + 32) = hle_va(m->data) + m->len;
+    MEM32(info + 36) = MEM32(info + 32), MEM32(info + 40) = 0, MEM32(info + 44) = m->len, MEM32(info + 68) = h;
 }
-static void m_mmioClose(void) {                /* (file, flags) */
-    FILE *f = mmio_of(A32(0));
-    if (f) fclose(f), g_mmio[A32(0) - MMIO_BASE] = NULL;
+static uint32_t mmio_open(const char *name, uint32_t info, uint32_t flags);
+static void m_mmioOpenA(void) { RET(mmio_open(ASTR(0), A32(1), A32(2)), 3); }   /* (name, MMIOINFO*, flags) */
+static void m_mmioOpenW(void) {                          /* the same with a UTF-16 name (its ASCII, as paths here are) */
+    char name[600];
+    uint32_t w = A32(0), n = 0;
+    for (; w && n < sizeof name - 1 && MEM16(w + 2 * n); n++) name[n] = (char)MEM16(w + 2 * n);
+    name[n] = 0;
+    RET(mmio_open(w ? name : NULL, A32(1), A32(2)), 3);
+}
+static uint32_t mmio_open(const char *name, uint32_t info, uint32_t flags) {
+    hmmio *m = (hmmio *)calloc(1, sizeof *m);
+    if (info && MEM32(info + 4) == FOURCC_MEM && MEM32(info + 24)) {
+        m->data = (uint8_t *)hle_ptr(MEM32(info + 24)), m->len = MEM32(info + 20);
+    } else {
+        char host[1024];
+        FILE *f = !(flags & 0x1003u) && name && hle_host_path(name, host, sizeof host) ? fopen(host, "rb") : NULL;   /* not WRITE, READWRITE, CREATE */
+        long n = -1;
+        if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0) rewind(f);
+        m->data = f && n >= 0 ? (uint8_t *)hle_alloc((uint32_t)n + 1) : NULL, m->len = (uint32_t)n, m->owns = 1;
+        if (!m->data || fread(m->data, 1, (size_t)n, f) != (size_t)n) {
+            if (f) fclose(f);
+            hle_free(m->data), free(m);
+            if (info) MEM32(info + 12) = MMIOERR_CANNOTOPEN;
+            return 0;
+        }
+        fclose(f);
+    }
+    uint32_t h = hle_handle_alloc(HLE_H_MMIO, m);
+    if (info) MEM32(info + 12) = 0;
+    return h;
+}
+static void m_mmioClose(void) {
+    hmmio *m = MMIO(A32(0));
+    if (!m) RET(MMSYSERR_ERROR, 2);
+    if (m->owns) hle_free(m->data);
+    free(m);
+    hle_handle_close(A32(0));
     RET(0, 2);
 }
-static void m_mmioRead(void) {                 /* (file, to, bytes): how many were read, -1 if none can be */
-    FILE *f = mmio_of(A32(0));
-    if (!f || !A32(1)) RET(0xFFFFFFFFu, 3);
-    RET((uint32_t)fread(G2H(A32(1)), 1, A32(2), f), 3);
+static void m_mmioRead(void) {                           /* (h, buf, n) */
+    hmmio *m = MMIO(A32(0));
+    if (!m) RET(0xFFFFFFFFu, 3);
+    uint32_t n = A32(2) < m->len - m->pos ? A32(2) : m->len - m->pos;
+    memcpy(APTR(1), m->data + m->pos, n);
+    m->pos += n;
+    RET(n, 3);
 }
-static void m_mmioSeek(void) {                 /* (file, offset, from where): the new place */
-    FILE *f = mmio_of(A32(0));
-    if (!f || fseek(f, (long)(int32_t)A32(1), A32(2) == 1 ? SEEK_CUR : A32(2) == 2 ? SEEK_END : SEEK_SET) != 0) RET(0xFFFFFFFFu, 3);
-    RET((uint32_t)ftell(f), 3);
+static void m_mmioWrite(void) { RET(0xFFFFFFFFu, 3); }
+static void m_mmioSeek(void) {                           /* (h, offset, origin) */
+    hmmio *m = MMIO(A32(0));
+    int64_t to = (int32_t)A32(1) + (int64_t)(A32(2) == 1 ? m ? m->pos : 0 : A32(2) == 2 ? m ? m->len : 0 : 0);
+    if (!m || to < 0 || to > m->len) RET(0xFFFFFFFFu, 3);
+    m->pos = (uint32_t)to;
+    RET(m->pos, 3);
 }
-/* MMCKINFO: the chunk's name, its size, its type (RIFF and LIST chunks have
- * one), where its data starts, flags. Descending finds the next chunk, or
- * the next of the name or type asked for, inside the parent if one is given,
- * and leaves the file at its data. */
-static void m_mmioDescend(void) {              /* (file, &chunk, &parent, flags) */
-    FILE *f = mmio_of(A32(0));
+static void m_mmioDescend(void) {                        /* (h, MMCKINFO*, parent, flags) */
+    hmmio *m = MMIO(A32(0));
     uint32_t ck = A32(1), parent = A32(2), flags = A32(3);
-    if (!f || !ck) RET(MMIOERR_CHUNKNOTFOUND, 4);
-    uint32_t want = MEM32(ck), want_type = MEM32(ck + 8);
-    long end = parent ? (long)(MEM32(parent + 12) + MEM32(parent + 4)) : 0;
+    uint32_t end = parent ? MEM32(parent + 12) + MEM32(parent + 4) : m ? m->len : 0;
+    if (!m) RET(MMSYSERR_ERROR, 4);
+    if (end > m->len) end = m->len;
     for (;;) {
-        long at = ftell(f);
-        uint32_t head[2], type = 0;
-        if ((parent && at + 8 > end) || fread(head, 4, 2, f) != 2) RET(MMIOERR_CHUNKNOTFOUND, 4);
-        int group = head[0] == 0x46464952u || head[0] == 0x5453494Cu;        /* RIFF, LIST */
-        if (group && fread(&type, 4, 1, f) != 1) RET(MMIOERR_CHUNKNOTFOUND, 4);
-        if (!(flags & 0x70u) || ((flags & 0x10u) && head[0] == want) || ((flags & 0x20u) && head[0] == 0x46464952u && type == want_type) ||
-            ((flags & 0x40u) && head[0] == 0x5453494Cu && type == want_type)) {
-            MEM32(ck) = head[0], MEM32(ck + 4) = head[1], MEM32(ck + 8) = type, MEM32(ck + 12) = (uint32_t)at + 8, MEM32(ck + 16) = 0;
+        if (m->pos + 8 > end) RET(MMIOERR_CHUNKNOTFOUND, 4);
+        uint32_t id, size, type = 0;
+        memcpy(&id, m->data + m->pos, 4), memcpy(&size, m->data + m->pos + 4, 4);
+        uint32_t data = m->pos + 8;
+        int list = id == FOURCC_RIFF || id == FOURCC_LIST;
+        if (list && data + 4 <= end) memcpy(&type, m->data + data, 4);
+        int found = flags & 0x10 ? id == MEM32(ck)                                     /* FINDCHUNK */
+                  : flags & 0x20 ? id == FOURCC_RIFF && type == MEM32(ck + 8)          /* FINDRIFF */
+                  : flags & 0x40 ? id == FOURCC_LIST && type == MEM32(ck + 8) : 1;     /* FINDLIST */
+        if (found) {
+            MEM32(ck) = id, MEM32(ck + 4) = size, MEM32(ck + 8) = type, MEM32(ck + 12) = data, MEM32(ck + 16) = 0;
+            m->pos = data + (list ? 4 : 0);
             RET(0, 4);
         }
-        fseek(f, at + 8 + (long)head[1] + (long)(head[1] & 1), SEEK_SET);   /* chunks start on even offsets */
+        m->pos = data + size + (size & 1);
     }
+}
+static void m_mmioAscend(void) {                         /* (h, MMCKINFO*, flags) */
+    hmmio *m = MMIO(A32(0));
+    uint32_t ck = A32(1), to = MEM32(ck + 12) + MEM32(ck + 4);
+    if (!m) RET(MMSYSERR_ERROR, 3);
+    to += to & 1;
+    m->pos = to < m->len ? to : m->len;
+    RET(0, 3);
+}
+static void m_mmioGetInfo(void) {                        /* (h, MMIOINFO*, flags) */
+    hmmio *m = MMIO(A32(0));
+    if (!m) RET(MMSYSERR_ERROR, 3);
+    memset(APTR(1), 0, 72);
+    mmio_info(m, A32(1), A32(0));
+    RET(0, 3);
+}
+static void m_mmioSetInfo(void) {                        /* (h, MMIOINFO*, flags): where pchNext got to */
+    hmmio *m = MMIO(A32(0));
+    if (!m) RET(MMSYSERR_ERROR, 3);
+    uint32_t next = MEM32(A32(1) + 28) - hle_va(m->data);
+    m->pos = next < m->len ? next : m->len;
+    RET(0, 3);
+}
+static void m_mmioAdvance(void) {                        /* (h, MMIOINFO*, flags) */
+    hmmio *m = MMIO(A32(0));
+    if (!m) RET(MMSYSERR_ERROR, 3);
+    if (A32(1)) { uint32_t next = MEM32(A32(1) + 28) - hle_va(m->data); m->pos = next < m->len ? next : m->len; mmio_info(m, A32(1), A32(0)); }
+    RET(0, 3);
+}
+static void m_mmioSetBuffer(void) { RET(0, 4); }        /* the buffer is the whole file already */
+
+/* mmioStringToFOURCCA(str, flags): the first four characters, padded with
+ * spaces; MMIO_TOUPPER (0x10) upper-cases them. */
+static void m_mmioStringToFOURCCA(void) {
+    const char *s = ASTR(0);
+    uint32_t fcc = 0;
+    for (int i = 0, end = 0; i < 4; i++) {
+        char c = !end && s && s[i] ? s[i] : (end = 1, ' ');
+        if ((A32(1) & 0x10) && c >= 'a' && c <= 'z') c = (char)(c - 32);
+        fcc |= (uint32_t)(uint8_t)c << (8 * i);
+    }
+    RET(fcc, 2);
 }
 
 const win32hle_shim win32hle_winmm[] = {
-    { "mmioOpenW", m_mmioOpenW }, { "mmioClose", m_mmioClose }, { "mmioRead", m_mmioRead }, { "mmioSeek", m_mmioSeek },
-    { "mmioDescend", m_mmioDescend },
+    { "mmioStringToFOURCCA",    m_mmioStringToFOURCCA },
+    { "mmioOpenA", m_mmioOpenA }, { "mmioOpenW", m_mmioOpenW }, { "mmioClose", m_mmioClose }, { "mmioRead", m_mmioRead }, { "mmioWrite", m_mmioWrite },
+    { "mmioSeek", m_mmioSeek }, { "mmioDescend", m_mmioDescend }, { "mmioAscend", m_mmioAscend },
+    { "mmioGetInfo", m_mmioGetInfo }, { "mmioSetInfo", m_mmioSetInfo }, { "mmioAdvance", m_mmioAdvance },
+    { "mmioSetBuffer", m_mmioSetBuffer },
     { "timeGetTime",            m_timeGetTime },
     { "timeBeginPeriod",        m_timeBeginPeriod },
     { "timeEndPeriod",          m_timeEndPeriod },
@@ -199,6 +311,26 @@ const win32hle_shim win32hle_winmm[] = {
     { "waveOutClose",           m_waveOutClose },
     { "waveOutGetNumDevs",      m_waveOutGetNumDevs },
     { "waveOutGetDevCapsA",     m_waveOutGetDevCapsA },
+    { "waveOutSetVolume",       m_waveOutSetVolume },
+    { "waveOutGetVolume",       m_waveOutGetVolume },
+    { "waveOutGetID",           m_waveOutGetID },
+    { "mixerGetNumDevs",        m_none0 },
+    { "mixerOpen",              m_mixerOpen },
+    { "mixerClose",             m_badhandle1 },
+    { "mixerGetLineInfoA",      m_badhandle3 },
+    { "mixerGetLineControlsA",  m_badhandle3 },
+    { "mixerGetControlDetailsA", m_badhandle3 },
+    { "mixerSetControlDetails", m_badhandle3 },
+    { "waveInGetNumDevs",       m_none0 },
+    { "waveInOpen",             m_waveInOpen },
+    { "waveInClose",            m_badhandle1 },
+    { "waveInReset",            m_badhandle1 },
+    { "waveInStart",            m_badhandle1 },
+    { "waveInStop",             m_badhandle1 },
+    { "waveInPrepareHeader",    m_badhandle3 },
+    { "waveInUnprepareHeader",  m_badhandle3 },
+    { "waveInAddBuffer",        m_badhandle3 },
+    { "waveInGetPosition",      m_badhandle3 },
     { "mciSendStringA",         m_mciSendStringA },
     { "mciGetErrorStringA",     m_mciGetErrorStringA },
     { 0, 0 }

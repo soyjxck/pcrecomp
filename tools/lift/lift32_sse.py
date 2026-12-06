@@ -46,6 +46,9 @@ SHIFTS = {'psrlw': ('u16', 16, 0), 'psrld': ('u32', 32, 0), 'psrlq': ('u64', 64,
 # pcmpXXx on xmm: (lane kind, C comparison); the gt forms are signed.
 PCMP = {'pcmpeqb': ('u8', '=='), 'pcmpeqw': ('u16', '=='), 'pcmpeqd': ('u32', '=='),
         'pcmpgtb': ('i8', '>'), 'pcmpgtw': ('i16', '>'), 'pcmpgtd': ('i32', '>')}
+# punpckXXX on xmm: (lane kind, lanes, first source lane: 0 low half, n/2 high).
+PUNPCK = {'punpcklbw': ('u8', 16, 0), 'punpckhbw': ('u8', 16, 8), 'punpcklwd': ('u16', 8, 0),
+          'punpckhwd': ('u16', 8, 4), 'punpckldq': ('u32', 4, 0), 'punpckhdq': ('u32', 4, 2)}
 _CT = {'u8': 'uint8_t', 'u16': 'uint16_t', 'u32': 'uint32_t', 'u64': 'uint64_t'}
 
 
@@ -192,6 +195,16 @@ def lift_sse(L, m, ops, comment):
         i = ops[2].imm
         return one(f"{{ xmm_t _s = {X(s)}; "
                    + ' '.join(f"_xmm[{di}].u32[{j}] = _s.u32[{(i >> (2 * j)) & 3}];" for j in range(4)) + " }")
+    if m in ('pshuflw', 'pshufhw'):
+        i, h = ops[2].imm, 4 if m == 'pshufhw' else 0
+        return one(f"{{ xmm_t _s = {X(s)}; _xmm[{di}] = _s; "
+                   + ' '.join(f"_xmm[{di}].u16[{h + j}] = _s.u16[{h + ((i >> (2 * j)) & 3)}];" for j in range(4))
+                   + " }")
+    # punpckl/h{bw,wd,dq}: interleave the low (or high) halves, dest lane first.
+    if m in PUNPCK and di is not None:
+        k, n, h = PUNPCK[m]
+        return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; for (int _k = 0; _k < {n // 2}; _k++) {{ "
+                   f"_xmm[{di}].{k}[2 * _k] = _d.{k}[{h} + _k]; _xmm[{di}].{k}[2 * _k + 1] = _s.{k}[{h} + _k]; }} }}")
     if m in ('unpcklps', 'unpckhps'):
         a, b = (0, 1) if m == 'unpcklps' else (2, 3)
         return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; _xmm[{di}].u32[0] = _d.u32[{a}]; "
@@ -213,37 +226,26 @@ def lift_sse(L, m, ops, comment):
         idx = f"_k + {n}" if m == 'psrldq' else f"_k - {n}"
         return one(f"{{ xmm_t _s = _xmm[{di}]; for (int _k = 0; _k < 16; _k++) "
                    f"_xmm[{di}].u8[_k] = ({idx} >= 0 && {idx} < 16) ? _s.u8[{idx}] : 0; }}")
-    if m in ('paddb', 'psubb', 'paddw', 'psubw', 'paddd', 'psubd', 'paddq', 'psubq') and di is not None:
+    if m == 'pmuludq' and di is not None:
+        return one(f"{{ xmm_t _s = {X(s)}; "
+                   f"_xmm[{di}].u64[0] = (uint64_t)_xmm[{di}].u32[0] * _s.u32[0]; "
+                   f"_xmm[{di}].u64[1] = (uint64_t)_xmm[{di}].u32[2] * _s.u32[2]; }}")
+    if m in ('paddb', 'paddw', 'psubb', 'psubw', 'paddd', 'psubd', 'paddq', 'psubq') and di is not None:
         k, n = {'b': ('u8', 16), 'w': ('u16', 8), 'd': ('u32', 4), 'q': ('u64', 2)}[m[-1]]
         o = '+' if m.startswith('padd') else '-'
         return one(f"{{ xmm_t _s = {X(s)}; for (int _k = 0; _k < {n}; _k++) "
                    f"_xmm[{di}].{k}[_k] = ({_CT[k]})(_xmm[{di}].{k}[_k] {o} _s.{k}[_k]); }}")
-    # Multiplies. pmullw/pmulld keep the low half of each product; pmuludq and
-    # pmuldq (SSE4.1) multiply dwords 0 and 2 into the two quadwords. MSVC's
-    # vectoriser emits pmulld/pmuldq behind an __isa_available test, with
-    # pmuludq and the unpacks below as the SSE2 path.
+    # Multiplies. pmullw/pmulld keep the low half of each product; pmuldq
+    # (SSE4.1) multiplies dwords 0 and 2, signed, into the two quadwords, as
+    # pmuludq does unsigned. MSVC's vectoriser emits pmulld/pmuldq behind an
+    # __isa_available test, with pmuludq and the unpacks as the SSE2 path.
     if m in ('pmullw', 'pmulld') and di is not None:
         k, n = ('u16', 8) if m == 'pmullw' else ('u32', 4)
         return one(f"{{ xmm_t _s = {X(s)}; for (int _k = 0; _k < {n}; _k++) "
                    f"_xmm[{di}].{k}[_k] = ({_CT[k]})((uint32_t)_xmm[{di}].{k}[_k] * (uint32_t)_s.{k}[_k]); }}")
-    if m in ('pmuludq', 'pmuldq') and di is not None:
-        w = '(uint64_t)' if m == 'pmuludq' else '(int64_t)(int32_t)'
+    if m == 'pmuldq' and di is not None:            # (pmuludq is above)
         return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; for (int _k = 0; _k < 2; _k++) "
-                   f"_xmm[{di}].u64[_k] = (uint64_t)({w}_d.u32[2 * _k] * {w}_s.u32[2 * _k]); }}")
-    # punpck{l,h}{bw,wd,dq}: interleave the low or high half of the lanes,
-    # destination first. (The qdq forms are with unpcklpd above.)
-    if m in ('punpcklbw', 'punpckhbw', 'punpcklwd', 'punpckhwd', 'punpckldq', 'punpckhdq') and di is not None:
-        k, n = {'bw': ('u8', 16), 'wd': ('u16', 8), 'dq': ('u32', 4)}[m[-2:]]
-        base = n // 2 if m[6] == 'h' else 0
-        return one(f"{{ xmm_t _s = {X(s)}, _d = _xmm[{di}]; for (int _k = 0; _k < {n // 2}; _k++) {{ "
-                   f"_xmm[{di}].{k}[2 * _k] = _d.{k}[{base} + _k]; "
-                   f"_xmm[{di}].{k}[2 * _k + 1] = _s.{k}[{base} + _k]; }} }}")
-    # pshuflw/pshufhw shuffle one half's words and copy the other half.
-    if m in ('pshuflw', 'pshufhw') and di is not None:
-        i, base = ops[2].imm, 4 if m == 'pshufhw' else 0
-        return one(f"{{ xmm_t _s = {X(s)}; _xmm[{di}] = _s; "
-                   + ' '.join(f"_xmm[{di}].u16[{base + j}] = _s.u16[{base + ((i >> (2 * j)) & 3)}];"
-                              for j in range(4)) + " }")
+                   f"_xmm[{di}].u64[_k] = (uint64_t)((int64_t)(int32_t)_d.u32[2 * _k] * (int64_t)(int32_t)_s.u32[2 * _k]); }}")
     # palignr (SSSE3): the 32 bytes destination:source shifted right by imm
     # bytes. The C runtime's memmove uses it behind a CPUID test.
     if m == 'palignr' and di is not None:

@@ -19,11 +19,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/mman.h>
 #include "win32hle.h"
 
-/* macOS names the stat timespecs st_mtimespec and st_atimespec; POSIX.1-2008
- * (Linux, the BSDs) st_mtim and st_atim. */
-#if defined(__APPLE__) && !defined(st_mtim)
+#ifdef __APPLE__                 /* struct stat's times by their BSD names */
 #define st_mtim st_mtimespec
 #define st_atim st_atimespec
 #endif
@@ -80,19 +79,28 @@ static uint32_t new_file(int fd) {
 }
 
 /* Device names a Windows program may open that a host has no file for. */
+/* A port is COM1-COM9 or LPT1-LPT9, the whole name before any extension.
+ * Matching the prefix alone took any file named Com... for a serial port:
+ * Civilization III's credits (complete_credits.txt) and WWII in the
+ * Pacific's Commonwealth advisor (commonwealth_all.pcx), which it then
+ * used without checking. */
+static int is_port(const char *b) {
+    return (!strncasecmp(b, "COM", 3) || !strncasecmp(b, "LPT", 3)) && b[3] >= '1' && b[3] <= '9' && (!b[4] || b[4] == '.');
+}
 static int is_device(const char *p, char *host, size_t n) {
     const char *b = p + strlen(p);
     while (b > p && b[-1] != '\\' && b[-1] != '/' && b[-1] != ':') b--;
-    if (!strncmp(p, "\\\\.\\", 4) || !strncasecmp(b, "COM", 3) || !strncasecmp(b, "LPT", 3)) { host[0] = 0; return 1; }
+    if (!strncmp(p, "\\\\.\\", 4) || is_port(b)) { host[0] = 0; return 1; }
     if (!strcasecmp(b, "NUL")) { snprintf(host, n, "/dev/null"); return 1; }
     if (!strcasecmp(b, "CON")) { snprintf(host, n, "/dev/tty"); return 1; }
     return 0;
 }
 
+int hle_filetrace_on;                                   /* a host's switch (its --filetrace) */
 int hle_filetrace(void) {
     static int on = -1;
     if (on < 0) on = getenv("HLE_FILETRACE") != NULL;
-    return on;
+    return on || hle_filetrace_on;
 }
 
 /* CreateFileA(name,access,share,sa,disp,flags,template). access GENERIC_READ
@@ -138,6 +146,7 @@ static void k_CreateFileA(void) {
     if (hle_filetrace())
         fprintf(stderr, "[file] CreateFileA \"%s\" -> %s %s\n", name, path, fd >= 0 ? "ok" : strerror(errno));
     if (fd < 0) { hle_set_last_error(errno_to_win(errno)); RET(INVALID_HANDLE, 7); }
+    if ((fl & O_CREAT) && !exists) hle_path_changed();
     hle_set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
     RET(new_file(fd), 7);
 }
@@ -235,7 +244,7 @@ static void put_ft(uint32_t at, uint64_t ft) { if (at) MEM32(at) = (uint32_t)ft,
 static uint64_t get_ft(uint32_t at) { return at ? (uint64_t)MEM32(at) | (uint64_t)MEM32(at + 4) << 32 : 0; }
 
 static void put_systemtime(uint32_t st, const struct tm *t, int ms) {
-    uint16_t *w = (uint16_t *)G2H(st);
+    uint16_t *w = (uint16_t *)hle_ptr(st);
     w[0] = (uint16_t)(t->tm_year + 1900), w[1] = (uint16_t)(t->tm_mon + 1), w[2] = (uint16_t)t->tm_wday;
     w[3] = (uint16_t)t->tm_mday, w[4] = (uint16_t)t->tm_hour, w[5] = (uint16_t)t->tm_min;
     w[6] = (uint16_t)t->tm_sec, w[7] = (uint16_t)ms;
@@ -364,7 +373,7 @@ static void k_GetFileInformationByHandle(void) {         /* (h, &BY_HANDLE_FILE_
     uint32_t o = A32(1);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) { hle_set_last_error(ERROR_INVALID_HANDLE); RET(0, 2); }
-    memset(G2H(o), 0, 52);
+    memset(hle_ptr(o), 0, 52);
     MEM32(o) = attrs_of(&st);
     put_ft(o + 4, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
     put_ft(o + 12, unix_to_ft(st.st_atim.tv_sec, st.st_atim.tv_nsec));
@@ -389,21 +398,21 @@ static void k_SetFileAttributesA(void) { char path[1024]; RET(hle_host_path(ASTR
 static void k_CreateDirectoryA(void) {
     char path[1024];
     hle_host_path_for_write(ASTR(0), path, sizeof path, 0);
-    if (mkdir(path, 0755) == 0) RET(1, 2);
+    if (mkdir(path, 0755) == 0) { hle_path_changed(); RET(1, 2); }
     hle_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno_to_win(errno));
     RET(0, 2);
 }
 static void k_RemoveDirectoryA(void) {
     char path[1024];
     hle_host_path(ASTR(0), path, sizeof path);
-    if (rmdir(path) == 0) RET(1, 1);
+    if (rmdir(path) == 0) { hle_path_changed(); RET(1, 1); }
     hle_set_last_error(errno_to_win(errno));
     RET(0, 1);
 }
 static void k_DeleteFileA(void) {
     char path[1024];
     ini_forget();
-    if (hle_host_path(ASTR(0), path, sizeof path) && unlink(path) == 0) RET(1, 1);
+    if (hle_host_path(ASTR(0), path, sizeof path) && unlink(path) == 0) { hle_path_changed(); RET(1, 1); }
     hle_set_last_error(ERROR_FILE_NOT_FOUND);
     RET(0, 1);
 }
@@ -412,7 +421,7 @@ static void k_MoveFileA(void) {
     ini_forget();
     hle_host_path(ASTR(0), a, sizeof a);
     hle_host_path(ASTR(1), b, sizeof b);
-    if (rename(a, b) == 0) RET(1, 2);
+    if (rename(a, b) == 0) { hle_path_changed(); RET(1, 2); }
     hle_set_last_error(errno_to_win(errno));
     RET(0, 2);
 }
@@ -425,6 +434,7 @@ static void k_CopyFileA(void) {                          /* (src, dst, failIfExi
     hle_host_path_for_write(ASTR(1), b, sizeof b, 0);
     if (A32(2) && dst_exists) { hle_set_last_error(ERROR_FILE_EXISTS); RET(0, 3); }
     int in = open(a, O_RDONLY | O_CLOEXEC), out = in >= 0 ? open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+    if (out >= 0) hle_path_changed();
     if (in >= 0 && out >= 0) {
         char buf[65536];
         ssize_t r;
@@ -439,21 +449,30 @@ static void k_CopyFileA(void) {                          /* (src, dst, failIfExi
 }
 
 /* ---- FindFirstFileA / FindNextFileA ---- */
-/* A directory search. Under a mod's overlay it lists the overlay's directory
- * first (d), then the game's (base) without the names the overlay had. */
+/* A directory search: the matching names, read at FindFirstFileA and handed
+ * out in NTFS's order, by name without case (a game's load dialog
+ * preselects the first; Linux's own order is the directory's). Under a mod's
+ * overlay the overlay's names come with the game's, the overlay's copy of a
+ * name winning. */
+typedef struct { char name[260]; int base; } found_t;
 typedef struct {
     DIR *d, *base;
     char dir[1024], base_dir[1024], mask[260];
     int dots;
-    char (*shown)[260];
-    int nshown;
+    found_t *names;
+    int n, at;
 } hfind;
 static void find_closer(void *o) {
     hfind *f = (hfind *)o;
     if (f->d) closedir(f->d);
     if (f->base) closedir(f->base);
-    free(f->shown);
+    free(f->names);
     free(f);
+}
+static int by_name(const void *a, const void *b) {
+    const char *x = ((const found_t *)a)->name, *y = ((const found_t *)b)->name;
+    int dx = !strcmp(x, ".") ? 0 : !strcmp(x, "..") ? 1 : 2, dy = !strcmp(y, ".") ? 0 : !strcmp(y, "..") ? 1 : 2;
+    return dx != dy ? dx - dy : strcasecmp(x, y);
 }
 
 /* Windows wildcard match, without case: * any run, ? one character; "*.*"
@@ -479,7 +498,7 @@ static void fill_find(uint32_t o, const char *dir, const char *name) {
     char full[1300];
     struct stat st;
     snprintf(full, sizeof full, "%s/%s", dir, name);
-    memset(G2H(o), 0, 320);
+    memset(hle_ptr(o), 0, 320);
     if (stat(full, &st) == 0) {
         MEM32(o) = attrs_of(&st);
         put_ft(o + 4, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
@@ -487,34 +506,29 @@ static void fill_find(uint32_t o, const char *dir, const char *name) {
         put_ft(o + 20, unix_to_ft(st.st_mtim.tv_sec, st.st_mtim.tv_nsec));
         MEM32(o + 28) = (uint32_t)((uint64_t)st.st_size >> 32), MEM32(o + 32) = (uint32_t)st.st_size;
     }
-    strncpy((char *)G2H(o + 44), name, 259);
+    strncpy((char *)hle_ptr(o + 44), name, 259);
 }
 
-static int shown_already(hfind *f, const char *name) {
-    for (int i = 0; i < f->nshown; i++)
-        if (!strcasecmp(f->shown[i], name)) return 1;
+static int listed(const hfind *f, const char *name) {
+    for (int i = 0; i < f->n; i++)
+        if (!strcasecmp(f->names[i].name, name)) return 1;
     return 0;
 }
-
-static int find_next(hfind *f, uint32_t out) {
+static void list_dir(hfind *f, DIR *d, int base) {
     struct dirent *e;
-    while (f->d && (e = readdir(f->d))) {
+    while (d && (e = readdir(d))) {
         int dot = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-        if (dot && !f->dots) continue;
-        if (!wild(f->mask, e->d_name)) continue;
-        if (f->base) {                                   /* remember it: the game's copy is hidden */
-            if (f->nshown % 64 == 0) f->shown = realloc(f->shown, sizeof *f->shown * (size_t)(f->nshown + 64));
-            snprintf(f->shown[f->nshown++], 260, "%s", e->d_name);
-        }
-        fill_find(out, f->dir, e->d_name);
-        return 1;
+        if ((dot && (!f->dots || base)) || !wild(f->mask, e->d_name) || (base && listed(f, e->d_name))) continue;
+        if (f->n % 64 == 0) f->names = (found_t *)realloc(f->names, sizeof *f->names * (size_t)(f->n + 64));
+        snprintf(f->names[f->n].name, sizeof f->names[0].name, "%s", e->d_name);
+        f->names[f->n++].base = base;
     }
-    while (f->base && (e = readdir(f->base))) {
-        if (!wild(f->mask, e->d_name) || shown_already(f, e->d_name)) continue;
-        fill_find(out, f->base_dir, e->d_name);
-        return 1;
-    }
-    return 0;
+}
+static int find_next(hfind *f, uint32_t out) {
+    if (f->at >= f->n) return 0;
+    found_t *e = &f->names[f->at++];
+    fill_find(out, e->base ? f->base_dir : f->dir, e->name);
+    return 1;
 }
 
 static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
@@ -548,12 +562,17 @@ static void k_FindFirstFileA(void) {                     /* (pattern, &data) */
             RET(h ? h : INVALID_HANDLE, 2);
         }
         free(f);
+        if (hle_filetrace()) fprintf(stderr, "[file] FindFirstFileA \"%s\": not found\n", pat);
         hle_set_last_error(ERROR_FILE_NOT_FOUND);
         RET(INVALID_HANDLE, 2);
     }
     f->d = opendir(f->dir);
+    list_dir(f, f->d, 0);
+    list_dir(f, f->base, 1);
+    if (f->n) qsort(f->names, (size_t)f->n, sizeof *f->names, by_name);
     if (!f->d || !find_next(f, A32(1))) {
         find_closer(f);
+        if (hle_filetrace()) fprintf(stderr, "[file] FindFirstFileA \"%s\": not found\n", pat);
         hle_set_last_error(ERROR_FILE_NOT_FOUND);
         RET(INVALID_HANDLE, 2);
     }
@@ -578,6 +597,50 @@ static void k_GetDiskFreeSpaceA(void) {                  /* (root, &spc, &bps, &
     if (A32(4)) MEM32(A32(4)) = 0xFFFFFu;
     RET(1, 5);
 }
+/* Checked before any guest output is written: Windows reports byte counts. */
+static int disk_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a && b > UINT64_MAX / a) return 0;
+    *out = a * b; return 1;
+}
+
+static void k_GetDiskFreeSpaceExA(void) {
+    const char *guest = ASTR(0);
+    uint32_t outputs[3] = { A32(1), A32(2), A32(3) };
+    char current[1024], guest_current[1024], root[4], host[1024];
+    for (int i = 0; i < 3; ++i)
+        if (outputs[i] && outputs[i] > UINT32_MAX - 7u) {
+            hle_set_last_error(87u); RET(0, 4);
+        }
+    if (!guest) {
+        if (!getcwd(current, sizeof current)) { hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
+        hle_guest_path(current, guest_current, sizeof guest_current);
+        if (!guest_current[0] || guest_current[1] != ':') { hle_set_last_error(120u); RET(0, 4); }
+        root[0] = guest_current[0]; root[1] = ':'; root[2] = '\\'; root[3] = 0; guest = root;
+    }
+    if ((guest[0] == '\\' || guest[0] == '/') &&
+        (guest[1] == '\\' || guest[1] == '/')) {
+        hle_set_last_error(120u); RET(0, 4); /* UNC not supported */
+    }
+    host[0] = 0;
+    if (!hle_host_path_base(guest, host, sizeof host)) {
+        hle_set_last_error(ERROR_PATH_NOT_FOUND); RET(0, 4);
+    }
+    struct stat st;
+    if (stat(host, &st) != 0) { hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
+    if (!S_ISDIR(st.st_mode)) { hle_set_last_error(267u); RET(0, 4); }
+    struct statvfs info;
+    if (statvfs(host, &info) != 0) { hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
+    uint64_t unit = info.f_frsize ? info.f_frsize : info.f_bsize;
+    uint64_t values[3];
+    if (!unit || !disk_mul_u64(unit, info.f_bavail, &values[0]) ||
+        !disk_mul_u64(unit, info.f_blocks, &values[1]) ||
+        !disk_mul_u64(unit, info.f_bfree, &values[2])) {
+        hle_set_last_error(534u); RET(0, 4);
+    }
+    for (int i = 0; i < 3; ++i) if (outputs[i]) memcpy(hle_ptr(outputs[i]), &values[i], 8);
+    RET(1, 4);
+}
+
 static void k_GetVolumeInformationA(void) {              /* (root, name, nameN, &serial, &maxComp, &flags, fs, fsN) */
     char *name = ASTR(1), *fs = ASTR(6);
     if (name && A32(2)) snprintf(name, A32(2), "%s", "HLE");
@@ -618,7 +681,8 @@ typedef struct { char *sec, *key, *val; } ini_kv;
 static FILE *ini_open(const char *file, const char *mode) {
     char path[1024];
     if (!file) return NULL;
-    hle_host_path(file, path, sizeof path);
+    if (mode[0] == 'r') hle_host_path(file, path, sizeof path);
+    else { hle_host_path_for_write(file, path, sizeof path, mode[0] == 'a' || strchr(mode, '+') != NULL); hle_path_changed(); }
     return fopen(path, mode);
 }
 static void ini_free(ini_kv *kv, int n) {
@@ -727,7 +791,182 @@ static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) *
     RET(1, 4);
 }
 
+/* ---- the Win16 _l* file family (an HFILE is our file HANDLE) ---- */
+static uint32_t lopen_common(const char *name, int fl, int create) {
+    char path[1024];
+    /* a write goes to a mod's overlay, as CreateFileA's does */
+    if (create || fl != O_RDONLY) hle_host_path_for_write(name, path, sizeof path, !create);
+    else hle_host_path(name, path, sizeof path);
+    int fd = open(path, fl | O_CLOEXEC | (create ? (O_CREAT | O_TRUNC) : 0), 0644);
+    if (create && fd >= 0) hle_path_changed();
+    if (hle_filetrace()) fprintf(stderr, "[file] _lopen \"%s\" -> %s %s\n", name, path, fd >= 0 ? "ok" : strerror(errno));
+    if (fd < 0) { hle_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
+    return new_file(fd);
+}
+static void k__lopen(void) {                             /* (path, mode) OF_READ 0 / OF_WRITE 1 / OF_READWRITE 2 */
+    uint32_t m = A32(1);
+    RET(lopen_common(ASTR(0), m == 1 ? O_WRONLY : m == 2 ? O_RDWR : O_RDONLY, 0), 2);
+}
+static void k__lcreat(void) { RET(lopen_common(ASTR(0), O_RDWR, 1), 2); }   /* (path, attr) */
+static void k__lread(void) {
+    int fd = fd_of(A32(0)); if (fd < 0) RET(INVALID_HANDLE, 3);
+    ssize_t r = read(fd, APTR(1), A32(2));
+    RET(r < 0 ? INVALID_HANDLE : (uint32_t)r, 3);
+}
+static void k__lwrite(void) {
+    int fd = fd_of(A32(0)); if (fd < 0) RET(INVALID_HANDLE, 3);
+    ssize_t w = write(fd, APTR(1), A32(2));
+    RET(w < 0 ? INVALID_HANDLE : (uint32_t)w, 3);
+}
+static void k__lclose(void) { hle_handle_close(A32(0)); RET(0, 1); }
+static void k__llseek(void) {                            /* (hf, off, origin) */
+    int fd = fd_of(A32(0)); if (fd < 0) RET(INVALID_HANDLE, 3);
+    int o = (int)A32(2);
+    off_t p = lseek(fd, (int32_t)A32(1), o == 1 ? SEEK_CUR : o == 2 ? SEEK_END : SEEK_SET);
+    RET(p < 0 ? INVALID_HANDLE : (uint32_t)p, 3);
+}
+
+/* OpenFile(name, &OFSTRUCT, style): the Win16 open, still in KERNEL32. The
+ * mode is the low two bits as for _lopen; OF_CREATE makes the file, OF_EXIST
+ * opens and closes it, OF_DELETE removes it, OF_PARSE only fills the
+ * OFSTRUCT. It answers an HFILE, or HFILE_ERROR with the error in nErrCode. */
+#define OF_PARSE  0x0100u
+#define OF_DELETE 0x0200u
+#define OF_CREATE 0x1000u
+#define OF_EXIST  0x4000u
+static void k_OpenFile(void) {
+    const char *name = ASTR(0);
+    uint8_t *of = (uint8_t *)APTR(1);
+    uint32_t style = A32(2), m = style & 3, h;
+    char path[1024];
+    if (of) {                                            /* cBytes, fFixedDisk, nErrCode, reserved, szPathName[128] */
+        memset(of, 0, 136);
+        of[0] = 136, of[1] = 1;
+        snprintf((char *)of + 8, 128, "%s", name ? name : "");
+    }
+    if (!name) RET(INVALID_HANDLE, 3);
+    if (style & OF_PARSE) RET(0, 3);
+    if (style & OF_DELETE) {
+        hle_host_path(name, path, sizeof path);
+        RET(unlink(path) == 0 ? 1u : INVALID_HANDLE, 3);
+    }
+    h = lopen_common(name, (style & OF_CREATE) ? O_RDWR : m == 1 ? O_WRONLY : m == 2 ? O_RDWR : O_RDONLY,
+                     (style & OF_CREATE) != 0);
+    if (h == INVALID_HANDLE) {
+        if (of) { uint16_t e = (uint16_t)hle_get_last_error(); memcpy(of + 2, &e, 2); }
+        RET(INVALID_HANDLE, 3);
+    }
+    if (style & OF_EXIST) { hle_handle_close(h); RET(1, 3); }
+    RET(h, 3);
+}
+
+/* GetFullPathNameA(name, buflen, buf, &filePart): a lexical absolute path (no
+ * disk access). Relative names are taken against the current directory; the
+ * result keeps whatever separators it had, which hle_path matches on either. */
+static void k_GetFullPathNameA(void) {
+    const char *name = ASTR(0);
+    char abs[1024];
+    if (name && (name[0] == '/' || name[0] == '\\' || (name[0] && name[1] == ':')))
+        snprintf(abs, sizeof abs, "%s", name);
+    else { char cwd[768]; if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0; snprintf(abs, sizeof abs, "%s/%s", cwd, name ? name : ""); }
+    char *buf = ASTR(2); uint32_t n = A32(1);
+    if (buf && n) { strncpy(buf, abs, n - 1); buf[n - 1] = 0; }
+    if (A32(3) && buf) {
+        char *bs = strrchr(buf, '\\'), *fs = strrchr(buf, '/'), *p = bs > fs ? bs : fs;
+        MEM32(A32(3)) = hle_va(p ? p + 1 : buf);
+    }
+    RET(buf ? (uint32_t)strlen(buf) : (uint32_t)strlen(abs), 4);
+}
+
+/* ---- file mappings ----
+ * CreateFileMappingA keeps the file (a dup of its descriptor) or, for
+ * INVALID_HANDLE_VALUE, only a size: anonymous shared memory. MapViewOfFile
+ * mmaps it; a 32-bit host's address is the guest's. The views are
+ * remembered so UnmapViewOfFile knows their length. */
+typedef struct { int fd; uint64_t size; int writable; } hmapping;
+static void mapping_closer(void *p) { hmapping *m = (hmapping *)p; if (m->fd >= 0) close(m->fd); free(m); }
+static void k_CreateFileMappingA(void) {                 /* (hFile, sa, protect, sizeHigh, sizeLow, name) */
+    static int closer_set;
+    if (!closer_set) hle_handle_set_closer(HLE_H_MAPPING, mapping_closer), closer_set = 1;
+    uint32_t file = A32(0), protect = A32(2);
+    uint64_t size = (uint64_t)A32(3) << 32 | A32(4);
+    int fd = -1;
+    if (file != INVALID_HANDLE) {
+        int f = fd_of(file);
+        struct stat st;
+        if (f < 0 || fstat(f, &st) != 0) { hle_set_last_error(6); RET(0, 6); }   /* ERROR_INVALID_HANDLE */
+        if (!size) size = (uint64_t)st.st_size;
+        fd = dup(f);
+    }
+    if (!size) { hle_set_last_error(1006); RET(0, 6); }    /* ERROR_FILE_INVALID: an empty file */
+    hmapping *m = (hmapping *)malloc(sizeof *m);
+    m->fd = fd, m->size = size, m->writable = (protect & 0x0C) != 0;   /* PAGE_READWRITE | PAGE_WRITECOPY */
+    uint32_t h = hle_handle_alloc(HLE_H_MAPPING, m);
+    if (!h) { mapping_closer(m); RET(0, 6); }
+    hle_set_last_error(0);
+    RET(h, 6);
+}
+#define MAX_VIEWS 64
+static struct { uint32_t addr, len; } g_views[MAX_VIEWS];
+static void k_MapViewOfFile(void) {                      /* (hMap, access, offHigh, offLow, bytes) */
+    hmapping *m = (hmapping *)hle_handle_obj(A32(0), HLE_H_MAPPING);
+    uint64_t off = (uint64_t)A32(2) << 32 | A32(3);
+    if (!m || off >= m->size) { hle_set_last_error(6); RET(0, 5); }
+    uint64_t len = A32(4) ? A32(4) : m->size - off;
+    int copy = A32(1) == 1;                                /* FILE_MAP_COPY */
+    int prot = PROT_READ | (m->writable || copy ? PROT_WRITE : 0);
+    /* the view lives in guest memory: reserve it there, then put the file over
+     * it (a pagefile mapping is the reservation's own zeroed pages) */
+    uint32_t va = hle_vm_reserve(0, (uint32_t)len);
+    if (!va) { hle_set_last_error(8); RET(0, 5); }       /* ERROR_NOT_ENOUGH_MEMORY */
+#ifdef __EMSCRIPTEN__
+    /* no mmap of a file at an address: the view is a copy (writes to it do
+     * not reach the file) */
+    (void)prot;
+    for (size_t done = 0; m->fd >= 0 && done < len;) {
+        ssize_t r = pread(m->fd, (uint8_t *)hle_ptr(va) + done, len - done, (off_t)(off + done));
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
+#else
+    if (m->fd >= 0 && mmap(hle_ptr(va), len, prot, MAP_FIXED | (copy ? MAP_PRIVATE : MAP_SHARED), m->fd, (off_t)off) == MAP_FAILED) {
+        hle_vm_release(va, (uint32_t)len); hle_set_last_error(8); RET(0, 5);
+    }
+#endif
+    for (int i = 0; i < MAX_VIEWS; i++) if (!g_views[i].addr) { g_views[i].addr = va, g_views[i].len = (uint32_t)len; break; }
+    RET(va, 5);
+}
+static void k_UnmapViewOfFile(void) {
+    for (int i = 0; i < MAX_VIEWS; i++)
+        if (g_views[i].addr && g_views[i].addr == A32(0)) {
+            hle_vm_release(g_views[i].addr, g_views[i].len);
+            g_views[i].addr = 0;
+            RET(1, 1);
+        }
+    RET(0, 1);
+}
+
+/* ---- the process: one CPU of it, and no others to list ---- */
+static void k_GetProcessAffinityMask(void) {             /* (hProcess, &process, &system) */
+    if (A32(1)) MEM32(A32(1)) = 1;
+    if (A32(2)) MEM32(A32(2)) = 1;
+    RET(1, 3);
+}
+static void k_SetProcessAffinityMask(void) { RET(1, 2); }
+static void k_CreateToolhelp32Snapshot(void) { hle_set_last_error(5); RET(INVALID_HANDLE, 2); }   /* ERROR_ACCESS_DENIED */
+static void k_Process32First(void) { hle_set_last_error(18); RET(0, 2); }                     /* ERROR_NO_MORE_FILES */
+static void k_OpenProcess(void) { hle_set_last_error(5); RET(0, 3); }
+
 const win32hle_shim win32hle_kernel32_ext[] = {
+    { "GetProcessAffinityMask", k_GetProcessAffinityMask }, { "SetProcessAffinityMask", k_SetProcessAffinityMask },
+    { "CreateToolhelp32Snapshot", k_CreateToolhelp32Snapshot }, { "Process32First", k_Process32First },
+    { "Process32Next", k_Process32First }, { "OpenProcess", k_OpenProcess },
+    { "CreateFileMappingA", k_CreateFileMappingA }, { "MapViewOfFile", k_MapViewOfFile },
+    { "UnmapViewOfFile", k_UnmapViewOfFile },
+    { "GetFullPathNameA", k_GetFullPathNameA },
+    { "OpenFile", k_OpenFile }, { "_hread", k__lread }, { "_hwrite", k__lwrite },
+    { "_lopen", k__lopen }, { "_lcreat", k__lcreat }, { "_lread", k__lread },
+    { "_lwrite", k__lwrite }, { "_lclose", k__lclose }, { "_llseek", k__llseek },
     { "CreateFileA",                k_CreateFileA },
     { "ReadFile",                   k_ReadFile },
     { "WriteFile",                  k_WriteFile },
@@ -751,6 +990,7 @@ const win32hle_shim win32hle_kernel32_ext[] = {
     { "FindNextFileA",              k_FindNextFileA },
     { "FindClose",                  k_FindClose },
     { "GetDiskFreeSpaceA",          k_GetDiskFreeSpaceA },
+    { "GetDiskFreeSpaceExA",        k_GetDiskFreeSpaceExA },
     { "GetVolumeInformationA",      k_GetVolumeInformationA },
     { "GetDriveTypeA",              k_GetDriveTypeA },
     { "GetSystemTime",              k_GetSystemTime },

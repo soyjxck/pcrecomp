@@ -1,5 +1,5 @@
 /*
- * pe_loader.c - see pe_loader.h. Maps a 32-bit PE with mmap and binds its IAT
+ * pe_loader.c - see pe_loader.h. Maps a 32-bit PE into guest memory and binds its IAT
  * to resolver-provided addresses. No windows.h: that is the point.
  */
 #define _GNU_SOURCE
@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include "pe_format.h"
 #include "pe_loader.h"
-#include "win32hle.h"   /* guest memory: hle_guest_map, G2H */
+#include "win32hle.h"
 
 #define PAGE 0x1000u
 static uint32_t round_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
@@ -35,7 +35,7 @@ void recomp_pe_relocate(uint32_t base, uint32_t reloc_rva, uint32_t reloc_size, 
     if (!reloc_rva || !reloc_size || !delta) return;
     uint32_t off = 0;
     while (off < reloc_size) {
-        pe_base_reloc *blk = (pe_base_reloc *)G2H(base + reloc_rva + off);
+        pe_base_reloc *blk = (pe_base_reloc *)hle_ptr(base + reloc_rva + off);
         if (blk->SizeOfBlock < sizeof *blk) break;
         uint32_t nent = (blk->SizeOfBlock - (uint32_t)sizeof *blk) / 2;
         uint16_t *ent = (uint16_t *)(blk + 1);
@@ -69,23 +69,24 @@ static int pe_map_at(const char *path, pe_image *img, int anywhere) {
     uint32_t image_base = opt->ImageBase;
     uint32_t span = round_up(opt->SizeOfImage, PAGE);
 
-    /* The image's VA range in guest memory, at its base so every MEM32(va) in
-     * lifted code lands; a range something else holds fails the map instead of
-     * being replaced under it. A DLL (anywhere) goes wherever there is room
-     * and is relocated. */
-    uint32_t base = anywhere ? hle_guest_map_any(span) : hle_guest_map(image_base, span);
-    if (!base) {
-        free(file); fprintf(stderr, "[pe] cannot map %s at 0x%08X (the range is in use)\n", path, image_base); return 1;
+    /* Reserve the image's VA range, fixed, so every MEM32(va) in lifted code
+     * lands. A range already in use (on a flat host, its heap or a library)
+     * fails the map instead of being silently replaced under it. A DLL
+     * (anywhere) goes wherever there is room and is relocated. */
+    uint32_t base = hle_vm_reserve(anywhere ? 0 : image_base, span);
+    if (!base || (!anywhere && base != image_base)) {
+        if (base) hle_vm_release(base, span);
+        free(file); fprintf(stderr, "[pe] map @ 0x%08X failed (the range is in use)\n", image_base); return 1;
     }
 
     /* headers, then each section's raw data (the rest of VirtualSize is the
-     * zero the fresh mapping already holds, i.e. .bss). */
-    memcpy(G2H(base), file, opt->SizeOfHeaders);
+     * zero MAP_ANONYMOUS already gave us, i.e. .bss). */
+    memcpy(hle_ptr(base), file, opt->SizeOfHeaders);
     pe_section_header *sec = (pe_section_header *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         uint32_t copy = sec[i].SizeOfRawData < sec[i].VirtualSize ? sec[i].SizeOfRawData : sec[i].VirtualSize;
         if (copy && (size_t)sec[i].PointerToRawData + copy <= flen)
-            memcpy(G2H(base + sec[i].VirtualAddress), file + sec[i].PointerToRawData, copy);
+            memcpy(hle_ptr(base + sec[i].VirtualAddress), file + sec[i].PointerToRawData, copy);
     }
 
     if (base != image_base) {
@@ -110,11 +111,11 @@ int recomp_pe_bind(const pe_image *img, uint32_t (*resolve)(const char *name)) {
     if (!img->import_rva) return 0;
     uint32_t base = img->base;
     int unresolved = 0, bound = 0;
-    pe_import_descriptor *d = (pe_import_descriptor *)G2H(base + img->import_rva);
+    pe_import_descriptor *d = (pe_import_descriptor *)hle_ptr(base + img->import_rva);
     for (; d->Name; d++) {
-        const char *dll = (const char *)G2H(base + d->Name);
-        uint32_t *ilt = (uint32_t *)G2H(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
-        uint32_t *iat = (uint32_t *)G2H(base + d->FirstThunk);
+        const char *dll = (const char *)hle_ptr(base + d->Name);
+        uint32_t *ilt = (uint32_t *)hle_ptr(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        uint32_t *iat = (uint32_t *)hle_ptr(base + d->FirstThunk);
         for (; *ilt; ilt++, iat++) {
             uint32_t va = 0;
             if (*ilt & PE_ORDINAL_FLAG) {
@@ -131,7 +132,7 @@ int recomp_pe_bind(const pe_image *img, uint32_t (*resolve)(const char *name)) {
                 va = resolve(name);
                 if (!va) fprintf(stderr, "[pe] unresolved import %s\n", name);
             } else {
-                const char *name = (const char *)G2H(base + *ilt + 2); /* skip hint word */
+                const char *name = (const char *)hle_ptr(base + *ilt + 2); /* skip hint word */
                 va = resolve(name);
                 if (!va) fprintf(stderr, "[pe] unresolved import %s!%s\n", dll, name);
             }

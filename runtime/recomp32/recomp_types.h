@@ -10,6 +10,14 @@
 #ifndef RECOMP_TYPES_H
 #define RECOMP_TYPES_H
 
+#if defined(_MSC_VER) && defined(RECOMP_PART)
+#define RECOMP_HOSTDATA __declspec(dllimport)   /* a part DLL: the data is the host exe's */
+#elif defined(_MSC_VER) && defined(RECOMP_PARTS)
+#define RECOMP_HOSTDATA __declspec(dllexport)   /* the host of part DLLs (uninitialised globals escape export-all) */
+#else
+#define RECOMP_HOSTDATA
+#endif
+
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t (g_mem_base); MSVC pulls it in transitively, gcc/clang do not */
 #include <stdlib.h>
@@ -22,8 +30,8 @@
 #elif defined(__i386__) || defined(__x86_64__)
 #include <x86intrin.h>   /* __rdtsc, as <intrin.h> gives MSVC */
 #else
-/* A host with no rdtsc (arm64): the monotonic clock in nanoseconds, which
- * runs at a steady rate and only ever goes up, as a game expects of it. */
+/* Not an x86 host (arm64): rdtsc reads a monotonic nanosecond count, a
+ * counter that rises steadily, which is all a game times with it. */
 #include <time.h>
 static inline uint64_t __rdtsc(void) {
     struct timespec ts;
@@ -40,7 +48,7 @@ static inline uint64_t __rdtsc(void) {
  * ============================================================ */
 
 /* Volatile (caller-saved) registers */
-extern uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern RECOMP_HOSTDATA uint32_t g_eax, g_ecx, g_edx, g_esp;
 
 /* Callee-saved registers (also global for implicit parameter passing).
  * ebp is global too, not a per-function local: MSVC's __EH_prolog sets its
@@ -48,15 +56,15 @@ extern uint32_t g_eax, g_ecx, g_edx, g_esp;
  * would discard it and every C++ EH function would then address off zero.
  * Real x86 has one ebp; FPO functions that never touch it simply pass the
  * caller's through, which is exactly the behaviour we want. */
-extern uint32_t g_ebx, g_esi, g_edi, g_ebp;
+extern RECOMP_HOSTDATA uint32_t g_ebx, g_esi, g_edi, g_ebp;
 
 /* The x87 FPU stack is GLOBAL (8 shared registers), not per-function: helpers
  * like __ftol receive their argument on the FPU stack from the caller, and the
  * control word persists across calls. A per-function local stack would make every
  * cross-call FPU value read as 0. */
-extern double   g_st[8];
-extern int      g_fp_top;
-extern uint16_t g_fpu_cw;
+extern RECOMP_HOSTDATA double   g_st[8];
+extern RECOMP_HOSTDATA int      g_fp_top;
+extern RECOMP_HOSTDATA uint16_t g_fpu_cw;
 
 /* The arithmetic flags a function RETURNS with. The lazy flag state is local
  * to each lifted function, but assembly and the CRT return results in flags:
@@ -66,17 +74,27 @@ extern uint16_t g_fpu_cw;
  * black). So every `ret` publishes the state and every call picks it back up;
  * where the caller overwrites the flags first, the compiler drops the loads.
  * Defined here, weakly, so no project's runtime has to. */
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && defined(RECOMP_PART)
+/* A part DLL (pcrecomp_gen_parts): the host exe owns every global; the part
+ * imports them (the exe exports all its symbols). */
+#define RECOMP_WEAK extern __declspec(dllimport)
+#define RECOMP_WEAK_INIT(v)
+#elif defined(_MSC_VER) && defined(RECOMP_PARTS)
+#define RECOMP_WEAK __declspec(selectany) __declspec(dllexport)
+#elif defined(_MSC_VER)
 #define RECOMP_WEAK __declspec(selectany)
 #else
 #define RECOMP_WEAK __attribute__((weak))
+#endif
+#ifndef RECOMP_WEAK_INIT
+#define RECOMP_WEAK_INIT(v) = v
 #endif
 RECOMP_WEAK uint32_t g_flag_k, g_flag_a, g_flag_b, g_flag_cf;
 #define RECOMP_FLAGS_OUT() (g_flag_k = _flag_k, g_flag_a = _flag_a, g_flag_b = _flag_b, g_flag_cf = _cf)
 #define RECOMP_FLAGS_IN()  (_flag_k = g_flag_k, _flag_a = g_flag_a, _flag_b = g_flag_b, _cf = g_flag_cf)
 
 /* Segment registers (flat mode Win32 - effectively unused) */
-extern uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+extern RECOMP_HOSTDATA uint16_t g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
 
 /* Function pointer type for recompiled functions */
 typedef void (*recomp_func_t)(void);
@@ -111,13 +129,36 @@ extern const uint32_t recomp_dispatch_count;
 #define esi l_esi
 #define edi l_edi
 #define ebp l_ebp
-#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
-#define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp)
+#ifdef RECOMP_X87_LOCAL
+/* RECOMP_X87_LOCAL (with RECOMP_X87_RING): the top of the x87 stack in locals.
+ * The values a function pushes stay in _xs[0.._xk-1] (st0 is _xs[_xk-1]);
+ * what lies below -- the caller's values, a float a callee returned -- stays
+ * on the global ring. Every call, tail call and return writes the locals out
+ * to the ring first (RECOMP_X87_FLUSH, in RECOMP_REGS_OUT), so callees, float
+ * returns and __ftol see the stack as before. _xk changes by constants only,
+ * so the optimiser knows it at each instruction and keeps the values in host
+ * registers; where paths disagree it is a runtime index, still correct. The
+ * ring's stores, which any guest memory write may alias, were what made the
+ * float code slow. */
+#define RECOMP_X87_LOCALS double _xs[8]; int64_t _xsi[8]; int _xk = 0;
+#define RECOMP_X87_FLUSH() ({ for (int _xj = 0; _xj < _xk; _xj++) fp_push_ring(_xs[_xj], _xsi[_xj]); _xk = 0; })
+#define RECOMP_X87_CLEAR() (_xk = 0)       /* a caught throw: the stack is the ring's */
+#else
+#define RECOMP_X87_LOCALS
+#define RECOMP_X87_FLUSH() ((void)0)
+#define RECOMP_X87_CLEAR() ((void)0)
+#endif
+#define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp; RECOMP_X87_LOCALS
+/* the registers back to the globals: RECOMP_REGS_OUT also hands over the x87 values (every exit and call) */
+#define RECOMP_REGS_OUT_ONLY() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp)
+#define RECOMP_REGS_OUT() (RECOMP_X87_FLUSH(), RECOMP_REGS_OUT_ONLY())
 #define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp)
 #else
 #define RECOMP_REGS_LOCALS
 #define RECOMP_REGS_OUT() ((void)0)
+#define RECOMP_REGS_OUT_ONLY() ((void)0)
 #define RECOMP_REGS_IN() ((void)0)
+#define RECOMP_X87_CLEAR() ((void)0)
 #endif
 
 #if defined(RECOMP_GENERATED_CODE) && !defined(RECOMP_LOCAL_REGS)
@@ -132,7 +173,11 @@ extern const uint32_t recomp_dispatch_count;
 #endif
 #ifdef RECOMP_GENERATED_CODE
 /* x87 FPU stack is global; _fpu_cmp stays per-function (set+used within one fn) */
+#ifdef RECOMP_X87_RING
+#define _st g_stp                 /* st(i) is g_stp[i]: see fp_push_ring */
+#else
 #define _st g_st
+#endif
 #define _fp_top g_fp_top
 #define _fpu_cw g_fpu_cw
 /* MMX file is global too. The lifter emits _mm[n] (see lift32.MMX_REGS), so the
@@ -178,18 +223,24 @@ extern const uint32_t recomp_dispatch_count;
  * const here so the compiler keeps it in a register instead of reloading it
  * after every volatile store, which it would otherwise have to assume may
  * alias it: that reload was three dependent instructions before most memory
- * accesses on arm64. The defining unit (host_lite.c) sees it writable;
+ * accesses on arm64. The defining unit sees it writable;
  * RECOMP_MEM_BASE_MUTABLE keeps the plain declaration (to measure, or for a
  * host that moves the base). */
-extern const ptrdiff_t g_mem_base;
+extern RECOMP_HOSTDATA const ptrdiff_t g_mem_base;
 #else
-extern ptrdiff_t g_mem_base;
+extern RECOMP_HOSTDATA ptrdiff_t g_mem_base;
 #endif
 
 #ifdef RECOMP_FLAT_MEMORY
 /* Guest VAs ARE host addresses (a 32-bit host mapping each module at its own
  * base): nothing to add, and no global to reload on every access. */
 #define ADDR(va)     ((uintptr_t)(uint32_t)(va))
+#elif defined(RECOMP_MEM_BASE)
+/* The guest's memory at a host address fixed when built (a 64-bit host; the
+ * host maps it there and sets g_mem_base to match): a constant to add, where
+ * g_mem_base would be reloaded after every store the compiler cannot prove
+ * misses it. */
+#define ADDR(va)     ((uintptr_t)(uint32_t)(va) + (uintptr_t)(RECOMP_MEM_BASE))
 #else
 #define ADDR(va)     ((uintptr_t)(uint32_t)(va) + g_mem_base)
 #endif
@@ -197,8 +248,8 @@ extern ptrdiff_t g_mem_base;
 /* Thread-relative segment bases. In Win32, fs: points at the TIB/TEB; gs is
  * unused on x86. The lifter emits fs:/gs: accesses as FS_BASE/GS_BASE + addr,
  * so the runtime points g_fs_base at a simulated TIB (VA). cs/ds/es/ss are flat. */
-extern uint32_t g_fs_base;
-extern uint32_t g_gs_base;
+extern RECOMP_HOSTDATA uint32_t g_fs_base;
+extern RECOMP_HOSTDATA uint32_t g_gs_base;
 #define FS_BASE  g_fs_base
 #define GS_BASE  g_gs_base
 
@@ -206,9 +257,33 @@ extern uint32_t g_gs_base;
  * hlt and segment loads (tools/lift/lift32.py _lift_dos). A DOS host such as
  * runtime/dos32 defines them; nothing else references them. Under DOS/4GW es
  * is a real selector (the PSP, the environment), so es: overrides get a base. */
-extern uint32_t g_es_base;
+extern RECOMP_HOSTDATA uint32_t g_es_base, g_cs_base;
 #define ES_BASE  g_es_base
+/* ds as a real selector, in the functions LIFT32_W9X lifts segmented */
+extern RECOMP_HOSTDATA uint32_t g_ds_base;
+#define DS_BASE  g_ds_base
+/* ss as a real selector, in the functions LIFT32_W9X sees load ss (QT_Thunk) */
+extern RECOMP_HOSTDATA uint32_t g_ss_base;
+#define SS_BASE  g_ss_base
+/* cs: overrides: 0 for the program, the module's base while a far call runs
+ * code a program loaded at run time (a driver addressing its own tables). */
+#define CS_BASE  g_cs_base
+uint32_t recomp_sel_base(uint32_t selector);
 void     recomp_int(int n);
+/* NT system call gate (int 2Eh / int 2Bh), lifted outside DOS mode: eax = service,
+ * edx -> arguments. runtime/native32/syscall32.c. */
+void     recomp_syscall(int vector);
+/* call m16:32 outside DOS mode (a Windows 9x call gate: kernel32's VxDCall to
+ * VMM); ptr is the operand's address. Nonzero: returned to the caller's caller.
+ * runtime/native32/vxd32.c. */
+int      recomp_farcall32(uint32_t ptr);
+/* a flat retf lifted as a far jump (LIFT32_FAR_RETF): nonzero if the host ran
+ * the target, which then returned far to the next [esp]. vxd32.c. */
+int      recomp_retf32(uint32_t target);
+/* lsl / lar on the host's LDT (LIFT32_W9X): nonzero (ZF) if the selector is valid */
+int      recomp_lsl32(uint16_t sel, uint32_t* limit);
+int      recomp_lar32(uint16_t sel, uint32_t* rights);
+int      recomp_ss_big(void);
 uint8_t  recomp_in8(uint32_t port);
 uint16_t recomp_in16(uint32_t port);
 uint32_t recomp_in32(uint32_t port);
@@ -219,6 +294,8 @@ void     recomp_ins(uint32_t port, uint32_t va, int size, uint32_t count, int di
 void     recomp_outs(uint32_t port, uint32_t va, int size, uint32_t count, int dir);
 void     recomp_cli(void);
 void     recomp_sti(void);
+uint32_t recomp_get_if(void);          /* 0x200 when interrupts are on (pushf) */
+void     recomp_set_if(uint32_t on);   /* popf */
 void     recomp_hlt(void);
 void     recomp_set_seg(int sreg, uint32_t selector);
 
@@ -240,6 +317,32 @@ static inline void MEMSET32(void* dst, uint32_t val, uint32_t count) {
 static inline void MEMSET16(void* dst, uint16_t val, uint32_t count) {
     uint16_t* p = (uint16_t*)dst;
     for (uint32_t i = 0; i < count; i++) p[i] = val;
+}
+
+/* `rep movs`: n elements of esz bytes, from esi to edi, walking up (df > 0)
+ * or down from there. A CPU copies one element at a time, so when the
+ * destination starts inside what is still to be read, the copy reads its
+ * own output: `rep movsd` from p to p+12 repeats p's 12 bytes along the
+ * buffer, and Red Alert 2's Tesla bolt starts its three strands that way.
+ * memmove would copy as if through a temporary, so it serves every other
+ * case and only that one walks element by element. */
+#ifdef RECOMP_DOS32_VGA
+/* runtime/dos32's Mode X: a VGA-to-VGA copy in write mode 1 goes through the
+ * latches, all four planes at once. 1 = handled. Projects opt in. */
+int recomp_vga_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df);
+#endif
+static inline void recomp_rep_movs(uint32_t edi, uint32_t esi, uint32_t n, uint32_t esz, int df) {
+    uint32_t b = n * esz;
+#ifdef RECOMP_DOS32_VGA
+    if (edi - 0xA0000u < 0x10000u && recomp_vga_movs(edi, esi, n, esz, df)) return;
+#endif
+    if (df > 0 ? edi - esi >= b : esi - edi >= b) {
+        if (df > 0) memmove((void*)ADDR(edi), (void*)ADDR(esi), b);
+        else memmove((void*)ADDR(edi - b + esz), (void*)ADDR(esi - b + esz), b);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++, edi += df * esz, esi += df * esz)
+        memcpy((void*)ADDR(edi), (void*)ADDR(esi), esz);
 }
 
 /* ============================================================
@@ -303,6 +406,17 @@ static inline uint16_t _pop16(uint32_t *sp) {
 }
 #define POP16_VAL(sp) _pop16(&(sp))
 
+/* The same through ss's base, in a function LIFT32_W9X sees load ss: kernel32's
+ * 16->32 dispatcher (0xBFF71903) pushes on the 16-bit caller's stack before it
+ * switches to its flat one, and pops there after its lss back. */
+#define PUSH32_SS(sp, val) do { uint32_t _pv = (uint32_t)(val); (sp) -= 4; MEM32(SS_BASE + (sp)) = _pv; } while(0)
+#define PUSH16_SS(sp, val) do { uint16_t _pv = (uint16_t)(val); (sp) -= 2; MEM16(SS_BASE + (sp)) = _pv; } while(0)
+static inline uint32_t _pop32_ss(uint32_t *sp) { uint32_t v = MEM32(SS_BASE + *sp); *sp += 4; return v; }
+static inline uint16_t _pop16_ss(uint32_t *sp) { uint16_t v = MEM16(SS_BASE + *sp); *sp += 2; return v; }
+#define POP32_SS_VAL(sp) _pop32_ss(&(sp))
+#define POP16_SS_VAL(sp) _pop16_ss(&(sp))
+#define POP32_SS(sp, dest) do { (dest) = POP32_SS_VAL(sp); } while(0)
+
 #define PUSHAD() do { \
     uint32_t _tmp_esp = esp; \
     PUSH32(esp, eax); PUSH32(esp, ecx); PUSH32(esp, edx); PUSH32(esp, ebx); \
@@ -333,8 +447,8 @@ static inline uint16_t _pop16(uint32_t *sp) {
 #define CMP_LE(a, b)   ((int32_t)(a) <= (int32_t)(b))       /* signed <= */
 #define CMP_G(a, b)    ((int32_t)(a) > (int32_t)(b))        /* signed > */
 #define CMP_GE(a, b)   ((int32_t)(a) >= (int32_t)(b))       /* signed >= */
-#define CMP_S(a, b)    ((int32_t)((uint32_t)(a) - (uint32_t)(b)) < 0)  /* sign flag */
-#define CMP_NS(a, b)   ((int32_t)((uint32_t)(a) - (uint32_t)(b)) >= 0)
+#define CMP_S(a, b)    ((((uint32_t)(a) - (uint32_t)(b)) >> 31) != 0)  /* sign flag */
+#define CMP_NS(a, b)   ((((uint32_t)(a) - (uint32_t)(b)) >> 31) == 0)
 #define CMP_O(a, b)    0  /* TODO: overflow detection */
 #define CMP_NO(a, b)   1
 #define CMP_P(a, b)    0  /* TODO: parity */
@@ -343,10 +457,13 @@ static inline uint16_t _pop16(uint32_t *sp) {
 /* Test-based conditions (from test a, b) */
 #define TEST_Z(a, b)   (((uint32_t)(a) & (uint32_t)(b)) == 0)
 #define TEST_NZ(a, b)  (((uint32_t)(a) & (uint32_t)(b)) != 0)
-#define TEST_S(a, b)   ((int32_t)((uint32_t)(a) & (uint32_t)(b)) < 0)
-#define TEST_NS(a, b)  ((int32_t)((uint32_t)(a) & (uint32_t)(b)) >= 0)
-#define TEST_G(a, b)   ((int32_t)((uint32_t)(a) & (uint32_t)(b)) > 0)
-#define TEST_LE(a, b)  ((int32_t)((uint32_t)(a) & (uint32_t)(b)) <= 0)
+/* SF is read as bit 31 of an unsigned value, never through an (int32_t) cast:
+ * MSVC 19.51 /O2 folds (int32_t)((uint32_t)byte << 24) >= 0 to true, which
+ * hid KotOR's main-menu buttons (kotor-recomp#1). TEST_G is 1..0x7FFFFFFF. */
+#define TEST_S(a, b)   (((((uint32_t)(a) & (uint32_t)(b))) >> 31) != 0)
+#define TEST_NS(a, b)  (((((uint32_t)(a) & (uint32_t)(b))) >> 31) == 0)
+#define TEST_G(a, b)   ((((uint32_t)(a) & (uint32_t)(b)) - 1u) <  0x7FFFFFFFu)
+#define TEST_LE(a, b)  ((((uint32_t)(a) & (uint32_t)(b)) - 1u) >= 0x7FFFFFFFu)
 
 /* Bit test (from bt) */
 #define BT_CF(base, bit) (((uint32_t)(base) >> ((uint32_t)(bit) & 31)) & 1)
@@ -708,7 +825,7 @@ static inline uint32_t recomp_eflags_setcf(uint32_t kind, uint32_t a, uint32_t b
  * wants them thread-local instead.
  * ============================================================ */
 
-extern uint64_t g_mm[8];
+extern RECOMP_HOSTDATA uint64_t g_mm[8];
 
 #define MM_W(v, i)  ((int16_t)((uint64_t)(v) >> ((i) * 16)))
 #define MM_D(v, i)  ((int32_t)((uint64_t)(v) >> ((i) * 32)))
@@ -762,8 +879,8 @@ static inline uint64_t mmx_pmullw(uint64_t a, uint64_t b) {
 static inline uint64_t mmx_pmaddwd(uint64_t a, uint64_t b) {
     uint64_t r = 0;
     for (int i = 0; i < 2; i++)
-        r |= MM_PUT_D(i, (int32_t)MM_W(a, i*2) * MM_W(b, i*2)
-                       + (int32_t)MM_W(a, i*2+1) * MM_W(b, i*2+1));
+        r |= MM_PUT_D(i, (uint32_t)((int32_t)MM_W(a, i*2) * MM_W(b, i*2))   /* the sum wraps: */
+                       + (uint32_t)((int32_t)MM_W(a, i*2+1) * MM_W(b, i*2+1)));   /* 2 x 0x8000^2 */
     return r;
 }
 /* Interleave: the low (or high) halves of a and b, a's element first. */
@@ -914,8 +1031,8 @@ typedef union {
     uint8_t  u8[16];
 } xmm_t;
 
-extern xmm_t    g_xmm[8];
-extern uint32_t g_mxcsr;
+extern RECOMP_HOSTDATA xmm_t    g_xmm[8];
+extern RECOMP_HOSTDATA uint32_t g_mxcsr;
 
 static inline xmm_t xmm_ld(uint32_t a) { xmm_t v; memcpy(&v, (const void*)ADDR(a), 16); return v; }
 static inline void  xmm_st(uint32_t a, xmm_t v) { memcpy((void*)ADDR(a), &v, 16); }
@@ -986,7 +1103,33 @@ static inline uint32_t sse_cmp_pred(double a, double b, int p) {
 #else
 #define RECOMP_SHARED_DATA __attribute__((weak))
 #endif
+#ifdef RECOMP_X87_RING
+/* The x87 stack as a pointer into a long buffer, as the FPU's TOP is: a push
+ * moves it down one, a pop up one, st(i) is g_stp[i]. The eight-register
+ * shuffle of fp_push_impl (sixteen moves a push or pop, through globals the
+ * compiler cannot keep in registers) was most of the cost of x87-heavy lifted
+ * code. The pointer is moved back to the middle (the eight live values with
+ * it) when it nears an end. Host: g_stbuf/g_sti64buf/g_stp/g_sti64p and
+ * recomp_x87_recentre (win32hle host_lite.c). */
+#define X87_RING 4096
+extern RECOMP_HOSTDATA double  g_stbuf[X87_RING], *g_stp;
+extern RECOMP_HOSTDATA int64_t g_sti64buf[X87_RING], *g_sti64p;
+void recomp_x87_recentre(void);
+#define g_st_i64 g_sti64p
+static inline void fp_push_ring(double val, int64_t shadow) {
+    if (__builtin_expect(g_stp == g_stbuf, 0)) recomp_x87_recentre();
+    --g_stp, --g_sti64p;
+    g_stp[0] = val, g_sti64p[0] = shadow;
+}
+static inline double fp_pop_ring(void) {
+    double v = g_stp[0];
+    ++g_stp, ++g_sti64p;
+    if (__builtin_expect(g_stp >= g_stbuf + X87_RING - 8, 0)) recomp_x87_recentre();
+    return v;
+}
+#else
 RECOMP_SHARED_DATA int64_t g_st_i64[8] = {0};
+#endif
 
 static inline void fp_push_impl(double* st, int* top, double val) {
     /* Shift stack down, push new value */
@@ -1005,15 +1148,32 @@ static inline double fp_pop_impl(double* st, int* top) {
     return val;
 }
 
+#if defined(RECOMP_X87_LOCAL) && defined(RECOMP_GENERATED_CODE) && defined(RECOMP_LOCAL_REGS)
+/* st(i) and its shadow: a local while the function pushed it, else the ring */
+#define _ST(i)  (*((_xk - 1 - (i)) >= 0 ? &_xs[_xk - 1 - (i)] : &g_stp[(i) - _xk]))
+#define _STI(i) (*((_xk - 1 - (i)) >= 0 ? &_xsi[_xk - 1 - (i)] : &g_sti64p[(i) - _xk]))
+/* (eight locals at most: a ninth push hands them to the ring first) */
+#define fp_push(val) do { double _pv_ = (val); if (_xk >= 8) RECOMP_X87_FLUSH(); \
+    _xs[_xk] = _pv_, _xsi[_xk] = 0, _xk++; } while (0)
+#define fp_pop()     (_xk > 0 ? _xs[--_xk] : fp_pop_ring())
+#elif defined(RECOMP_X87_RING)
+#define _ST(i)  _st[i]
+#define _STI(i) g_st_i64[i]
+#define fp_push(val) fp_push_ring((val), 0)
+#define fp_pop()     fp_pop_ring()
+#else
+#define _ST(i)  _st[i]
+#define _STI(i) g_st_i64[i]
 #define fp_push(val) fp_push_impl(_st, &_fp_top, (val))
 #define fp_pop()     fp_pop_impl(_st, &_fp_top)
+#endif
 
 /* fild qword: push with the exact value shadowed. */
 #define fp_push_i64(v) do { int64_t _pv = (int64_t)(v); \
-    fp_push((double)_pv); g_st_i64[0] = _pv; } while (0)
+    fp_push((double)_pv); _STI(0) = _pv; } while (0)
 /* fxch st(i), keeping each slot's shadow with its value. */
-#define fp_xch(i) do { double _t = _st[0]; _st[0] = _st[i]; _st[i] = _t; \
-    int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; } while (0)
+#define fp_xch(i) do { double _t = _ST(0); _ST(0) = _ST(i); _ST(i) = _t; \
+    int64_t _ti = _STI(0); _STI(0) = _STI(i); _STI(i) = _ti; } while (0)
 
 /* fist/fistp round by the control word's RC field (bits 10-11), not by C's
  * truncating cast. MSVC's __ftol sets chop before its fistp, so a plain cast
@@ -1030,9 +1190,17 @@ static inline double fp_round_cw(double v, uint16_t cw) {
 }
 #define fp_to_int(v) fp_round_cw((v), _fpu_cw)
 
-/* fistp qword: the exact shadow while st0 is still the value fild loaded. */
+/* fistp qword: the exact shadow while st0 is still the value fild loaded.
+ * The test rounds the shadow through a double in memory, as the push stored
+ * it: on a host compiled for the x87 (clang-cl for i686 has no SSE2 unless
+ * asked) a plain (double)shadow stays in a register with all 64 bits, never
+ * equals the rounded st0 past 2^53, and the fistp wrote the rounded value.
+ * Watcom copies structs 8 bytes at a time through fild/fistp: a vertex's
+ * sx = -1 ("project me") with sy above it came out as sx = 0, sy + 1, and
+ * Nocturne's rasterizer read a span 65,535 pixels long. */
 static inline int64_t fp_st0_to_i64(double v0, int64_t shadow, uint16_t cw) {
-    return (v0 == (double)shadow) ? shadow : (int64_t)fp_round_cw(v0, cw);
+    volatile double as_pushed = (double)shadow;
+    return (v0 == as_pushed) ? shadow : (int64_t)fp_round_cw(v0, cw);
 }
 
 /* The 80-bit extended format, for `fld/fstp xword`. The model's stack is
@@ -1062,6 +1230,21 @@ static inline void fp_st80(uint8_t* p, double v) {
     memcpy(p, &m, 8); memcpy(p + 8, &se, 2);
 }
 
+/* Packed BCD (fbld/fbstp tbyte): 18 digits, two per byte from the low end,
+ * the sign in bit 7 of byte 9. CodeWarrior's strtod (__dec2num) loads its
+ * digit string this way; lifted as nothing, every atof returned 0 and Tribes 2
+ * read each "1" in its prefs as false. */
+static inline int64_t fp_bcd_ld(const uint8_t* p) {
+    int64_t v = 0;
+    for (int i = 8; i >= 0; i--) v = v * 100 + (p[i] >> 4) * 10 + (p[i] & 15);
+    return (p[9] & 0x80) ? -v : v;
+}
+static inline void fp_bcd_st(uint8_t* p, int64_t v) {
+    uint64_t u = v < 0 ? (uint64_t)-v : (uint64_t)v;
+    for (int i = 0; i < 9; i++) { p[i] = (uint8_t)(u % 10 | (u / 10 % 10) << 4); u /= 100; }
+    p[9] = v < 0 ? 0x80 : 0;
+}
+
 /* ============================================================
  * CPUID stub
  * ============================================================ */
@@ -1072,16 +1255,24 @@ static inline void fp_st80(uint8_t* p, double v) {
  * global-register lifter does not implement most of those instructions; a
  * host that clears the bits gets the x87 paths instead (The Movies: 16,977
  * unimplemented SIMD sites against a handful of x87 ones). */
-RECOMP_WEAK uint32_t g_cpuid_edx1 = 0xFFFFFFFFu, g_cpuid_ecx1 = 0xFFFFFFFFu;
-RECOMP_WEAK uint32_t g_cpuid_edx_ext = 0xFFFFFFFFu;
+RECOMP_WEAK uint32_t g_cpuid_edx1 RECOMP_WEAK_INIT(0xFFFFFFFFu), g_cpuid_ecx1 RECOMP_WEAK_INIT(0xFFFFFFFFu);
+RECOMP_WEAK uint32_t g_cpuid_edx_ext RECOMP_WEAK_INIT(0xFFFFFFFFu);
+/* Leaf 7 subleaf 0 ebx: AVX2, BMI, SHA (bit 29) and the rest. MSVC 14 CRTs and
+ * crypto code dispatch on these too (Sven Co-op: sha256rnds2, vpxor paths). */
+RECOMP_WEAK uint32_t g_cpuid_ebx7 RECOMP_WEAK_INIT(0xFFFFFFFFu);
+/* Nonzero replaces leaf 1's family/model/stepping (eax). Some libraries pick
+ * SIMD paths by family alone (Crypto++ on family 0xF), past the feature bits. */
+RECOMP_WEAK uint32_t g_cpuid_signature RECOMP_WEAK_INIT(0);
 
 static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_val, uint32_t edx_val) {
 #ifdef _MSC_VER
     int info[4];
     __cpuidex(info, eax_val, ecx_val);
     g_eax = info[0]; g_ebx = info[1]; g_ecx = info[2]; g_edx = info[3];
-    if (eax_val == 1) { g_edx &= g_cpuid_edx1; g_ecx &= g_cpuid_ecx1; }
+    if (eax_val == 1) { g_edx &= g_cpuid_edx1; g_ecx &= g_cpuid_ecx1;
+                        if (g_cpuid_signature) g_eax = g_cpuid_signature; }
     if (eax_val == 0x80000001u) g_edx &= g_cpuid_edx_ext;
+    if (eax_val == 7 && ecx_val == 0) g_ebx &= g_cpuid_ebx7;
     (void)ebx_val; (void)edx_val;
 #else
     /* No CPUID to ask (an arm64 host), or no intrinsic for it: the answers of
@@ -1108,7 +1299,16 @@ static inline void CPUID_impl(uint32_t eax_val, uint32_t ebx_val, uint32_t ecx_v
 
 /* The VA of the function currently executing (see RECOMP_ENTER below); an
  * unresolved dispatch is far more useful with its caller named. */
-extern uint32_t g_cur_func;
+extern RECOMP_HOSTDATA uint32_t g_cur_func;
+
+/* Enter a lifted body at an address inside it, not at its start. An alias
+ * entry (a catalog entry inside another function's code) lifts as a stub that
+ * sets this and calls the body that owns the code; the body's prologue jumps
+ * to the label and clears it (generate.alias_stub, lift_function_linear's
+ * alias_entries). Without it every alias is a second copy of the rest of its
+ * parent. One instance is enough: it is set and read with no guest code in
+ * between, under the machine lock. */
+RECOMP_WEAK uint32_t g_alias_entry;
 
 /* ICALL trace ring buffer for crash diagnostics.
  *
@@ -1123,15 +1323,49 @@ extern uint32_t g_cur_func;
  * report showed it as a caller and never as a target, and the function that
  * handed it a null argument was already gone. 128 costs a kilobyte. */
 #define ICALL_TRACE_SIZE 128
-extern uint32_t g_icall_trace[ICALL_TRACE_SIZE];
-extern uint32_t g_icall_from[ICALL_TRACE_SIZE];
-extern uint32_t g_icall_trace_idx;
-extern uint32_t g_icall_count;
+extern RECOMP_HOSTDATA uint32_t g_icall_trace[ICALL_TRACE_SIZE];
+extern RECOMP_HOSTDATA uint32_t g_icall_from[ICALL_TRACE_SIZE];
+extern RECOMP_HOSTDATA uint32_t g_icall_trace_idx;
+extern RECOMP_HOSTDATA uint32_t g_icall_count;
 
 /* Lookup functions */
 recomp_func_t recomp_lookup(uint32_t va);          /* binary search in dispatch table */
 recomp_func_t recomp_lookup_manual(uint32_t va);    /* manual overrides */
 recomp_func_t recomp_lookup_import(uint32_t va);    /* import bridges */
+
+/* An import bridge's VA, if the host says (win32hle sets it): its lookup can
+ * depend on more than the VA (a shared entry that reads which import was
+ * asked), so it is never cached, and it is looked up first, before the
+ * search of the lifted functions that cannot hold it. A host that sets it
+ * keeps its manual overrides off the import VAs. */
+RECOMP_WEAK int (*recomp_is_import)(uint32_t va) RECOMP_WEAK_INIT(0);
+
+/* An indirect call's target: manual overrides, the dispatch table (a binary
+ * search), then the imports. A host where one thread at a time runs lifted
+ * code (win32hle's machine lock) can define RECOMP_RESOLVE_CACHE, a power of
+ * two, for a direct-mapped cache of the lifted answers in front of the first
+ * two: a C++ program makes millions of virtual calls a second. Imports are
+ * looked up every time (the lookup names the shim about to run). */
+#ifdef RECOMP_RESOLVE_CACHE
+typedef struct { uint32_t va; recomp_func_t fn; } recomp_resolve_slot_t;
+RECOMP_WEAK recomp_resolve_slot_t g_resolve_cache[RECOMP_RESOLVE_CACHE] RECOMP_WEAK_INIT({ { 0 } });
+#endif
+static inline recomp_func_t recomp_resolve(uint32_t va) {
+    if (recomp_is_import && recomp_is_import(va)) return recomp_lookup_import(va);
+#ifdef RECOMP_RESOLVE_CACHE
+    recomp_resolve_slot_t *slot = &g_resolve_cache[(va ^ (va >> 14)) & (RECOMP_RESOLVE_CACHE - 1)];
+    if (slot->va == va && slot->fn) return slot->fn;
+#endif
+    recomp_func_t f = recomp_lookup_manual(va);
+    if (!f) f = recomp_lookup(va);
+    if (f) {
+#ifdef RECOMP_RESOLVE_CACHE
+        slot->va = va, slot->fn = f;
+#endif
+        return f;
+    }
+    return recomp_lookup_import(va);
+}
 
 /* The dummy return address pushed before a recompiled call. The callee's lifted
  * `ret` pops it. 0xDEAD0000 is a recognizable marker, but if a stack imbalance
@@ -1151,10 +1385,53 @@ recomp_func_t recomp_lookup_import(uint32_t va);    /* import bridges */
  * function whose first `je` tests the helper's ZF (Bunghole in One's ball
  * never moved). */
 
-/* Direct call to a known recompiled function */
-#define RECOMP_CALL(func) do { \
+/* The indirect-call trace ring (above): two stores and two counters a call,
+ * millions a second in a game. RECOMP_NO_ICALL_TRACE leaves it out (a crash
+ * report then has no ring). */
+#ifdef RECOMP_NO_ICALL_TRACE
+#define RECOMP_ICALL_TRACE(va) ((void)0)
+#else
+#define RECOMP_ICALL_TRACE(va) do { \
+    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = (va); \
+    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
+    g_icall_trace_idx++; \
+    g_icall_count++; \
+} while (0)
+#endif
+
+/* RECOMP_ICALL_SITE_CACHE (with RECOMP_RESOLVE_CACHE's single-thread rule, and
+ * a host that sets recomp_is_import): each indirect call site keeps the last
+ * target it resolved (most sites always call the same one), so the common
+ * case is a compare instead of a call into recomp_resolve. Imports are not
+ * kept. One 64-bit word a site, read and written whole: the guest VA, and the
+ * host function as an offset from recomp_resolve (one executable: it fits 32
+ * bits). Uses a GCC/Clang statement expression. */
+#ifdef RECOMP_ICALL_SITE_CACHE
+#define RECOMP_RESOLVE_SITE(va) ({ \
+    static uint64_t _sc; \
+    uint64_t _e = _sc; \
+    recomp_func_t _rf; \
+    if (_e && (uint32_t)(_e >> 32) == (va)) \
+        _rf = (recomp_func_t)((uintptr_t)recomp_resolve + (uintptr_t)(intptr_t)(int32_t)(uint32_t)_e); \
+    else { \
+        _rf = recomp_resolve(va); \
+        intptr_t _o = _rf ? (intptr_t)_rf - (intptr_t)recomp_resolve : 0; \
+        if (_rf && _o == (intptr_t)(int32_t)_o && recomp_is_import && !recomp_is_import(va)) \
+            _sc = ((uint64_t)(va) << 32) | (uint32_t)(int32_t)_o; \
+    } \
+    _rf; })
+#else
+#define RECOMP_RESOLVE_SITE(va) recomp_resolve(va)
+#endif
+
+/* Direct call to a known recompiled function. The _SS forms are for a
+ * function LIFT32_W9X sees load ss (generate.py): the dummy return goes on the
+ * stack ss names, not at flat esp (a 16-bit esp there is a low linear address). */
+#define RECOMP_CALL(func) RECOMP_CALL_P(func, PUSH32)
+#define RECOMP_CALL_SS(func) RECOMP_CALL_P(func, PUSH32_SS)
+#define RECOMP_CALL_P(func, PUSHM) do { \
     uint32_t _caller = g_cur_func; \
-    PUSH32(esp, RECOMP_RETADDR); /* dummy return address */ \
+    PUSHM(esp, RECOMP_RETADDR); /* dummy return address */ \
     RECOMP_FLAGS_OUT(); \
     RECOMP_REGS_OUT(); \
     func(); \
@@ -1162,19 +1439,63 @@ recomp_func_t recomp_lookup_import(uint32_t va);    /* import bridges */
     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
 } while(0)
 
+/* RECOMP_CALL_K(func, k): a direct call to a callee that keeps the
+ * callee-saved registers in k (1 ebx, 2 esi, 4 edi, 8 ebp; generate.py
+ * LIFT32_ABI proves it). Those are not reloaded: the caller's locals still
+ * hold them. RECOMP_ABI_CHECK reloads them anyway and reports a callee that
+ * broke the claim (recomp_abi_violation, native32.c). */
+#if defined(RECOMP_LOCAL_REGS) && !defined(RECOMP_ABI_CHECK)
+#define RECOMP_REGS_IN_K(k) (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_esp = g_esp, \
+    ((k) & 1 ? 0 : (l_ebx = g_ebx)), ((k) & 2 ? 0 : (l_esi = g_esi)), \
+    ((k) & 4 ? 0 : (l_edi = g_edi)), ((k) & 8 ? 0 : (l_ebp = g_ebp)))
+#elif defined(RECOMP_LOCAL_REGS)
+void recomp_abi_violation(uint32_t caller, uint32_t mask);
+#define RECOMP_REGS_IN_K(k) do { uint32_t _bad = \
+    (((k) & 1) && g_ebx != l_ebx) | (((k) & 2) && g_esi != l_esi) << 1 | \
+    (((k) & 4) && g_edi != l_edi) << 2 | (((k) & 8) && g_ebp != l_ebp) << 3; \
+    if (_bad) recomp_abi_violation(_caller, _bad); RECOMP_REGS_IN(); } while (0)
+#else
+#define RECOMP_REGS_IN_K(k) ((void)0)
+#endif
+#define RECOMP_CALL_K(func, k) do { \
+    uint32_t _caller = g_cur_func; \
+    PUSH32(esp, RECOMP_RETADDR); \
+    RECOMP_FLAGS_OUT(); \
+    RECOMP_REGS_OUT(); \
+    func(); \
+    RECOMP_REGS_IN_K(k); \
+    g_cur_func = _caller; \
+} while(0)
+
+/* An indirect call or jump to an address that is no function entry may be a
+ * guest exception handler continuing inside a body further up the host stack
+ * (RECOMP_EH_FRAME). The hook longjmps there if a frame owns both the address
+ * and the guest's ebp, and returns 0 otherwise. native32 sets it (eh32.c). */
+RECOMP_WEAK int (*recomp_eh_jump_hook)(uint32_t va);
+#define RECOMP_EH_MISS(va_) (recomp_eh_jump_hook && \
+    (RECOMP_FLAGS_OUT(), RECOMP_REGS_OUT(), recomp_eh_jump_hook(va_)))
+
+/* A software interrupt in Win32 code (`int 1`, `int 0x68`, `int1`): on NT it
+ * faults, and protection code relies on that, wrapping one in __try and
+ * taking the __except block as "no debugger" (a debugger would swallow it).
+ * Lifted as a no-op it looked like a debugger. The hook offers the fault to
+ * the guest's own SEH chain (seh32.c), whose handler normally unwinds and
+ * jumps into the __except block, so it does not return; it returns if no
+ * guest frame took it, or one asked to continue. native32 sets it. */
+RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
+#define RECOMP_TRAP(code_, va_) do { if (recomp_trap_hook) { \
+    RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); recomp_trap_hook(code_, va_); RECOMP_REGS_IN(); } } while (0)
+
 /* Indirect call through dispatch */
-#define RECOMP_ICALL(target_va) do { \
+#define RECOMP_ICALL(target_va) RECOMP_ICALL_P(target_va, PUSH32)
+#define RECOMP_ICALL_SS(target_va) RECOMP_ICALL_P(target_va, PUSH32_SS)
+#define RECOMP_ICALL_P(target_va, PUSHM) do { \
     uint32_t _va = (uint32_t)(target_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
-    recomp_func_t _fn = recomp_lookup_manual(_va); \
-    if (!_fn) _fn = recomp_lookup(_va); \
-    if (!_fn) _fn = recomp_lookup_import(_va); \
+    RECOMP_ICALL_TRACE(_va); \
+    recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
     if (_fn) { \
         uint32_t _caller = g_cur_func; \
-        PUSH32(esp, RECOMP_RETADDR); \
+        PUSHM(esp, RECOMP_RETADDR); \
         RECOMP_FLAGS_OUT(); \
         RECOMP_REGS_OUT(); \
         _fn(); \
@@ -1185,25 +1506,44 @@ recomp_func_t recomp_lookup_import(uint32_t va);    /* import bridges */
          * `esp += 4` here shifted the caller's stack by one slot per miss. \
          * (Nocturne's CRT init runner lost its saved registers that way and \
          * skipped ~90 static constructors after its first unlifted entry.) */ \
+        if (!RECOMP_EH_MISS(_va)) \
         fprintf(stderr, "ICALL: unresolved VA 0x%08X from 0x%08X\n", _va, g_cur_func); \
         eax = 0; \
     } \
 } while(0)
 
 /* Indirect tail call (jmp through dispatch) */
+/* The report out of line: an fprintf inside the macro gives every lifted
+ * function a stack frame to pop after the call, so the call is no longer a
+ * tail call. Native compilers jump anyway; wasm (-mtail-call) does not, and a
+ * loop split across functions then overflows the browser's stack. */
+/* A lifted RECOMP_ITAIL is always followed by a return (lift32, generate),
+ * so the call may return for it: clang's musttail makes it a jump, which wasm
+ * needs (-mtail-call) and native code gets anyway. The registers are already
+ * out, so skipping the caller's RECOMP_REGS_IN/OUT changes nothing. */
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define RECOMP_TAIL_CALL(fn) __attribute__((musttail)) return (fn)()
+#endif
+#endif
+#ifndef RECOMP_TAIL_CALL
+#define RECOMP_TAIL_CALL(fn) do { (fn)(); RECOMP_REGS_IN(); } while (0)
+#endif
+#ifdef _MSC_VER
+static __declspec(noinline) void recomp_itail_miss(uint32_t va) {
+#else
+static __attribute__((noinline, cold, unused)) void recomp_itail_miss(uint32_t va) {
+#endif
+    fprintf(stderr, "ITAIL: unresolved VA 0x%08X from 0x%08X\n", va, g_cur_func);
+}
 #define RECOMP_ITAIL(target_va) do { \
     uint32_t _va = (uint32_t)(target_va); \
-    g_icall_trace[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = _va; \
-    g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
-    g_icall_trace_idx++; \
-    g_icall_count++; \
-    recomp_func_t _fn = recomp_lookup_manual(_va); \
-    if (!_fn) _fn = recomp_lookup(_va); \
-    if (!_fn) _fn = recomp_lookup_import(_va); \
-    if (_fn) { RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); _fn(); RECOMP_REGS_IN(); } \
+    RECOMP_ICALL_TRACE(_va); \
+    recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
+    if (_fn) { RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); RECOMP_TAIL_CALL(_fn); } \
     else if (_va == RECOMP_RETADDR) { /* setjmp and friends return by jumping \
         to the saved return address; that is a return, not a missing target. */ } \
-    else { fprintf(stderr, "ITAIL: unresolved VA 0x%08X from 0x%08X\n", _va, g_cur_func); } \
+    else if (!RECOMP_EH_MISS(_va)) recomp_itail_miss(_va); \
 } while(0)
 
 /* `push target; ret` (Lifter dos=True): a jump to a computed address. Its own
@@ -1220,12 +1560,12 @@ recomp_func_t recomp_lookup_import(uint32_t va);    /* import bridges */
 /* Always-on: the VA of the function currently executing. A plain global store
  * (no call), so unlike the ring tracer below it doesn't force register reloads --
  * useful for pinning a crash to a function without perturbing codegen. */
-extern uint32_t g_cur_func;
+extern RECOMP_HOSTDATA uint32_t g_cur_func;
 
 #ifdef RECOMP_TRACE
 #define RECOMP_ENTER_SIZE 1024
-extern uint32_t g_enter_trace[RECOMP_ENTER_SIZE];
-extern uint32_t g_enter_idx;
+extern RECOMP_HOSTDATA uint32_t g_enter_trace[RECOMP_ENTER_SIZE];
+extern RECOMP_HOSTDATA uint32_t g_enter_idx;
 void recomp_trace_enter(uint32_t va);
 #define RECOMP_ENTER(va) do { g_cur_func = (va); RECOMP_FLAGS_IN(); recomp_trace_enter(va); } while (0)
 #else
@@ -1243,14 +1583,36 @@ typedef struct recomp_ehframe {
     jmp_buf  jb;
     uint32_t entry_esp;
     uint32_t resume;
+    uint32_t func;      /* the lifted function that owns the frame */
+    /* An MSVC EH frame's own (RECOMP_EH_FRAME): where its handlers put ebp,
+     * relative to entry_esp (entry_esp - off), and the addresses inside the
+     * body that a handler may continue at with that ebp (0-terminated).
+     * NULL for a plain setjmp landing pad. */
+    uint32_t off;
+    const uint32_t* resume_at;
 } recomp_ehframe_t;
 void recomp_eh_push(recomp_ehframe_t* f);
 void recomp_eh_pop(recomp_ehframe_t* f);
-#define RECOMP_EH_ENTER()                                                     \
+/* A guest longjmp (setjmp's other half): the frame whose body owns guest
+ * stack address esp, and the jump back into it at resume, with the guest
+ * registers already set. Never returns. */
+recomp_ehframe_t* recomp_eh_owner(uint32_t esp);
+void recomp_eh_resume(recomp_ehframe_t* f, uint32_t resume);
+#define RECOMP_EH_ENTER() RECOMP_EH_FRAME(4u, NULL)
+/* A body that installs an MSVC exception frame (__try or C++ try): `off` and
+ * `list` as in recomp_ehframe_t (tools/lift/eh32.py works them out). A guest
+ * handler that continues inside the body -- _except_handler3 calling an
+ * __except block, __CxxFrameHandler's jump to a catch's continuation -- is an
+ * indirect call or jump to an address that has no dispatch entry; the miss
+ * goes to recomp_eh_jump_hook, which longjmps here. */
+#define RECOMP_EH_FRAME(off_, list_)                                          \
     recomp_ehframe_t _ehf;                                                    \
     _ehf.entry_esp = g_esp;                                                   \
+    _ehf.func = g_cur_func;                                                   \
+    _ehf.off = (off_);                                                        \
+    _ehf.resume_at = (list_);                                                 \
     recomp_eh_push(&_ehf);                                                    \
-    if (setjmp(_ehf.jb)) { RECOMP_REGS_IN(); _flag_k = FK_NONE;               \
+    if (setjmp(_ehf.jb)) { RECOMP_REGS_IN(); _flag_k = FK_NONE; RECOMP_X87_CLEAR(); \
                            _itail_tgt = _ehf.resume; goto _ljump; }
 #define RECOMP_EH_LEAVE() recomp_eh_pop(&_ehf)
 /* A backward branch in lifted code: a loop. Every RECOMP_YIELD_EVERY of them,
@@ -1270,7 +1632,7 @@ RECOMP_WEAK uint32_t g_backedges;
 #define RECOMP_BACKEDGE() do { \
     if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { \
         g_backedges = 0; \
-        RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); \
+        RECOMP_REGS_OUT_ONLY(); recomp_yield_hook(); RECOMP_REGS_IN(); \
     } } while (0)
 
 /* Always-callable trace dump (no-op unless RECOMP_TRACE). */

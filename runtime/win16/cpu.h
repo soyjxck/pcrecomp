@@ -124,6 +124,7 @@ typedef struct CPU {
     uint32_t  heap_next;   /* bump allocator cursor (flat offset) */
     uint32_t  heap_end;    /* end of usable memory */
     uint16_t  next_sel;    /* next dynamic selector to hand out */
+    uint16_t  sel_step;    /* selector delta between a huge block's 64 KB tiles */
 
     /* Emulated BIOS timer tick (0040:006C), advanced on each read so the
      * game's timer wait/calibration loops make progress. */
@@ -134,7 +135,30 @@ typedef struct CPU {
 
     /* Halt flag */
     int halted;
+
+    /* Win16 identity mode: the offset the last near ret or retf popped. A near
+     * call site that pushed another one was returned past (a callee that pops
+     * its return address and returns to its caller's caller, GDI seg 5
+     * AC05/AC24): it returns too. */
+    uint16_t  ret_ip;
+
+    /* Win16 identity mode: the body a tail jump left for its trampoline. */
+    void    (*tail)(struct CPU *);
 } CPU;
+
+/* Identity mode: a jump into another lifted function (a tail jump, a jcc or a
+ * fall-through across a block) must not grow the C stack -- a 16-bit loop that
+ * spans blocks (KRNL386's scheduler, seg1 5F21 -> 73B4 -> 5F57) would overflow
+ * it. ne_lift emits each function as a public wrapper that runs a loop and a
+ * body (NAME__b); a tail jump leaves the next body in cpu->tail and returns.
+ * Every caller -- lifted calls, dispatch, the runtime -- calls the wrapper. */
+#define RECOMP_TAIL(f) { cpu->tail = f##__b; return; }
+static __inline void recomp_tramp(CPU *cpu, void (*f)(CPU *)) {
+    do { cpu->tail = 0; f(cpu); f = cpu->tail; } while (f);
+}
+void w16_retpast(CPU *c, uint16_t ip, const char *fn);   /* identity.c: W16_TRACE logs it */
+#define W16_RETPAST(c, ip) w16_retpast((c), (ip), __func__)
+void w16_retjump(CPU *c, uint16_t seg, uint16_t ip);    /* identity.c: run what a ret-jump returned into */
 
 /* Print the guest call stack. Defined in main.c. */
 void dump_guest_stack(CPU *cpu, int max);
@@ -156,6 +180,11 @@ void dump_guest_stack(CPU *cpu, int max);
 void recomp_enter(const char *fn);
 void recomp_trace_dump(const char *why);
 #define RECOMP_ENTER(name) recomp_enter(name)
+#elif defined(RECOMP_IRQ)
+/* A loop that the code map split into several functions has no back-edge to
+ * tick on, only tail calls -- a wait for a timer-driven counter then waits
+ * forever. Every lifted function's entry ticks too (RECOMP_TICK below). */
+#define RECOMP_ENTER(name) RECOMP_TICK(cpu)
 #else
 #define RECOMP_ENTER(name) ((void)0)
 #endif
@@ -184,8 +213,27 @@ extern unsigned g_ds_run;
  * at startup. Dynamically allocated selectors (TSXLIB memory alloc) get fresh
  * entries in sel_base. Unmapped selectors point at an isolated guard region.
  */
+/* Identity mode (RECOMP_W16_IDENTITY, a 32-bit host): cpu->mem is 0, so a
+ * flat address is the host address, and a selector's base comes from the
+ * host's descriptor table (native32's LDT on Windows 9x, the one kernel32
+ * writes and MapSL reads), not from cpu->sel_base. Lifted 16-bit code then
+ * shares memory with lifted 32-bit code, as Win9x's USER.EXE and user32 do. */
+#ifdef RECOMP_W16_IDENTITY
+uint32_t recomp_sel_base(uint32_t sel);
+uint32_t recomp_sel_access_base(uint32_t sel);   /* a not-present selector raises #NP first (vxd32.c) */
+/* Linear 0-FFFFh (IVT, BIOS data, what Win98 keeps at 1000h) cannot be
+ * mapped in a Win11 process: those addresses go to a host block instead
+ * (identity.c g_w16_low). */
+extern uint8_t g_w16_low[0x10000];
+static inline uint32_t w16_lin(uint32_t a) { return a < 0x10000u ? (uint32_t)(uintptr_t)(g_w16_low + a) : a; }
+#define W16_SEL_BASE(cpu, sel) ((void)(cpu), recomp_sel_access_base(sel))
+#define W16_LIN(a) w16_lin(a)
+#else
+#define W16_SEL_BASE(cpu, sel) ((cpu)->sel_base[sel])
+#define W16_LIN(a) (a)
+#endif
 static inline uint32_t seg_off(CPU *cpu, uint16_t seg, uint16_t off) {
-    return cpu->sel_base[seg] + off;
+    return W16_LIN(W16_SEL_BASE(cpu, seg) + off);
 }
 
 /* LAR/LSL: protected-mode selector queries the engine uses to validate a far
@@ -196,18 +244,63 @@ static inline uint32_t seg_off(CPU *cpu, uint16_t seg, uint16_t off) {
  * Returns 1 (valid) and fills *out, else 0. cpu_lar reports data-segment access
  * rights (0x9300: present, DPL0, data, writable -- executable bit 0x800 clear);
  * cpu_lsl reports a full 64K segment limit. */
-static inline int cpu_lar(CPU *cpu, uint16_t sel, uint16_t *out) {
+#ifdef RECOMP_W16_IDENTITY
+void w16_raise(CPU *cpu, int n, uint16_t cs, uint16_t ip);   /* identity.c: exception n at cs:ip */
+int recomp_lar32(uint16_t sel, uint32_t* rights);
+int recomp_lsl32(uint16_t sel, uint32_t* limit);
+/* *out is the 32-bit result (lar: rights bits 8-23; lsl: the byte limit);
+ * a 16-bit destination keeps its low word, as on the CPU. */
+static inline int cpu_lar32(CPU *cpu, uint16_t sel, uint32_t *out) {
+    (void)cpu;
+    return recomp_lar32(sel, out);
+}
+static inline int cpu_lsl32(CPU *cpu, uint16_t sel, uint32_t *out) {
+    (void)cpu;
+    return recomp_lsl32(sel, out);
+}
+#else
+static inline int cpu_lar32(CPU *cpu, uint16_t sel, uint32_t *out) {
     if (sel == 0 || cpu->sel_base[sel] == RECOMP_GUARD_BASE) return 0;
     *out = 0x9300;
     return 1;
 }
-static inline int cpu_lsl(CPU *cpu, uint16_t sel, uint16_t *out) {
+static inline int cpu_lsl32(CPU *cpu, uint16_t sel, uint32_t *out) {
     if (sel == 0 || cpu->sel_base[sel] == RECOMP_GUARD_BASE) return 0;
     *out = 0xFFFF;
     return 1;
 }
+#endif
+
+/* Older lifts pass a uint16_t destination, newer ones uint32_t: write only its width. */
+static inline int cpu_lar_n(CPU *cpu, uint16_t sel, void *out, size_t w) {
+    uint32_t v = 0; int r = cpu_lar32(cpu, sel, &v);
+    if (r) { if (w == 2) *(uint16_t *)out = (uint16_t)v; else *(uint32_t *)out = v; }
+    return r;
+}
+#define cpu_lar(c, s, o) cpu_lar_n((c), (s), (o), sizeof *(o))
+static inline int cpu_lsl_n(CPU *cpu, uint16_t sel, void *out, size_t w) {
+    uint32_t v = 0; int r = cpu_lsl32(cpu, sel, &v);
+    if (r) { if (w == 2) *(uint16_t *)out = (uint16_t)v; else *(uint32_t *)out = v; }
+    return r;
+}
+#define cpu_lsl(c, s, o) cpu_lsl_n((c), (s), (o), sizeof *(o))
+
+/* Not all of the address space is plain memory. A planar VGA in an unchained
+ * mode turns one byte address into four pixels, one per plane, so a write there
+ * cannot be a store and a read cannot be a load. Defining RECOMP_MEM_HOOK routes
+ * every access through a pair the project supplies, with the flat address;
+ * returning 0 means `not mine, plain memory'. The same contract as
+ * runtime/recomp16/cpu.h. Word and dword accesses become byte accesses. */
+#ifdef RECOMP_MEM_HOOK
+int recomp_mem_write8(CPU *cpu, uint32_t addr, uint8_t val);   /* 1 = handled */
+int recomp_mem_read8(CPU *cpu, uint32_t addr, uint8_t *out);   /* 1 = handled */
+#endif
 
 static inline uint8_t mem_read8(CPU *cpu, uint16_t seg, uint16_t off) {
+#ifdef RECOMP_MEM_HOOK
+    uint8_t v;
+    if (recomp_mem_read8(cpu, seg_off(cpu, seg, off), &v)) return v;
+#endif
     return cpu->mem[seg_off(cpu, seg, off)];
 }
 
@@ -240,6 +333,9 @@ void recomp_sel_write(uint16_t seg, uint16_t off, uint16_t val);
 static inline void mem_write8(CPU *cpu, uint16_t seg, uint16_t off, uint8_t val) {
     RECOMP_WATCH_CHECK(seg, off, val);
     RECOMP_SELW(seg, off, val);
+#ifdef RECOMP_MEM_HOOK
+    if (recomp_mem_write8(cpu, seg_off(cpu, seg, off), val)) return;
+#endif
     cpu->mem[seg_off(cpu, seg, off)] = val;
 }
 
@@ -250,8 +346,13 @@ static inline uint16_t mem_read16(CPU *cpu, uint16_t seg, uint16_t off) {
         if (off == 0x6C) return (uint16_t)(cpu->bios_ticks++);
         if (off == 0x6E) return (uint16_t)(cpu->bios_ticks >> 16);
     }
+#ifdef RECOMP_MEM_HOOK
+    return (uint16_t)mem_read8(cpu, seg, off) |
+           ((uint16_t)mem_read8(cpu, seg, (uint16_t)(off + 1)) << 8);
+#else
     uint32_t addr = seg_off(cpu, seg, off);
     return (uint16_t)cpu->mem[addr] | ((uint16_t)cpu->mem[addr + 1] << 8);
+#endif
 }
 
 static inline void mem_write16(CPU *cpu, uint16_t seg, uint16_t off, uint16_t val) {
@@ -277,8 +378,14 @@ static inline void mem_write16(CPU *cpu, uint16_t seg, uint16_t off, uint16_t va
         fprintf(stderr, "\n");
     }
 #endif
+#ifdef RECOMP_MEM_HOOK
+    (void)addr;
+    mem_write8(cpu, seg, off, (uint8_t)(val & 0xFF));
+    mem_write8(cpu, seg, (uint16_t)(off + 1), (uint8_t)(val >> 8));
+#else
     cpu->mem[addr] = (uint8_t)(val & 0xFF);
     cpu->mem[addr + 1] = (uint8_t)(val >> 8);
+#endif
 }
 
 static inline uint32_t mem_read32(CPU *cpu, uint16_t seg, uint16_t off) {
@@ -291,14 +398,61 @@ static inline void mem_write32(CPU *cpu, uint16_t seg, uint16_t off, uint32_t va
     mem_write16(cpu, seg, off + 2, (uint16_t)(val >> 16));
 }
 
+/* 32-bit offsets (ADDR32 in the lifted code: `es:[edi]` in a 386 routine). A
+ * selector this host hands out for a big block is followed by its tiles in
+ * flat memory, so base + a 32-bit offset reaches all of it, as a selector with
+ * a big limit does under 386 Enhanced mode. */
+#define ADDR32(x) ((uint32_t)(x))
+static inline uint8_t mem_read8_32(CPU *cpu, uint16_t seg, uint32_t off) {
+    uint32_t a = W16_LIN(W16_SEL_BASE(cpu, seg) + off);
+#ifdef RECOMP_MEM_HOOK
+    uint8_t v;
+    if (recomp_mem_read8(cpu, a, &v)) return v;
+#endif
+    return cpu->mem[a];
+}
+static inline void mem_write8_32(CPU *cpu, uint16_t seg, uint32_t off, uint8_t v) {
+    uint32_t a = W16_LIN(W16_SEL_BASE(cpu, seg) + off);
+#ifdef RECOMP_MEM_HOOK
+    if (recomp_mem_write8(cpu, a, v)) return;
+#endif
+    cpu->mem[a] = v;
+}
+static inline uint16_t mem_read16_32(CPU *cpu, uint16_t seg, uint32_t off) {
+    return (uint16_t)(mem_read8_32(cpu, seg, off) | (mem_read8_32(cpu, seg, off + 1) << 8));
+}
+static inline void mem_write16_32(CPU *cpu, uint16_t seg, uint32_t off, uint16_t v) {
+    mem_write8_32(cpu, seg, off, (uint8_t)v);
+    mem_write8_32(cpu, seg, off + 1, (uint8_t)(v >> 8));
+}
+static inline uint32_t mem_read32_32(CPU *cpu, uint16_t seg, uint32_t off) {
+    return mem_read16_32(cpu, seg, off) | ((uint32_t)mem_read16_32(cpu, seg, off + 2) << 16);
+}
+static inline void mem_write32_32(CPU *cpu, uint16_t seg, uint32_t off, uint32_t v) {
+    mem_write16_32(cpu, seg, off, (uint16_t)v);
+    mem_write16_32(cpu, seg, off + 2, (uint16_t)(v >> 16));
+}
+
 /* ── Stack operations ──────────────────────────────────────── */
 
+/* A big (B-bit) stack: KRNL386 switches to a flat 32-bit stack to call
+ * kernel32 (seg001_6500); push/pop then move esp. Checked only when esp's
+ * high half is set, so a 16-bit stack pays one compare. */
+#ifdef RECOMP_W16_IDENTITY
+int w16_ss_big(uint16_t ss);
+#define W16_BIGSTACK(cpu) (((cpu)->esp >> 16) && w16_ss_big((cpu)->ss))
+#else
+#define W16_BIGSTACK(cpu) 0
+#endif
+
 static inline void push16(CPU *cpu, uint16_t val) {
+    if (W16_BIGSTACK(cpu)) { cpu->esp -= 2; mem_write16_32(cpu, cpu->ss, cpu->esp, val); return; }
     cpu->sp -= 2;
     mem_write16(cpu, cpu->ss, cpu->sp, val);
 }
 
 static inline uint16_t pop16(CPU *cpu) {
+    if (W16_BIGSTACK(cpu)) { uint16_t v = mem_read16_32(cpu, cpu->ss, cpu->esp); cpu->esp += 2; return v; }
     uint16_t val = mem_read16(cpu, cpu->ss, cpu->sp);
     cpu->sp += 2;
     return val;
@@ -306,11 +460,13 @@ static inline uint16_t pop16(CPU *cpu) {
 
 /* 32-bit stack ops (operand-size 0x66 prefix). SP is still 16-bit. */
 static inline void push32(CPU *cpu, uint32_t val) {
+    if (W16_BIGSTACK(cpu)) { cpu->esp -= 4; mem_write32_32(cpu, cpu->ss, cpu->esp, val); return; }
     cpu->sp -= 4;
     mem_write32(cpu, cpu->ss, cpu->sp, val);
 }
 
 static inline uint32_t pop32(CPU *cpu) {
+    if (W16_BIGSTACK(cpu)) { uint32_t v = mem_read32_32(cpu, cpu->ss, cpu->esp); cpu->esp += 4; return v; }
     uint32_t val = mem_read32(cpu, cpu->ss, cpu->sp);
     cpu->sp += 4;
     return val;
@@ -675,6 +831,30 @@ static inline int cpu_alloc_mem(CPU *cpu, uint32_t size) {
     return 1;
 }
 
+/* Map the 64 KB tiles of a huge block at sel, the way Win16 hands back a huge
+ * block: guest code walking past 0xFFFF adds __AHINCR to the selector. Without
+ * the tiles a 1024x640 WinG surface (655,360 bytes) was reachable only for its
+ * first 65,536 -- exactly 64 scanlines -- so everything the engine drew below
+ * that wrapped back over the top of the same surface.
+ *
+ * Tile k is sel + k*sel_step. The default model packs them (1) and the lifter
+ * patches __AHINCR to match; Windows spaced them 8 apart, and a game whose own
+ * code steps huge pointers by a literal 8 (Bermuda Syndrome's blitter shifts
+ * by 3) needs sel_step 8. Selectors between tiles alias the tile below them,
+ * so nothing else is handed them. */
+static inline void cpu_tile_selectors(CPU *cpu, uint16_t sel, uint32_t base, uint32_t bytes) {
+    uint32_t step = cpu->sel_step ? cpu->sel_step : 1;
+    uint32_t next = sel + 1u;
+    for (uint32_t off = 0x10000u; off < bytes; off += 0x10000u) {
+        uint32_t tile = sel + (off >> 16) * step;
+        if (tile + step > 0x10000u) break;
+        for (uint32_t t = next; t < tile; t++) cpu->sel_base[t] = base + off - 0x10000u;
+        cpu->sel_base[tile] = base + off;
+        next = tile + 1;
+    }
+    cpu->next_sel = next > 0xFFFFu ? 0 : (uint16_t)next;
+}
+
 /* Allocate `bytes` from the flat heap and bind a fresh selector to it.
  * Returns the selector (0 on out-of-memory). The region is already zeroed. */
 static inline uint16_t cpu_alloc_selector(CPU *cpu, uint32_t bytes) {
@@ -685,17 +865,7 @@ static inline uint16_t cpu_alloc_selector(CPU *cpu, uint32_t bytes) {
     cpu->heap_next = base + bytes;
     uint16_t sel = cpu->next_sel++;
     cpu->sel_base[sel] = base;
-    /* Blocks larger than a segment need TILED selectors, the way Win16 hands
-     * back a huge block: sel addresses the first 64 KB, sel+1 the next, and so
-     * on, and guest code walking past 0xFFFF increments the selector. Without
-     * the tiles a 1024x640 WinG surface (655,360 bytes) was reachable only for
-     * its first 65,536 -- exactly 64 scanlines -- so everything the engine drew
-     * below that wrapped back over the top of the same surface. */
-    for (uint32_t off = 0x10000u; off < bytes; off += 0x10000u) {
-        if (cpu->next_sel == 0) break;
-        uint16_t tile = cpu->next_sel++;
-        cpu->sel_base[tile] = base + off;
-    }
+    cpu_tile_selectors(cpu, sel, base, bytes);
     return sel;
 }
 
@@ -706,8 +876,18 @@ static inline void cpu_free(CPU *cpu) {
     cpu->sel_base = NULL;
 }
 
-/* ── Port I/O stubs ────────────────────────────────────────── */
+/* ── Port I/O ──────────────────────────────────────────────── */
 
+/* A Windows program does no port I/O, so these are no-ops. A DOS-extended NE
+ * program (Borland's RTM: Jazz Jackrabbit) programs the VGA, the PIT and the
+ * keyboard controller directly: defining RECOMP_PORT_IO makes all four
+ * functions extern, for the project to supply. */
+#ifdef RECOMP_PORT_IO
+uint8_t  port_in8(CPU *cpu, uint16_t port);
+void     port_out8(CPU *cpu, uint16_t port, uint8_t val);
+uint16_t port_in16(CPU *cpu, uint16_t port);
+void     port_out16(CPU *cpu, uint16_t port, uint16_t val);
+#else
 static inline uint8_t port_in8(CPU *cpu, uint16_t port) {
     (void)cpu; (void)port;
     return 0;
@@ -716,6 +896,7 @@ static inline uint8_t port_in8(CPU *cpu, uint16_t port) {
 static inline void port_out8(CPU *cpu, uint16_t port, uint8_t val) {
     (void)cpu; (void)port; (void)val;
 }
+#endif
 
 
 /* ---- Ported from runtime/recomp16/cpu.h ----
@@ -852,6 +1033,7 @@ void recomp_tick(CPU *cpu);
 
 /* 16-bit port I/O, same stub contract as the 8-bit pair above. `outsw`/`insw`
  * in the lifted stream need these; VBRUN300 has 35 such sites. */
+#ifndef RECOMP_PORT_IO
 static inline uint16_t port_in16(CPU *cpu, uint16_t port) {
     (void)cpu; (void)port;
     return 0;
@@ -860,5 +1042,6 @@ static inline uint16_t port_in16(CPU *cpu, uint16_t port) {
 static inline void port_out16(CPU *cpu, uint16_t port, uint16_t val) {
     (void)cpu; (void)port; (void)val;
 }
+#endif
 
 #endif /* RECOMP_WIN16_CPU_H */

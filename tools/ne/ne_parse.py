@@ -37,6 +37,7 @@ class Relocation:
     module_idx: int = 0     # Module reference index (1-based)
     ordinal: int = 0        # Ordinal or name table offset
     additive: bool = False  # If True, add to existing value; if False, replace
+    name: str = ''          # Import by name: the imported name (ordinal holds its table offset)
 
     SRC_NAMES = {0: 'LOBYTE', 2: 'SELECTOR', 3: 'FAR_PTR', 5: 'OFFSET16', 11: 'PTR48', 13: 'OFFSET32'}
     FLAG_NAMES = {0: 'INTERNAL', 1: 'IMPORT_ORD', 2: 'IMPORT_NAME', 3: 'OSFIXUP'}
@@ -76,6 +77,11 @@ class Segment:
     @property
     def has_relocs(self) -> bool:
         return bool(self.flags & 0x0100)
+
+    @property
+    def use32(self) -> bool:
+        """A 32-bit code segment (NS32BIT): Win9x GDI's DIB-engine segments."""
+        return bool(self.flags & 0x2000) and self.is_code
 
     @property
     def is_discardable(self) -> bool:
@@ -147,6 +153,55 @@ class NEHeader:
     @property
     def total_relocs(self):
         return sum(len(s.relocations) for s in self.segments)
+
+    # Where this module's segment 1 sits in a multi-module numbering. 0 for a
+    # module lifted on its own; see renumber().
+    seg_base: int = 0
+
+    @property
+    def module_name(self):
+        """The module's own name: ordinal 0 of the resident name table."""
+        return self.resident_names[0][0] if self.resident_names else ''
+
+    def seg(self, index):
+        """Segment by (possibly renumbered) index, or None. Use this, never
+        `segments[index - 1]`: after renumber() the two disagree."""
+        i = index - self.seg_base
+        return self.segments[i - 1] if 1 <= i <= len(self.segments) else None
+
+    def renumber(self, base):
+        """Shift this module's segment numbers up by `base`.
+
+        Lifting several modules into one image (a host EXE plus the DLLs it
+        imports) needs one numbering: segment n of the second module becomes
+        base + n, so `segNNN_XXXX` names and SEG_n selectors cannot collide.
+        Everything that names one of this module's own segments moves together:
+        the segment indices, internal relocation targets, the entry table and
+        the header's CS/SS/DGROUP. Import relocations name another module and
+        are left alone; the lifter resolves those by ordinal.
+
+        A code map exported for this module stays keyed by its own NE numbers;
+        ne_decode.load_ida_data subtracts seg_base when it looks one up."""
+        if base == self.seg_base:
+            return self
+        d = base - self.seg_base
+        for s in self.segments:
+            s.index += d
+            for r in s.relocations:
+                if (r.flags & 3) == 0 and r.target_seg not in (0, 0xFF):
+                    r.target_seg += d
+        for e in self.entries:
+            if 1 <= e.segment < 0xFE:      # 0xFE: constant entry, no segment
+                e.segment += d
+        for attr in ('cs', 'ss', 'auto_data_seg'):
+            if getattr(self, attr):
+                setattr(self, attr, getattr(self, attr) + d)
+        self.seg_base = base
+        for cache in ('_internal_code_targets', '_entry_table_targets',
+                      '_offset_code_targets'):
+            if hasattr(self, cache):
+                delattr(self, cache)
+        return self
 
 
 def parse_ne(filepath: str) -> NEHeader:
@@ -264,12 +319,30 @@ def parse_ne(filepath: str) -> NEHeader:
                     elif target_type == 2:  # Import by name
                         rel.module_idx = struct.unpack_from('<H', r_data, 4)[0]
                         rel.ordinal = struct.unpack_from('<H', r_data, 6)[0]  # Name table offset
+                        at = ne.ne_offset + import_table_off + rel.ordinal
+                        if at < len(data):
+                            rel.name = data[at + 1:at + 1 + data[at]].decode('latin-1')
                     elif target_type == 3:  # OSFIXUP
                         rel.target_seg = struct.unpack_from('<H', r_data, 4)[0]
                         rel.target_off = struct.unpack_from('<H', r_data, 6)[0]
 
                     seg.relocations.append(rel)
                     reloc_off += 8
+
+        # A fixup may run past the file's bytes into the zero-filled tail the
+        # loader allocates (GDI seg 43 ends in `jmp far KERNEL.630` whose
+        # selector word is beyond file_size 2433h, alloc 2435h). Pad the data
+        # with that tail so the instruction decodes and the fixup lands.
+        if seg.data and seg.relocations:
+            sizes = {0: 1, 2: 2, 3: 4, 5: 2, 11: 6, 13: 4}
+            need = max(r.offset + sizes.get(r.src_type, 2) for r in seg.relocations)
+            alloc = seg.alloc_size or 0x10000
+            if len(seg.data) < need <= alloc:
+                seg.data = seg.data + bytes(need - len(seg.data))
+        # So may an instruction: GDI seg 11 ends in `ret 2` whose last 00 is
+        # past file_size 2EEEh (alloc 2EEFh). A code segment gets its tail.
+        if seg.data and seg.is_code and seg.alloc_size and len(seg.data) < seg.alloc_size:
+            seg.data = seg.data + bytes(seg.alloc_size - len(seg.data))
 
         ne.segments.append(seg)
 
@@ -345,6 +418,16 @@ def parse_ne(filepath: str) -> NEHeader:
                 ne.entries.append(entry)
                 ordinal += 1
                 pos += 3
+
+    # A moveable internal reference (segment FFh) names an entry ordinal:
+    # resolve it to that entry's segment:offset, which is what the loader
+    # patches in (Win98 SHELL.DLL has 47).
+    by_ord = {e.ordinal: e for e in ne.entries}
+    for s in ne.segments:
+        for r in s.relocations:
+            e = by_ord.get(getattr(r, 'ordinal', 0)) if (r.flags & 3) == 0 and r.target_seg == 0xFF else None
+            if e and 1 <= e.segment < 0xFE:
+                r.target_seg, r.target_off = e.segment, e.offset
 
     # Map names to entries
     all_names = ne.resident_names + ne.nonresident_names

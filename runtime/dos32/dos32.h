@@ -15,11 +15,17 @@
  * docs: pcrecomp docs/DOS32.md
  */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Code a program loads from a file at run time (a driver), lifted ahead of
+ * time with its offset 0 at vbase. size/bytes are the file's. */
+#define DOS32_MAX_MODULES 16
+typedef struct { uint32_t vbase, size; const uint8_t* bytes; } dos32_module;
 
 typedef struct {
     const char* root;      /* host folder that is drive C: */
@@ -32,11 +38,29 @@ typedef struct {
     const uint8_t* image;  /* the relocated LE image (tools/le/le_parse.py) */
     uint32_t image_base, image_size, entry, stack;
     int log;               /* 1: log every int and unknown port to stderr */
+    /* optional: the program's dispatch table (sorted by address), for a host
+     * that links more than one lifted program; NULL = recomp_dispatch_table */
+    const void* dispatch;  /* const recomp_dispatch_entry_t* */
+    uint32_t dispatch_count;
+    const dos32_module* modules;   /* optional, see dos32_module */
+    int module_count;
 } dos32_config;
 
 /* Map guest memory, load the image, and run the program to its exit on the
- * calling thread. Returns the program's exit code. */
+ * calling thread. Returns the program's exit code. A host may call it again
+ * afterwards, with the same program or another (DOS ran one, then the next):
+ * each run starts on a fresh machine, with the guest clock running on. */
 int dos32_run(const dos32_config* cfg);
+
+/* One VESA mode of the host's own size, as mode 0x17F (8-bit, banked or
+ * linear, like the standard ones): for a host that has a program draw at a
+ * size of its choosing. Up to 4 MB of pixels; 0x0 takes it away again. */
+void dos32_vesa_custom(int w, int h);
+
+/* The host file a DOS path names, as the program's own opens find it (the
+ * drive letter dropped, relative to the current directory, under root). For
+ * host code that reads a program's files: a sound driver's data. */
+void dos32_host_path(const char* dos, char* out, size_t n);
 
 /* Guest memory, for the platform layer (game-specific readers, mods). */
 uint8_t* dos32_mem(uint32_t va);
@@ -60,6 +84,9 @@ void dos32_mouse_move(double dx, double dy, int buttons);
  * retrace; the platform layer may set it to throttle or to speed up. */
 extern double dos32_speed;        /* 1.0 = the PIT runs at its real rate */
 extern volatile int dos32_quit;   /* set to ask the program to stop */
+/* Seconds each keyboard poll (int 21h AH=0Bh) takes; 0 (default) = none.
+ * Paces a program whose loop runs as fast as the CPU between polls. */
+extern double dos32_kbhit_idle;
 
 /* Wait `seconds` of real time on the guest thread, still delivering timer,
  * keyboard and mouse interrupts: how a host paces a program that ran flat
@@ -86,6 +113,42 @@ void dos32_advance(double seconds);
  * changed). */
 int dos32_state_save(const char* path, uint32_t where);
 int dos32_state_load(const char* path, uint32_t where);
+
+/* CD audio for MSCDEX's play requests. The host gives the disc's tracks as
+ * sector counts (track 1 first, the data track; the rest audio, 2352 bytes a
+ * sector), and plays what the program asks for: from `offset` sectors into
+ * `track` (1-based), `count` sectors; track 0 stops. Called on the guest
+ * thread. NULL plays nothing (the program still sees the disc playing). */
+void dos32_cd_tracks(int n, const uint32_t* sectors);
+extern void (*dos32_cd_play)(int track, uint32_t offset, uint32_t count);
+
+/* Called on the guest thread where interrupts are delivered (interrupts on,
+ * none in progress), as often as the timer's: for host work that calls back
+ * into the program, as a sound driver's interrupt would. May be NULL. */
+extern void (*dos32_on_poll)(void);
+
+/* A device's interrupt request, IRQ n (0-15), from host code on the guest
+ * thread (dos32_on_poll): the program's handler runs now. 1 if it ran; 0 if
+ * it can't yet (interrupts off, the line masked at the PIC, one in progress);
+ * -1 if the program has no handler for it. */
+int dos32_irq(int n);
+
+/* Ports an emulated device takes (sb.c): called for every port dos32 does not
+ * answer itself; 1 if the port was the device's. May be NULL. */
+extern int (*dos32_port_in)(uint32_t port, uint8_t* v);
+extern int (*dos32_port_out)(uint32_t port, uint8_t v);
+
+/* A cdecl call into the program, from host code on the guest thread (an
+ * override, or dos32_on_poll): `n` dword arguments; returns its eax. The
+ * registers are as they were after. */
+uint32_t dos32_call(uint32_t va, int n, const uint32_t* args);
+
+/* int 21h 4Bh: the program runs another (a DOS path and its command tail,
+ * e.g. "C:\COMMAND.COM", "/c intro"). The host runs it and returns its exit
+ * code, or -1 for "not found". NULL: every exec fails. */
+extern int (*dos32_on_exec)(const char* path, const char* tail);
+
+void dos32_vga_dump(void);   /* debug: the VGA state on stdout */
 
 /* Called on the guest thread at every retrace the program waits for:
  * frame capture for --record, scripted input. May be NULL. */

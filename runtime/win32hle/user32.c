@@ -136,7 +136,8 @@ typedef struct {
     uint32_t extra[32];
     char text[512];
     int inval, ix0, iy0, ix1, iy1;       /* the update region, as a rectangle (client coordinates) */
-    int seq;                             /* creation order: the z-order among siblings, first on top */
+    int seq;                             /* creation order: the tab order, and who wins a click among equals */
+    int z;                               /* the z-order among siblings, lowest on top: creation order until moved */
     /* the built-in controls' state */
     int state, check, pos, rmin, rmax, cursel, top, item_h, sel0, sel1, limit, dropped, tracking;
     int sel_h, drop_h;                   /* a combo box: its selection field, and its height dropped */
@@ -147,6 +148,7 @@ static win_t g_win[MAX_WIN];
 static int g_seq;
 
 static uint32_t g_focus, g_capture, g_active;
+static void set_focus(uint32_t h);
 static int g_screen_w = 640, g_screen_h = 480;
 static int g_cursor_x, g_cursor_y, g_cursor_shown = 0;
 static uint8_t g_keys[256];                      /* bit 7: down, bit 0: toggled */
@@ -227,16 +229,23 @@ uint32_t hle_send(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
 }
 
 /* ---- the queue ---- */
-typedef struct { uint32_t hwnd, message, wParam, lParam, time; int x, y; } msg_t;
+typedef struct { uint32_t hwnd, message, wParam, lParam, time; int x, y; uint32_t thread; } msg_t;   /* thread: whose queue (0: anyone's) */
 #define QN 1024
 static msg_t g_q[QN];
 static int g_qn;
 static int g_quit; static uint32_t g_quit_code;
 
-static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
+/* A message is in the queue of its window's thread, as on Windows: a second
+ * thread pumping its own messages (sound.dll's, with PeekMessage(NULL)) must
+ * not take the game window's. */
+static void q_push_to(uint32_t h, uint32_t m, uint32_t w, uint32_t l, uint32_t thread) {
     if (g_qn == QN) { memmove(g_q, g_q + 1, sizeof g_q[0] * (QN - 1)); g_qn--; }
-    msg_t x = { h, m, w, l, hle_ticks_ms(), g_cursor_x, g_cursor_y };
+    msg_t x = { h, m, w, l, hle_ticks_ms(), g_cursor_x, g_cursor_y, thread };
     g_q[g_qn++] = x;
+}
+static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
+    win_t *x = W(h == 0xFFFFu ? hle_first_hwnd() : h);   /* HWND_BROADCAST: the top-level windows, the game's */
+    q_push_to(h, m, w, l, x ? x->thread : 0);
 }
 void hle_post_message(uint32_t hwnd, uint32_t message, uint32_t wParam, uint32_t lParam) {
     if (message == WM_QUIT) { g_quit = 1, g_quit_code = wParam; return; }
@@ -287,7 +296,12 @@ static void invalidate(win_t *x, int all_children) {
         for (int i = 0; i < MAX_WIN; i++) if (g_win[i].used && g_win[i].parent == x->hwnd) invalidate(&g_win[i], 1);
 }
 
-/* ---- creation ---- */
+/* ---- creation ----
+ * A class name is a string or an atom (below 64 KB). Host code passes an atom
+ * as a small pointer, which no host string can be; a guest argument is
+ * tested as a VA first (STR_OR_ATOM), since its host pointer never is small. */
+static const char *str_or_atom(uint32_t va) { return va < 0x10000u ? (const char *)(uintptr_t)va : (const char *)hle_ptr(va); }
+#define STR_OR_ATOM(i) str_or_atom(A32(i))
 static int find_class(const char *name) {
     if (!name) return -1;
     if ((uintptr_t)name < 0x10000u) {                    /* an atom: one of ours, or a built-in's */
@@ -315,8 +329,42 @@ static void item_free(win_t *x) {
     x->items = NULL, x->nitems = x->citems = 0;
 }
 
+/* ---- hooks ----
+ * MFC installs a WH_CBT hook and subclasses each window as it is created
+ * (HCBT_CREATEWND, before WM_NCCREATE); that is how CWnd attaches to an HWND.
+ * One hook per type; CallNextHookEx has nothing to chain to in this model. */
+#define HOOK_BASE 0x484B0000u                            /* 'HK' */
+static uint32_t g_hook[16];                              /* indexed by idHook + 1 (WH_MSGFILTER is -1) */
+static void u_SetWindowsHookExA(void) {                  /* (idHook, lpfn, hMod, dwThreadId) */
+    int id = (int)A32(0);
+    if (id >= -1 && id < 15) { g_hook[id + 1] = A32(1); RET(HOOK_BASE + (uint32_t)(id + 1), 4); }
+    RET(0, 4);
+}
+static void u_UnhookWindowsHookEx(void) {
+    uint32_t h = A32(0), i = h - HOOK_BASE;
+    if (h >= HOOK_BASE && i < 16) g_hook[i] = 0;
+    RET(1, 1);
+}
+static void u_CallNextHookEx(void) { RET(0, 4); }        /* no next hook: default processing */
+/* Fire WH_CBT; nonzero return prevents the action. */
+static uint32_t cbt_hook(uint32_t code, uint32_t wParam, uint32_t lParam) {
+    uint32_t fn = g_hook[5 + 1];                         /* WH_CBT = 5 */
+    if (!fn) return 0;
+    uint32_t a[3] = { code, wParam, lParam };
+    return hle_call_guest(fn, 3, a);
+}
+
+static uint32_t create_window(uint32_t exstyle, const char *cls, const char *title, uint32_t style, int px, int py, int pw, int ph,
+                              uint32_t parent, uint32_t menu, uint32_t hinst, uint32_t param);
 uint32_t hle_create_window(uint32_t exstyle, const char *cls, const char *title, uint32_t style, int px, int py, int pw, int ph,
                            uint32_t parent, uint32_t menu, uint32_t hinst, uint32_t param) {
+    uint32_t mark = hle_scratch_mark();                  /* the CREATESTRUCT and its strings, for the length of creation */
+    uint32_t h = create_window(exstyle, cls, title, style, px, py, pw, ph, parent, menu, hinst, param);
+    hle_scratch_release(mark);
+    return h;
+}
+static uint32_t create_window(uint32_t exstyle, const char *cls, const char *title, uint32_t style, int px, int py, int pw, int ph,
+                              uint32_t parent, uint32_t menu, uint32_t hinst, uint32_t param) {
     int c = find_class(cls);
     if (c < 0) {
         fprintf(stderr, "[user32] CreateWindowEx: no class %s\n", (uintptr_t)cls < 0x10000u ? "(atom)" : cls);
@@ -329,7 +377,7 @@ uint32_t hle_create_window(uint32_t exstyle, const char *cls, const char *title,
     win_t *x = &g_win[i];
     memset(x, 0, sizeof *x);
     x->used = 1, x->hwnd = HWND_OF(i), x->cls = c, x->kind = g_cls[c].kind, x->proc = g_cls[c].proc;
-    x->style = style, x->exstyle = exstyle, x->hinst = hinst, x->seq = ++g_seq, x->thread = hle_thread_id();
+    x->style = style, x->exstyle = exstyle, x->hinst = hinst, x->seq = x->z = ++g_seq, x->thread = hle_thread_id();
     if (style & WS_CHILD) x->parent = parent, x->id = menu;
     else x->owner = parent, x->menu = menu;
     if ((int)px == (int)0x80000000) px = 0, py = 0;      /* CW_USEDEFAULT */
@@ -337,19 +385,15 @@ uint32_t hle_create_window(uint32_t exstyle, const char *cls, const char *title,
     x->x = px, x->y = py, x->w = pw, x->h = ph;
     x->cursel = -1, x->item_h = 13, x->rmax = 100, x->limit = 0x7FFFFFFE;
     if (title && (uintptr_t)title >= 0x10000u) snprintf(x->text, sizeof x->text, "%s", title);
-    /* the CREATESTRUCTA, in guest memory, its name and class strings copied behind it */
-    size_t tl = title && (uintptr_t)title >= 0x10000u ? strlen(title) + 1 : 0, cl = (uintptr_t)cls >= 0x10000u ? strlen(cls) + 1 : 0;
-    uint32_t csv = hle_guest_alloc(48 + (uint32_t)tl + (uint32_t)cl);
-    uint32_t tv = tl ? csv + 48 : (uint32_t)(uintptr_t)title, cv = cl ? csv + 48 + (uint32_t)tl : (uint32_t)(uintptr_t)cls;
-    if (tl) memcpy(G2H(tv), title, tl);
-    if (cl) memcpy(G2H(cv), cls, cl);
-    uint32_t cs[12] = { param, hinst, menu, parent, (uint32_t)ph, (uint32_t)pw, (uint32_t)py, (uint32_t)px, style, tv, cv, exstyle };
-    memcpy(G2H(csv), cs, sizeof cs);
+    uint32_t cs_[12] = { param, hinst, menu, parent, (uint32_t)ph, (uint32_t)pw, (uint32_t)py, (uint32_t)px, style,
+                         title ? hle_guest_str_or_atom(title) : 0, hle_guest_str_or_atom(cls), exstyle };
+    uint32_t cs = hle_scratch_copy(cs_, sizeof cs_);
     uint32_t h = x->hwnd;
-    hle_send(h, WM_NCCREATE, 0, csv);
-    int32_t created = (int32_t)hle_send(h, WM_CREATE, 0, csv);
-    hle_guest_free(csv);
-    if (created == -1) {
+    uint32_t cbtcw_[2] = { cs, 0 };                      /* CBT_CREATEWND { lpcs, hwndInsertAfter } */
+    if (cbt_hook(3 /*HCBT_CREATEWND*/, h, hle_scratch_copy(cbtcw_, sizeof cbtcw_))) { x->used = 0; return 0; }
+    if (!(x = W(h))) return 0;                            /* the hook may subclass via SetWindowLong(GWL_WNDPROC) */
+    hle_send(h, WM_NCCREATE, 0, cs);
+    if ((int32_t)hle_send(h, WM_CREATE, 0, cs) == -1) {
         x = W(h);
         if (x) item_free(x), x->used = 0;
         return 0;
@@ -363,9 +407,13 @@ uint32_t hle_create_window(uint32_t exstyle, const char *cls, const char *title,
         if (p) hle_send(p->hwnd, 0x0210u, WM_CREATE | (x->id << 16), h);   /* WM_PARENTNOTIFY */
     }
     if (style & WS_VISIBLE) { invalidate(x, 0); hle_send(h, WM_SHOWWINDOW, 1, 0); }
-    if (!x->parent && !g_active && (style & WS_VISIBLE)) g_active = h;
-    if (!x->parent)                                      /* a top-level window: a boot milestone (tools/conformance.py) */
-        fprintf(stderr, "[user32] CreateWindowExA(\"%s\", \"%s\") -> 0x%08X\n", g_cls[c].name, x->text, h);
+    /* The first visible top-level window is the active one and, as on
+     * Windows, has the keyboard focus: a game that renders only while
+     * GetFocus() is its window (Theme Park World) draws nothing otherwise. */
+    if (!x->parent && !g_active && (style & WS_VISIBLE)) {
+        g_active = h;
+        if (!g_focus) set_focus(h);
+    }
     return h;
 }
 
@@ -380,34 +428,56 @@ static void measure(win_t *x) {
     win_t *p = W(x->parent);
     x->sel_h = 17, x->item_h = 13, x->drop_h = x->h;
     if (owner && p) {
-        uint32_t mv = hle_guest_alloc(24);               /* the MEASUREITEMSTRUCT, in guest memory */
-        uint32_t mi[6] = { combo ? 3u : 2u, x->id, combo ? 0xFFFFFFFFu : 0u, (uint32_t)x->w, combo ? 11u : 13u, 0 };
-        memcpy(G2H(mv), mi, sizeof mi);
-        hle_send(p->hwnd, WM_MEASUREITEM, x->id, mv);
-        uint32_t mh = MEM32(mv + 16);
-        if (!(x = W(h))) { hle_guest_free(mv); return; }
+        uint32_t mark = hle_scratch_mark();
+        uint32_t mi_[6] = { combo ? 3u : 2u, x->id, combo ? 0xFFFFFFFFu : 0u, (uint32_t)x->w, combo ? 11u : 13u, 0 };
+        uint32_t mi = hle_scratch_copy(mi_, sizeof mi_);  /* MEASUREITEMSTRUCT */
+        hle_send(p->hwnd, WM_MEASUREITEM, x->id, mi);
+        if (!(x = W(h))) { hle_scratch_release(mark); return; }
         if (combo) {
-            x->sel_h = 6 + (int)mh;
+            x->sel_h = 6 + (int)MEM32(mi + 16);
             if (x->style & 0x10u) {                      /* CBS_OWNERDRAWFIXED: the list's items too */
-                uint32_t li[6] = { 3u, x->id, 0, (uint32_t)x->w, 17u, 0 };
-                memcpy(G2H(mv), li, sizeof li);
-                hle_send(x->parent, WM_MEASUREITEM, x->id, mv);
-                uint32_t lh = MEM32(mv + 16);
-                if (!(x = W(h))) { hle_guest_free(mv); return; }
-                x->item_h = (int)lh;
+                uint32_t li_[6] = { 3u, x->id, 0, (uint32_t)x->w, 17u, 0 };
+                uint32_t li = hle_scratch_copy(li_, sizeof li_);
+                hle_send(x->parent, WM_MEASUREITEM, x->id, li);
+                if (!(x = W(h))) { hle_scratch_release(mark); return; }
+                x->item_h = (int)MEM32(li + 16);
             }
         } else {
-            x->item_h = (int)mh;
+            x->item_h = (int)MEM32(mi + 16);
         }
-        hle_guest_free(mv);
+        hle_scratch_release(mark);
     }
     if (combo && (x->style & 3u) != 1u) x->h = x->sel_h + 4;   /* not CBS_SIMPLE */
+}
+
+/* A visible child going (hidden or destroyed) uncovers its parent, which
+ * Windows then repaints there. Without it a game that paints its dialogs
+ * itself leaves the child's last picture on screen (Red Alert 2's combo
+ * lists, closed, stayed drawn). The siblings it covered repaint there too,
+ * even under a WS_CLIPCHILDREN parent, whose own invalidation stops short of
+ * them: Red Alert 2's dialogs are children of such a window, and its box to
+ * keep a new resolution, closed, left the Options screen under it blank
+ * (redalert2-recomp#24). */
+static void invalidate_rect(win_t *x, int l, int t, int r, int b);
+static void uncover(win_t *x) {
+    if (!x || !(x->style & WS_VISIBLE)) return;
+    win_t *p = x->parent ? W(x->parent) : NULL;
+    if (p) invalidate_rect(p, x->x, x->y, x->x + x->w, x->y + x->h);
+    for (int i = 0; i < MAX_WIN; i++) {                  /* the siblings below it (higher z) */
+        win_t *s = &g_win[i];
+        if (!s->used || s == x || s->parent != x->parent || s->z <= x->z || !(s->style & WS_VISIBLE)) continue;
+        int l = x->x > s->x ? x->x : s->x, t = x->y > s->y ? x->y : s->y;
+        int r = x->x + x->w < s->x + s->w ? x->x + x->w : s->x + s->w;
+        int b = x->y + x->h < s->y + s->h ? x->y + x->h : s->y + s->h;
+        invalidate_rect(s, l - s->x, t - s->y, r - s->x, b - s->y);   /* empty when they don't overlap */
+    }
 }
 
 static void destroy(uint32_t h) {
     win_t *x = W(h);
     if (!x || x->destroying) return;
     x->destroying = 1;
+    uncover(x);
     for (int i = 0; i < MAX_WIN; i++)                    /* owned windows and children first */
         if (g_win[i].used && (g_win[i].parent == h || g_win[i].owner == h)) destroy(g_win[i].hwnd);
     hle_send(h, WM_DESTROY, 0, 0);
@@ -441,6 +511,7 @@ static void notify(win_t *x, uint32_t code) {
  * WM_PAINT for a visible window with an update region, then due timers. */
 static int matches(const msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
     if (m->message == 0xFFFFFFFFu) return 0;
+    if (m->thread && m->thread != hle_thread_id()) return 0;
     if (hwnd == 0xFFFFFFFFu) { if (m->hwnd) return 0; }
     else if (hwnd && !(m->hwnd == hwnd || is_descendant(m->hwnd, hwnd))) return 0;
     if (lo || hi) return m->message >= lo && m->message <= hi;
@@ -466,7 +537,7 @@ static int next_message(msg_t *out, uint32_t hwnd, uint32_t lo, uint32_t hi, int
     if (!(lo || hi) || (WM_PAINT >= lo && WM_PAINT <= hi))
         for (int i = 0; i < MAX_WIN; i++) {
             win_t *x = &g_win[i];
-            if (x->used && x->inval && visible(x) && (!hwnd || hwnd == 0xFFFFFFFFu ? hwnd != 0xFFFFFFFFu : (x->hwnd == hwnd || is_descendant(x->hwnd, hwnd)))) {
+            if (x->used && x->inval && visible(x) && (!x->thread || x->thread == hle_thread_id()) && (!hwnd || hwnd == 0xFFFFFFFFu ? hwnd != 0xFFFFFFFFu : (x->hwnd == hwnd || is_descendant(x->hwnd, hwnd)))) {
                 memset(out, 0, sizeof *out);
                 out->hwnd = x->hwnd, out->message = WM_PAINT, out->time = hle_ticks_ms();
                 return 1;                                /* stays until the window validates */
@@ -535,8 +606,27 @@ static void u_WaitMessage(void) {
 }
 static void u_PostMessageA(void) {
     if (A32(1) == WM_QUIT) { g_quit = 1, g_quit_code = A32(2); RET(1, 4); }
+    if (!A32(0)) { q_push_to(0, A32(1), A32(2), A32(3), hle_thread_id()); RET(1, 4); }   /* NULL: this thread's own queue */
     q_push(A32(0), A32(1), A32(2), A32(3));
     RET(1, 4);
+}
+static void u_PostThreadMessageA(void) {                 /* (thread, msg, w, l) */
+    q_push_to(0, A32(1), A32(2), A32(3), A32(0));
+    RET(1, 4);
+}
+/* MsgWaitForMultipleObjects(n, handles, all, timeout, wake): the handles, or
+ * WAIT_OBJECT_0 + n once this thread has a message waiting. */
+static void u_MsgWaitForMultipleObjects(void) {
+    uint32_t n = A32(0), all = A32(2), timeout = A32(3), hs[64], start = hle_ticks_ms();
+    if (n > 64) n = 64;
+    for (uint32_t i = 0; i < n; i++) hs[i] = MEM32(A32(1) + 4 * i);
+    for (;;) {
+        if (n) { uint32_t r = hle_wait((int)n, hs, (int)all, 0); if (r != 0x102u) RET(r, 5); }   /* not WAIT_TIMEOUT */
+        msg_t m;
+        if (next_message(&m, 0, 0, 0, 0)) RET(n, 5);
+        if (timeout != 0xFFFFFFFFu && hle_ticks_ms() - start >= timeout) RET(0x102u, 5);
+        hle_block_begin(); usleep(1000); hle_block_end();
+    }
 }
 static void u_PostQuitMessage(void) { g_quit = 1, g_quit_code = A32(0); RETV(1); }
 static void u_SendMessageA(void) { RET(hle_send(A32(0), A32(1), A32(2), A32(3)), 4); }
@@ -635,7 +725,13 @@ void hle_client_to_screen(uint32_t hwnd, int *x, int *y) {
     origin(W(hwnd), &ox, &oy);
     *x += ox, *y += oy;
 }
+void (*hle_input_hook)(void);                           /* the input state changed (dinput.c) */
+/* The mouse's movement, counted without the screen's edges: DirectInput's
+ * relative axes read it. A cursor that moves counts; one put somewhere
+ * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
+static int g_raw_x, g_raw_y;
 void hle_input_mouse(uint32_t message, int sx, int sy) {
+    g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
     g_pointer_events++;
     uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 1 : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 2
@@ -651,8 +747,10 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
     } else {
         t = hle_window_at(sx, sy, &cx, &cy);
     }
-    if (!t) return;
-    q_push(t, message, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
+    /* DirectInput hears of it whether or not a window is there to message
+     * (a game reading the mouse before its window, or over none of it) */
+    if (t) q_push(t, message, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
+    if (hle_input_hook) hle_input_hook();
 }
 void hle_input_key(int down, uint32_t vk, uint32_t scan) {
     vk &= 0xFF;
@@ -663,10 +761,44 @@ void hle_input_key(int down, uint32_t vk, uint32_t scan) {
     if (vk == 0xA4 || vk == 0xA5) { if (down) g_keys[VK_MENU] |= 0x80; else g_keys[VK_MENU] &= 1; }
     uint32_t t = hle_focus_window();
     int alt = (g_keys[VK_MENU] & 0x80) != 0;
-    uint32_t l = 1u | (scan & 0xFFu) << 16 | (alt ? 1u << 29 : 0) | (down ? 0 : 3u << 30);
+    /* The keys Windows marks extended (bit 24): without it a game reading
+     * the scan code takes Delete for the keypad's ".", the arrows for its
+     * 8 4 6 2, Home for its 7 (Theme Park World's Delete, its clear-land tool). */
+    int ext = (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == 0x2C || vk == 0x6F || vk == 0x90 ||
+              vk == 0xA3 || vk == 0xA5 || (vk >= 0x5B && vk <= 0x5D);
+    uint32_t l = 1u | (scan & 0xFFu) << 16 | (ext ? 1u << 24 : 0) | (alt ? 1u << 29 : 0) | (down ? 0 : 3u << 30);
     if (t) q_push(t, alt || vk == VK_MENU || vk == 0x79 ? (down ? WM_SYSKEYDOWN : WM_SYSKEYUP) : (down ? WM_KEYDOWN : WM_KEYUP), vk, l);
+    if (hle_input_hook) hle_input_hook();
 }
 void hle_input_cursor(int sx, int sy) { g_cursor_x = sx, g_cursor_y = sy; }
+/* A mouse that reports movement, not a place (the host's relative mode):
+ * all of it counts, and the cursor follows as far as the screen goes. */
+void hle_input_motion(int dx, int dy) {
+    int x = g_cursor_x + dx, y = g_cursor_y + dy;
+    x = x < 0 ? 0 : x >= g_screen_w ? g_screen_w - 1 : x;
+    y = y < 0 ? 0 : y >= g_screen_h ? g_screen_h - 1 : y;
+    g_raw_x += dx - (x - g_cursor_x), g_raw_y += dy - (y - g_cursor_y);   /* hle_input_mouse counts the rest */
+    hle_input_mouse(WM_MOUSEMOVE, x, y);
+}
+void hle_input_raw(int *x, int *y) { *x = g_raw_x, *y = g_raw_y; }
+/* The wheel: WM_MOUSEWHEEL to the focused window, as Windows sends it (the
+ * cursor's screen position, the turn in the high word of wParam), and the
+ * turning counted for DirectInput's z axis. */
+static int g_wheel;
+void hle_input_wheel(int delta) {
+    if (!delta) return;
+    g_wheel += delta;
+    uint32_t t = hle_focus_window();
+    if (t) q_push(t, 0x020A /* WM_MOUSEWHEEL */, (uint32_t)(delta & 0xFFFF) << 16 | (mk_state() & 0xFFFF),
+                  ((uint32_t)(g_cursor_y & 0xFFFF) << 16) | (uint32_t)(g_cursor_x & 0xFFFF));
+    if (hle_input_hook) hle_input_hook();
+}
+int hle_input_wheel_total(void) { return g_wheel; }
+void (*hle_input_relative_hook)(int on);
+/* What the input state is, for DirectInput (dinput.c): the cursor and a key
+ * or button's byte (bit 7 down), by virtual-key code. */
+void hle_input_position(int *sx, int *sy) { *sx = g_cursor_x, *sy = g_cursor_y; }
+uint8_t hle_input_vk(uint32_t vk) { return g_keys[vk & 0xFF]; }
 void hle_input_key_state(uint32_t vk, int down) { if (down) g_keys[vk & 0xFF] |= 0x80; else g_keys[vk & 0xFF] &= 1; }
 
 /* ---- DefWindowProc ---- */
@@ -680,14 +812,14 @@ static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     case WM_CLOSE: destroy(h); return 0;
     case WM_NCHITTEST: return 1;                         /* HTCLIENT */
     case WM_SETTEXT:
-        snprintf(x->text, sizeof x->text, "%s", l ? (const char *)G2H(l) : "");
+        snprintf(x->text, sizeof x->text, "%s", l ? (const char *)hle_ptr(l) : "");
         return 1;
     case WM_GETTEXT: {
         uint32_t n = (uint32_t)strlen(x->text);
         if (!w) return 0;
         if (n > w - 1) n = w - 1;
-        memcpy(G2H(l), x->text, n);
-        ((char *)G2H(l))[n] = 0;
+        memcpy(hle_ptr(l), x->text, n);
+        ((char *)hle_ptr(l))[n] = 0;
         return n;
     }
     case WM_GETTEXTLENGTH: return (uint32_t)strlen(x->text);
@@ -702,7 +834,32 @@ static uint32_t def_proc(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     }
 }
 static void p_DefWindowProc(void) { RET(def_proc(A32(0), A32(1), A32(2), A32(3)), 4); }
+/* The MDI client: it hosts a frame's document windows. WM_MDICREATE makes a
+ * child from an MDICREATESTRUCT (how an MDI app opens a view); the rest is
+ * default. Enough for a CMDIFrameWnd to come up with its child view. */
+static void p_MDIClient(void) {
+    uint32_t h = A32(0), m = A32(1), w = A32(2), l = A32(3);
+    if (m == 0x0220u && l) {                             /* WM_MDICREATE: MDICREATESTRUCT* */
+        uint32_t cs = l;
+        const char *cls = str_or_atom(MEM32(cs)), *title = (const char *)hle_ptr(MEM32(cs + 4));
+        uint32_t child = hle_create_window(0x40u /*WS_EX_MDICHILD*/, cls, title,
+            0x50000000u | MEM32(cs + 28) /*WS_CHILD|WS_VISIBLE|style*/,
+            (int)MEM32(cs + 12), (int)MEM32(cs + 16), (int)MEM32(cs + 20), (int)MEM32(cs + 24),
+            h, 0, MEM32(cs + 8), MEM32(cs + 32));
+        RET(child, 4);
+    }
+    if (m == 0x0229u) {                                  /* WM_MDIGETACTIVE: first child */
+        for (int i = 1; i < MAX_WIN; i++) if (g_win[i].used && g_win[i].parent == h) RET(g_win[i].hwnd, 4);
+        RET(0, 4);
+    }
+    RET(def_proc(h, m, w, l), 4);
+}
 static void u_DefWindowProcA(void) { RET(def_proc(A32(0), A32(1), A32(2), A32(3)), 4); }
+/* MDI default procs. DefFrameProc(hwndFrame, hwndMDIClient, msg, w, l); the
+ * MDI-specific routing (activating/sizing children) is the MDI client's; the
+ * frame's own default handling is DefWindowProc. DefMDIChildProc is 4-arg. */
+static void u_DefFrameProcA(void)    { RET(def_proc(A32(0), A32(2), A32(3), A32(4)), 5); }
+static void u_DefMDIChildProcA(void) { RET(def_proc(A32(0), A32(1), A32(2), A32(3)), 4); }
 
 /* ---- the standard controls ---- */
 static void owner_draw(win_t *x, uint32_t type, int item, uint32_t state, int l, int t, int r, int b) {
@@ -710,10 +867,9 @@ static void owner_draw(win_t *x, uint32_t type, int item, uint32_t state, int l,
     if (!p) return;
     uint32_t dis[12] = { type, x->id, (uint32_t)item, 1u /* ODA_DRAWENTIRE */, state, x->hwnd, 0x0DC00001u,
                          (uint32_t)l, (uint32_t)t, (uint32_t)r, (uint32_t)b, item >= 0 && item < x->nitems ? x->items[item].data : 0 };
-    uint32_t dv = hle_guest_alloc(sizeof dis);           /* the DRAWITEMSTRUCT, in guest memory */
-    memcpy(G2H(dv), dis, sizeof dis);
-    hle_send(p->hwnd, WM_DRAWITEM, x->id, dv);
-    hle_guest_free(dv);
+    uint32_t mark = hle_scratch_mark();                  /* DRAWITEMSTRUCT */
+    hle_send(p->hwnd, WM_DRAWITEM, x->id, hle_scratch_copy(dis, sizeof dis));
+    hle_scratch_release(mark);
 }
 
 static void radio_group_clear(win_t *x) {
@@ -841,7 +997,7 @@ static uint32_t edit_proc(win_t *x, uint32_t m, uint32_t w, uint32_t l) {
         return 0;
     }
     case 0x00C2u: {                                      /* EM_REPLACESEL */
-        const char *s = (const char *)G2H(l);
+        const char *s = (const char *)hle_ptr(l);
         char tmp[512];
         snprintf(tmp, sizeof tmp, "%.*s%s%s", x->sel0, x->text, s ? s : "", x->text + x->sel1);
         x->sel0 += s ? (int)strlen(s) : 0, x->sel1 = x->sel0;
@@ -898,8 +1054,8 @@ static uint32_t list_msg(win_t *x, uint32_t m, uint32_t w, uint32_t l, int *hand
     int strings = !(x->style & (x->kind == K_LISTBOX ? 0x30u : 0x30u)) || (x->style & (x->kind == K_LISTBOX ? 0x40u : 0x200u));
     *handled = 1;
     switch (m) {
-    case 0x0180u: case 0x0143u: return (uint32_t)item_add(x, -1, strings ? (const char *)G2H(l) : NULL, strings ? 0 : l, sorted);
-    case 0x0181u: case 0x014Au: return (uint32_t)item_add(x, (int)w, strings ? (const char *)G2H(l) : NULL, strings ? 0 : l, 0);
+    case 0x0180u: case 0x0143u: return (uint32_t)item_add(x, -1, strings ? (const char *)hle_ptr(l) : NULL, strings ? 0 : l, sorted);
+    case 0x0181u: case 0x014Au: return (uint32_t)item_add(x, (int)w, strings ? (const char *)hle_ptr(l) : NULL, strings ? 0 : l, 0);
     case 0x0182u: case 0x0144u: return (uint32_t)item_del(x, (int)w);
     case 0x0184u: case 0x014Bu: item_free(x); x->cursel = -1, x->top = 0; invalidate(x, 0); return 0;
     case 0x0186u: case 0x014Eu:                          /* SETCURSEL */
@@ -912,18 +1068,18 @@ static uint32_t list_msg(win_t *x, uint32_t m, uint32_t w, uint32_t l, int *hand
     case 0x0189u: case 0x0148u:                          /* GETTEXT / GETLBTEXT */
         if ((int)w < 0 || (int)w >= x->nitems) return 0xFFFFFFFFu;
         if (!strings) { MEM32(l) = x->items[w].data; return 4; }
-        strcpy((char *)G2H(l), x->items[w].text);
+        strcpy((char *)hle_ptr(l), x->items[w].text);
         return (uint32_t)strlen(x->items[w].text);
     case 0x018Au: case 0x0149u:                          /* GETTEXTLEN */
         return (int)w < 0 || (int)w >= x->nitems ? 0xFFFFFFFFu : (uint32_t)strlen(x->items[w].text);
     case 0x018Bu: case 0x0146u: return (uint32_t)x->nitems;   /* GETCOUNT */
     case 0x018Cu: case 0x014Du: {                        /* SELECTSTRING */
-        int i = item_find(x, (int)w, (const char *)G2H(l), 0);
+        int i = item_find(x, (int)w, (const char *)hle_ptr(l), 0);
         if (i >= 0) x->cursel = i, invalidate(x, 0);
         return (uint32_t)i;
     }
-    case 0x018Fu: case 0x014Cu: return (uint32_t)item_find(x, (int)w, (const char *)G2H(l), 0);   /* FINDSTRING */
-    case 0x01A2u: case 0x0158u: return (uint32_t)item_find(x, (int)w, (const char *)G2H(l), 1);   /* FINDSTRINGEXACT */
+    case 0x018Fu: case 0x014Cu: return (uint32_t)item_find(x, (int)w, (const char *)hle_ptr(l), 0);   /* FINDSTRING */
+    case 0x01A2u: case 0x0158u: return (uint32_t)item_find(x, (int)w, (const char *)hle_ptr(l), 1);   /* FINDSTRINGEXACT */
     case 0x018Eu: return (uint32_t)x->top;               /* LB_GETTOPINDEX */
     case 0x0197u: x->top = (int)w; invalidate(x, 0); return 0;   /* LB_SETTOPINDEX */
     case 0x0190u: return x->cursel >= 0;                 /* LB_GETSELCOUNT */
@@ -1134,7 +1290,7 @@ static const win32hle_shim g_builtin_procs[] = {
     { "hle.DefWindowProc", p_DefWindowProc }, { "hle.Button", p_Button }, { "hle.Static", p_Static },
     { "hle.Edit", p_Edit }, { "hle.ListBox", p_ListBox }, { "hle.ComboBox", p_ComboBox },
     { "hle.Trackbar", p_Trackbar }, { "hle.Progress", p_Progress }, { "hle.Hotkey", p_Hotkey },
-    { "hle.ListView", p_ListView }, { "hle.Dialog", p_Dialog }, { 0, 0 } };
+    { "hle.ListView", p_ListView }, { "hle.Dialog", p_Dialog }, { "hle.MDIClient", p_MDIClient }, { 0, 0 } };
 
 static void builtin_classes(void) {
     static int done;
@@ -1152,6 +1308,8 @@ static void builtin_classes(void) {
     add_class("msctls_progress32", hle_resolve("hle.Progress"), 0, 0, 0, K_PROGRESS);
     add_class("msctls_hotkey32", hle_resolve("hle.Hotkey"), 0, 0, 0, K_HOTKEY);
     add_class("SysListView32", hle_resolve("hle.ListView"), 0, 0, 0, K_LISTVIEW);
+    add_class("mdiclient", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
+    add_class("MDICLIENT", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
 }
 
 /* A template's string or ordinal (sz_Or_Ord), as a class/title pointer and
@@ -1387,30 +1545,30 @@ static void u_GetNextDlgTabItem(void) { RET(next_tab(A32(0), A32(1), A32(2) != 0
 static void u_RegisterClassA(void) {                     /* WNDCLASSA: style, proc, clsExtra, wndExtra, hinst, icon, cursor, brush, menu, name */
     builtin_classes();
     uint32_t wc = A32(0);
-    const char *name = (const char *)G2H(MEM32(wc + 36));
+    const char *name = str_or_atom(MEM32(wc + 36));
     int i = add_class((uintptr_t)name < 0x10000u ? "?" : name, MEM32(wc + 4), MEM32(wc), MEM32(wc + 12), MEM32(wc + 16), K_GUEST);
     RET(i < 0 ? 0u : 0xC000u + (uint32_t)i, 1);
 }
 static void u_RegisterClassExA(void) {                   /* WNDCLASSEXA: size, style, proc, ..., name at +40 */
     builtin_classes();
     uint32_t wc = A32(0);
-    const char *name = (const char *)G2H(MEM32(wc + 40));
+    const char *name = str_or_atom(MEM32(wc + 40));
     int i = add_class((uintptr_t)name < 0x10000u ? "?" : name, MEM32(wc + 8), MEM32(wc + 4), MEM32(wc + 16), MEM32(wc + 20), K_GUEST);
     RET(i < 0 ? 0u : 0xC000u + (uint32_t)i, 1);
 }
 static void u_GetClassInfoA(void) {                      /* (hinst, name, &WNDCLASSA) */
     builtin_classes();
-    int i = find_class(ASTR(1));
+    int i = find_class(STR_OR_ATOM(1));
     if (i < 0) RET(0, 3);
     uint32_t wc = A32(2);
-    memset(G2H(wc), 0, 40);
+    memset(hle_ptr(wc), 0, 40);
     MEM32(wc) = g_cls[i].style, MEM32(wc + 4) = g_cls[i].proc, MEM32(wc + 12) = g_cls[i].extra;
     MEM32(wc + 16) = g_cls[i].hinst, MEM32(wc + 36) = A32(1);
     RET(1, 3);
 }
 static void u_CreateWindowExA(void) {
     builtin_classes();
-    RET(hle_create_window(A32(0), ASTR(1), ASTR(2), A32(3), (int)A32(4), (int)A32(5), (int)A32(6), (int)A32(7),
+    RET(hle_create_window(A32(0), STR_OR_ATOM(1), ASTR(2), A32(3), (int)A32(4), (int)A32(5), (int)A32(6), (int)A32(7),
                           A32(8), A32(9), A32(10), A32(11)), 12);
 }
 static void u_DestroyWindow(void) { int ok = W(A32(0)) != NULL; destroy(A32(0)); RET((uint32_t)ok, 1); }
@@ -1431,6 +1589,7 @@ static void u_ShowWindow(void) {
     win_t *x = W(A32(0));
     if (!x) RET(0, 2);
     int was = (x->style & WS_VISIBLE) != 0, show = A32(1) != 0;   /* SW_HIDE is 0 */
+    if (was && !show) uncover(x);
     if (show) x->style |= WS_VISIBLE; else x->style &= ~WS_VISIBLE;
     if (show != was) {
         hle_send(x->hwnd, WM_SHOWWINDOW, (uint32_t)show, 0);
@@ -1463,16 +1622,16 @@ static void u_GetWindow(void) {                          /* (h, cmd) */
     int bseq = 0;
     if (!x) RET(0, 2);
     switch (cmd) {
-    case 5:                                              /* GW_CHILD: the first created (top) */
+    case 5:                                              /* GW_CHILD: the top child */
         for (int i = 0; i < MAX_WIN; i++)
-            if (g_win[i].used && g_win[i].parent == x->hwnd && (!best || g_win[i].seq < bseq)) best = g_win[i].hwnd, bseq = g_win[i].seq;
+            if (g_win[i].used && g_win[i].parent == x->hwnd && (!best || g_win[i].z < bseq)) best = g_win[i].hwnd, bseq = g_win[i].z;
         RET(best, 2);
-    case 2: case 3:                                      /* GW_HWNDNEXT / PREV among siblings */
+    case 2: case 3:                                      /* GW_HWNDNEXT / PREV among siblings: below / above */
         for (int i = 0; i < MAX_WIN; i++) {
             win_t *s = &g_win[i];
             if (!s->used || s->parent != x->parent || s == x || (!x->parent && s->parent)) continue;
-            if (cmd == 2 ? s->seq > x->seq && (!best || s->seq < bseq) : s->seq < x->seq && (!best || s->seq > bseq))
-                best = s->hwnd, bseq = s->seq;
+            if (cmd == 2 ? s->z > x->z && (!best || s->z < bseq) : s->z < x->z && (!best || s->z > bseq))
+                best = s->hwnd, bseq = s->z;
         }
         RET(best, 2);
     case 4: RET(x->owner, 2);                            /* GW_OWNER */
@@ -1483,7 +1642,7 @@ static void u_GetTopWindow(void) {
     uint32_t parent = A32(0), best = 0;
     int bseq = 0;
     for (int i = 0; i < MAX_WIN; i++)
-        if (g_win[i].used && g_win[i].parent == parent && (!best || g_win[i].seq < bseq)) best = g_win[i].hwnd, bseq = g_win[i].seq;
+        if (g_win[i].used && g_win[i].parent == parent && (!best || g_win[i].z < bseq)) best = g_win[i].hwnd, bseq = g_win[i].z;
     RET(best, 1);
 }
 static void u_EnumChildWindows(void) {                   /* (parent, proc, lParam): all descendants */
@@ -1499,7 +1658,7 @@ static void u_EnumChildWindows(void) {                   /* (parent, proc, lPara
     RET(1, 3);
 }
 static void u_FindWindowA(void) {                        /* (class, title) */
-    int c = find_class(ASTR(0));
+    int c = find_class(STR_OR_ATOM(0));
     for (int i = 0; i < MAX_WIN; i++) {
         win_t *x = &g_win[i];
         if (!x->used || x->parent) continue;
@@ -1594,7 +1753,15 @@ static void u_MapWindowPoints(void) {                    /* (from, to, pts, n) *
 }
 static void move(win_t *x, int px, int py, int pw, int ph, int do_move, int do_size) {
     uint32_t h = x->hwnd;
-    if (do_size && x->kind == K_COMBOBOX && (x->style & 3u) != 1u) x->drop_h = ph, ph = x->h;   /* sets the dropped height */
+    /* A drop-down combo's height, given, is its height dropped; its own stays
+     * its field's. As Windows does, only a height past the field's sets it:
+     * one no taller than the field is a move of the control alone (Red Alert
+     * 2's skirmish rows are laid out at their field height, and a dropped
+     * height of 21 left their lists no room for one item). */
+    if (do_size && x->kind == K_COMBOBOX && (x->style & 3u) != 1u) {
+        if (ph > x->h) x->drop_h = ph;
+        ph = x->h;
+    }
     if (do_move) x->x = px, x->y = py;
     if (do_size) x->w = pw, x->h = ph;
     invalidate(x, 1);
@@ -1602,10 +1769,41 @@ static void move(win_t *x, int px, int py, int pw, int ph, int do_move, int do_s
     if ((x = W(h)) && do_move) hle_send(h, WM_MOVE, 0, (uint32_t)(x->y & 0xFFFF) << 16 | (uint32_t)(x->x & 0xFFFF));
 }
 static void u_MoveWindow(void) { win_t *x = W(A32(0)); if (x) move(x, (int)A32(1), (int)A32(2), (int)A32(3), (int)A32(4), 1, 1); RET(x != NULL, 6); }
+/* DeferWindowPos: a frame lays its bars + client out in one batch. We have no
+ * reason to defer — apply each move at once and pass the (non-null) HDWP on. */
+static void u_BeginDeferWindowPos(void) { RET(1, 1); }
+static void u_DeferWindowPos(void) {                     /* (hdwp, hwnd, after, x, y, cx, cy, flags) */
+    win_t *x = W(A32(1)); uint32_t fl = A32(7);
+    if (x && !(fl & 2u && fl & 1u)) move(x, (int)A32(3), (int)A32(4), (int)A32(5), (int)A32(6), !(fl & 2u), !(fl & 1u));
+    RET(A32(0) ? A32(0) : 1u, 8);
+}
+static void u_EndDeferWindowPos(void) { RET(1, 1); }
+
+/* Move a window in its siblings' z-order: HWND_TOP (0) and HWND_TOPMOST (-1)
+ * on top, HWND_BOTTOM (1) at the bottom, else just below `after`. Red Alert
+ * 2 raises each dialog it opens so; its mode-change box repaints the dialogs
+ * above it (GW_HWNDPREV), and while the Options screen still counted as
+ * above, it painted that over itself and the game looked frozen (issue
+ * redalert2-recomp#24). */
+static void zorder(win_t *x, uint32_t after) {
+    win_t *a = W(after);
+    int lo = x->z, hi = x->z;
+    for (int i = 0; i < MAX_WIN; i++) {
+        win_t *s = &g_win[i];
+        if (!s->used || s == x || s->parent != x->parent) continue;
+        if (a && a != x && a->parent == x->parent && after != 1 && s->z > a->z) s->z++;   /* room below `after` */
+        if (s->z < lo) lo = s->z;
+        if (s->z > hi) hi = s->z;
+    }
+    if (after == 1) x->z = hi + 1;
+    else if (a && a != x && a->parent == x->parent) x->z = a->z + 1;
+    else x->z = lo - 1;
+}
 static void u_SetWindowPos(void) {                       /* (h, after, x, y, cx, cy, flags) */
     win_t *x = W(A32(0));
     uint32_t fl = A32(6);
     if (!x) RET(0, 7);
+    if (!(fl & 4u)) zorder(x, A32(1));                   /* not SWP_NOZORDER */
     if (!(fl & 3u)) move(x, (int)A32(2), (int)A32(3), (int)A32(4), (int)A32(5), !(fl & 2u), !(fl & 1u));
     else if (!(fl & 2u)) move(x, (int)A32(2), (int)A32(3), 0, 0, 1, 0);
     else if (!(fl & 1u)) move(x, 0, 0, (int)A32(4), (int)A32(5), 0, 1);
@@ -1615,7 +1813,7 @@ static void u_SetWindowPos(void) {                       /* (h, after, x, y, cx,
     }
     RET(1, 7);
 }
-static void u_BringWindowToTop(void) { RET(W(A32(0)) != NULL, 1); }
+static void u_BringWindowToTop(void) { win_t *x = W(A32(0)); if (x) zorder(x, 0); RET(x != NULL, 1); }
 static void u_WindowFromPoint(void) { RET(hle_window_at((int)A32(0), (int)A32(1), NULL, NULL), 2); }
 static uint32_t child_at(uint32_t parent, int px, int py) {
     win_t *p = W(parent);
@@ -1624,8 +1822,8 @@ static uint32_t child_at(uint32_t parent, int px, int py) {
     int bseq = 0x7FFFFFFF;
     for (int i = 0; i < MAX_WIN; i++) {
         win_t *c = &g_win[i];
-        if (c->used && c->parent == p->hwnd && px >= c->x && py >= c->y && px < c->x + c->w && py < c->y + c->h && c->seq < bseq)
-            best = c->hwnd, bseq = c->seq;
+        if (c->used && c->parent == p->hwnd && px >= c->x && py >= c->y && px < c->x + c->w && py < c->y + c->h && c->z < bseq)
+            best = c->hwnd, bseq = c->z;
     }
     return best;
 }
@@ -1691,15 +1889,16 @@ static void u_RedrawWindow(void) {                       /* (h, rect, rgn, flags
 static void u_BeginPaint(void) {                         /* (h, &PAINTSTRUCT) */
     win_t *x = W(A32(0));
     uint32_t ps = A32(1);
+    uint32_t dc = hle_gdi_window_dc();                   /* the window surface's, if the host set one */
     if (ps) {
-        memset(G2H(ps), 0, 64);
-        MEM32(ps) = 0x0DC00001u;
+        memset(hle_ptr(ps), 0, 64);
+        MEM32(ps) = dc;
         if (x) put_rect(ps + 8, x->ix0, x->iy0, x->ix1, x->iy1);
     }
     if (x) x->inval = 0;
-    RET(0x0DC00001u, 2);
+    RET(dc, 2);
 }
-static void u_EndPaint(void) { RET(1, 2); }
+static void u_EndPaint(void) { if (A32(1)) hle_gdi_release_dc(MEM32(A32(1))); RET(1, 2); }
 
 /* focus, capture, activation */
 static void u_SetFocus(void) { uint32_t old = g_focus; if (!A32(0) || W(A32(0))) set_focus(A32(0)); RET(old, 1); }
@@ -1759,7 +1958,17 @@ static void u_SetCursorPos(void) {
     if (hle_cursor_hook) hle_cursor_hook(g_cursor_x, g_cursor_y);
     RET(1, 2);
 }
+static void u_GetCursor(void) { RET(hle_current_cursor(), 0); }
+/* The clipboard: this process's own, text the game put there and nothing
+ * from outside. */
+static uint32_t g_clip;
+static void u_OpenClipboard(void) { RET(1, 1); }
+static void u_CloseClipboard(void) { RET(1, 0); }
+static void u_EmptyClipboard(void) { g_clip = 0; RET(1, 0); }
+static void u_SetClipboardData(void) { if (A32(0) == 1) g_clip = A32(1); RET(A32(1), 2); }   /* CF_TEXT */
+static void u_GetClipboardData(void) { RET(A32(0) == 1 ? g_clip : 0, 1); }
 static void u_ShowCursor(void) { RET((uint32_t)(A32(0) ? ++g_cursor_shown : --g_cursor_shown), 1); }
+int hle_cursor_shown(void) { return g_cursor_shown >= 0; }   /* ShowCursor's count, as Windows reads it */
 /* The cursor the guest last set. Shown only where a host says the game does
  * not draw its own (screen.c, hle_screen_cursor_hook). */
 static uint32_t g_current_cursor;
@@ -1816,7 +2025,28 @@ static void u_CharUpperA(void) { uint32_t s = A32(0); if (s < 0x10000u) RET(s >=
 static void u_CharLowerA(void) { uint32_t s = A32(0); if (s < 0x10000u) RET(s >= 'A' && s <= 'Z' ? s + 32 : s, 1); for (char *p = ASTR(0); *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32; RET(s, 1); }
 static void u_RegisterHotKey(void) { RET(1, 4); }
 static void u_UnregisterHotKey(void) { RET(1, 2); }
-static void u_TranslateAcceleratorA(void) { RET(0, 3); }
+/* An accelerator table is its RT_ACCELERATOR resource's bytes: ACCELTABLEENTRY
+ * {fFlags, wAnsi, wId, pad}, 8 bytes each, the last flagged 0x80. A key down
+ * that matches one (its virtual key and Shift/Ctrl/Alt, or its character)
+ * is WM_COMMAND to hwnd, as Windows sends it (Fury3's F2 New Game). */
+#define ACC_NONE 0x1C000005u   /* LoadAcceleratorsA's answer for a table it has not */
+static void u_TranslateAcceleratorA(void) {               /* (hwnd, haccel, MSG*) */
+    uint32_t t = A32(1), msg = A32(2);
+    if (!t || t == ACC_NONE || !msg) RET(0, 3);
+    uint32_t m = MEM32(msg + 4), key = MEM32(msg + 8);
+    int virt = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
+    if (!virt && m != WM_CHAR && m != WM_SYSCHAR) RET(0, 3);
+    int mods = (hle_input_vk(VK_SHIFT) & 0x80 ? 0x04 : 0) | (hle_input_vk(VK_CONTROL) & 0x80 ? 0x08 : 0) |
+               (hle_input_vk(VK_MENU) & 0x80 ? 0x10 : 0);
+    for (int i = 0; i < 1024; i++, t += 8) {
+        uint32_t f = MEM16(t), k = MEM16(t + 2), id = MEM16(t + 4);
+        int match = (f & 0x01) ? virt && k == key && (f & 0x1C) == (uint32_t)mods   /* FVIRTKEY; FSHIFT, FCONTROL, FALT */
+                               : !virt && k == key;
+        if (match) { hle_send(A32(0), WM_COMMAND, id | 1u << 16, 0); RET(1, 3); }
+        if (f & 0x80) break;
+    }
+    RET(0, 3);
+}
 static void u_WinHelpA(void) { RET(0, 4); }
 static void u_WaitForInputIdle(void) { RET(0, 2); }
 static void u_MessageBeep(void) { RET(1, 1); }
@@ -1869,11 +2099,11 @@ static int g_ncursors;
 static uint32_t load_mono_cursor(uint32_t hinst, uint32_t id) {
     uint32_t group = hle_find_resource(hinst, id, RT_GROUP_CURSOR_ID), size = 0;
     if (!group) return 0;
-    const uint8_t *dir = (const uint8_t *)G2H(hle_resource_data(hinst, group, &size));
+    const uint8_t *dir = (const uint8_t *)hle_ptr(hle_resource_data(hinst, group, &size));
     if (!dir || size < 6 + 14) return 0;
     uint16_t first_entry_id = (uint16_t)(dir[6 + 12] | dir[6 + 13] << 8);   /* NEWHEADER, then CURSORDIRENTRY's nID */
     uint32_t res = hle_find_resource(hinst, first_entry_id, RT_CURSOR_ID);
-    const uint8_t *cur = res ? (const uint8_t *)G2H(hle_resource_data(hinst, res, &size)) : NULL;
+    const uint8_t *cur = res ? (const uint8_t *)hle_ptr(hle_resource_data(hinst, res, &size)) : NULL;
     if (!cur || size < 4 + 40 + 8 + 2 * 128) return 0;
     const uint8_t *bih = cur + 4;                         /* after the hot spot: a BITMAPINFOHEADER */
     int32_t w = (int32_t)(bih[4] | bih[5] << 8 | bih[6] << 16 | (uint32_t)bih[7] << 24);
@@ -1902,10 +2132,159 @@ static void u_LoadCursorA(void) {                        /* (hinst, name): an id
     if (hinst && name < 0x10000u) h = load_mono_cursor(hinst, name);
     RET(h ? h : CURSOR_STANDIN, 2);
 }
-static void u_LoadImageA(void)       { RET(0x1C000003u, 6); }
-static void u_LoadBitmapA(void)      { RET(0x1C000004u, 2); }
-static void u_LoadAcceleratorsA(void){ RET(0x1C000005u, 2); }  /* nonzero: games treat NULL as fatal */
-static void u_LoadMenuA(void)        { RET(0x1C000006u, 2); }
+/* LoadImageA and LoadBitmapA: a bitmap is a real DIB section, from a .bmp
+ * file (LR_LOADFROMFILE) or the module's RT_BITMAP resource - so it blits,
+ * and GetObjectA hands back its pixels, which is how a program that keeps its
+ * own copy of a texture reads one. Icons and cursors stay placeholders. */
+#define LR_LOADFROMFILE 0x0010u
+static uint32_t bitmap_from_packed(const uint8_t *bmi, uint32_t n, const uint8_t *bits_at) {
+    if (n < 40) return 0;
+    uint32_t hsize = bmi[0] | bmi[1] << 8, bpp = bmi[14] | bmi[15] << 8, comp = bmi[16] | bmi[17] << 8;
+    int32_t w = (int32_t)(bmi[4] | bmi[5] << 8 | bmi[6] << 16 | (uint32_t)bmi[7] << 24);
+    int32_t h = (int32_t)(bmi[8] | bmi[9] << 8 | bmi[10] << 16 | (uint32_t)bmi[11] << 24);
+    if (hsize < 40 || w <= 0 || !h || comp > 3 || comp == 1 || comp == 2) return 0;   /* no RLE */
+    uint32_t used = bmi[32] | bmi[33] << 8 | bmi[34] << 16, colors = bpp <= 8 ? (used ? used : 1u << bpp) : 0;
+    uint32_t table = hsize + colors * 4 + (comp == 3 ? 12 : 0);
+    uint32_t bytes = (uint32_t)((w * (int)bpp + 31) / 32 * 4) * (uint32_t)(h < 0 ? -h : h);
+    if (!bits_at) bits_at = bmi + table;                    /* a resource: the pixels follow the table */
+    if (bits_at < bmi + table || bits_at + bytes > bmi + n) return 0;
+    uint8_t info[40 + 256 * 4 + 12];
+    memset(info, 0, sizeof info);
+    memcpy(info, bmi, table < sizeof info ? table : sizeof info);
+    info[0] = 40, info[1] = info[2] = info[3] = 0;          /* any newer header, read as the 40-byte one */
+    if (hsize > 40) memmove(info + 40, bmi + hsize, table - hsize < sizeof info - 40 ? table - hsize : sizeof info - 40);
+    uint32_t *bits = NULL, hb = hle_gdi_dib_section(info, &bits);
+    if (hb && bits) memcpy(bits, bits_at, bytes);
+    return hb;
+}
+static uint32_t load_bitmap(uint32_t hinst, uint32_t name, int from_file) {
+    if (from_file) {
+        char path[1024];
+        const char *guest = (const char *)hle_ptr(name);
+        if (!guest || !hle_host_path(guest, path, sizeof path)) return 0;
+        FILE *f = fopen(path, "rb");
+        if (!f) return 0;
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        uint8_t *b = n > 54 ? (uint8_t *)malloc((size_t)n) : NULL;
+        uint32_t hb = 0;
+        if (b && fread(b, 1, (size_t)n, f) == (size_t)n && b[0] == 'B' && b[1] == 'M') {
+            uint32_t off = b[10] | b[11] << 8 | b[12] << 16 | (uint32_t)b[13] << 24;
+            hb = off < (uint32_t)n ? bitmap_from_packed(b + 14, (uint32_t)n - 14, b + off) : 0;
+        }
+        free(b);
+        fclose(f);
+        if (hle_filetrace()) fprintf(stderr, "[file] LoadImageA \"%s\" -> 0x%08X\n", guest, hb);
+        return hb;
+    }
+    uint32_t size = 0, r = hle_find_resource(hinst, name, 2);   /* RT_BITMAP */
+    uint32_t data = r ? hle_resource_data(hinst, r, &size) : 0;
+    return data ? bitmap_from_packed((const uint8_t *)hle_ptr(data), size, NULL) : 0;
+}
+static void u_LoadImageA(void) {                         /* (hinst, name, type, cx, cy, flags) */
+    if (A32(2) != 0) RET(0x1C000003u, 6);                /* an icon or a cursor: a placeholder */
+    /* one that cannot be read keeps the placeholder these always answered:
+     * titles already running here treat NULL as fatal */
+    uint32_t hb = load_bitmap(A32(0), A32(1), (A32(5) & LR_LOADFROMFILE) != 0);
+    RET(hb ? hb : 0x1C000003u, 6);
+}
+static void u_LoadBitmapA(void) {                        /* (hinst, name) */
+    uint32_t hb = load_bitmap(A32(0), A32(1), 0);
+    RET(hb ? hb : 0x1C000004u, 2);
+}
+static void u_LoadAcceleratorsA(void) {                  /* (hinst, name): the resource's bytes */
+    uint32_t r = hle_find_resource(A32(0), A32(1), 9), n = 0;   /* RT_ACCELERATOR */
+    uint32_t t = r ? hle_resource_data(A32(0), r, &n) : 0;
+    RET(t && n >= 8 ? t : ACC_NONE, 2);                  /* nonzero: games treat NULL as fatal */
+}
+/* ---- menus ----
+ * A menu is a flat list of items; a popup item carries a submenu handle. Menus
+ * are not drawn (no menu bar on the surface yet), but a game queries and edits
+ * them constantly (enable/check tool items, count, walk submenus), so the model
+ * is real. LoadMenuA parses the classic MENU resource (UTF-16 item text). */
+#define MF_GRAYED     0x0001u
+#define MF_DISABLED   0x0002u
+#define MF_CHECKED    0x0008u
+#define MF_POPUP      0x0010u
+#define MF_BYPOSITION 0x0400u
+#define MF_SEPARATOR  0x0800u
+#define MF_END        0x0080u
+typedef struct { uint32_t id, flags, sub; char text[64]; } mitem;
+typedef struct { int used, n; mitem it[128]; } menu_t;
+#define MAX_MENU 256
+static menu_t g_menu[MAX_MENU];
+#define MENU_BASE 0x4D450000u                            /* 'ME' */
+static menu_t *MENU(uint32_t h) { uint32_t i = h - MENU_BASE; return h >= MENU_BASE && i < MAX_MENU && g_menu[i].used ? &g_menu[i] : NULL; }
+static uint32_t new_menu(void) {
+    for (int i = 0; i < MAX_MENU; i++) if (!g_menu[i].used) { memset(&g_menu[i], 0, sizeof g_menu[i]); g_menu[i].used = 1; return MENU_BASE + (uint32_t)i; }
+    return 0;
+}
+static void menu_add(menu_t *m, uint32_t flags, uint32_t id_or_sub, const char *text) {
+    if (!m || m->n >= 128) return;
+    mitem *it = &m->it[m->n++];
+    it->flags = flags & ~MF_END;
+    if (flags & MF_POPUP) it->sub = id_or_sub; else it->id = id_or_sub;
+    if (text && !(flags & MF_SEPARATOR)) snprintf(it->text, sizeof it->text, "%s", text);
+}
+static mitem *menu_find(menu_t *m, uint32_t id, uint32_t flags) {
+    if (!m) return NULL;
+    if (flags & MF_BYPOSITION) return (int)id < m->n ? &m->it[id] : NULL;
+    for (int i = 0; i < m->n; i++) {
+        if (!m->it[i].sub && m->it[i].id == id) return &m->it[i];
+        if (m->it[i].sub) { mitem *r = menu_find(MENU(m->it[i].sub), id, flags); if (r) return r; }
+    }
+    return NULL;
+}
+/* parse one level of a classic MENU template (UTF-16 text), returning a menu. */
+static uint32_t parse_menu(const uint8_t **pp) {
+    uint32_t h = new_menu(); menu_t *m = MENU(h);
+    const uint8_t *p = *pp;
+    for (;;) {
+        uint16_t flags = (uint16_t)(p[0] | p[1] << 8); p += 2;
+        uint32_t id = 0;
+        if (!(flags & MF_POPUP)) { id = (uint32_t)(p[0] | p[1] << 8); p += 2; }
+        char text[64]; int t = 0;
+        while ((p[0] || p[1]) && t < 63) { text[t++] = (char)p[0]; p += 2; }
+        text[t] = 0; p += 2;                             /* skip the UTF-16 NUL */
+        if (flags & MF_POPUP) { uint32_t sub = parse_menu(&p); menu_add(m, flags, sub, text); }
+        else menu_add(m, flags, id, text);
+        if (flags & MF_END) break;
+    }
+    *pp = p;
+    return h;
+}
+
+static void u_CreateMenu(void)      { RET(new_menu(), 0); }
+static void u_CreatePopupMenu(void) { RET(new_menu(), 0); }
+static void u_DestroyMenu(void)     { menu_t *m = MENU(A32(0)); if (m) m->used = 0; RET(1, 1); }
+static void u_AppendMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(1), A32(2), (A32(1) & MF_POPUP) ? NULL : ASTR(3)); RET(m ? 1u : 0u, 4); }
+static void u_InsertMenuA(void)     { menu_t *m = MENU(A32(0)); menu_add(m, A32(2), A32(3), (A32(2) & MF_POPUP) ? NULL : ASTR(4)); RET(m ? 1u : 0u, 5); } /* appends (position ignored) */
+static void u_ModifyMenuA(void)     { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it) { it->flags = A32(2) & ~(MF_BYPOSITION | MF_END); if (!(A32(2) & MF_POPUP) && ASTR(4)) snprintf(it->text, sizeof it->text, "%s", ASTR(4)); } RET(it ? 1u : 0u, 5); }
+static void u_DeleteMenu(void)      { menu_t *m = MENU(A32(0)); mitem *it = menu_find(m, A32(1), A32(2)); if (it && m) { int i = (int)(it - m->it); memmove(&m->it[i], &m->it[i + 1], (size_t)(m->n - i - 1) * sizeof *it); m->n--; } RET(it ? 1u : 0u, 3); }
+static void u_RemoveMenu(void)      { u_DeleteMenu(); }
+static void u_GetMenuItemCount(void){ menu_t *m = MENU(A32(0)); RET(m ? (uint32_t)m->n : 0xFFFFFFFFu, 1); }
+static void u_GetSubMenu(void)      { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? m->it[p].sub : 0u, 2); }
+static void u_GetMenuItemID(void)   { menu_t *m = MENU(A32(0)); int p = (int)A32(1); RET(m && p >= 0 && p < m->n ? (m->it[p].sub ? 0xFFFFFFFFu : m->it[p].id) : 0xFFFFFFFFu, 2); }
+static void u_CheckMenuItem(void)   { mitem *it = menu_find(MENU(A32(0)), A32(1), A32(2)); uint32_t old = it ? (it->flags & MF_CHECKED) : 0xFFFFFFFFu; if (it) { if (A32(2) & MF_CHECKED) it->flags |= MF_CHECKED; else it->flags &= ~MF_CHECKED; } RET(old, 3); }
+static void u_EnableMenuItem(void)  { mitem *it = menu_find(MENU(A32(0)), A32(1), A32(2)); uint32_t old = it ? (it->flags & (MF_GRAYED | MF_DISABLED)) : 0xFFFFFFFFu; if (it) { it->flags &= ~(MF_GRAYED | MF_DISABLED); it->flags |= A32(2) & (MF_GRAYED | MF_DISABLED); } RET(old, 3); }
+static void u_GetMenuState(void)    { mitem *it = menu_find(MENU(A32(0)), A32(1), A32(2)); RET(it ? it->flags : 0xFFFFFFFFu, 3); }
+static void u_CheckMenuRadioItem(void) { menu_t *m = MENU(A32(0)); for (uint32_t id = A32(1); m && id <= A32(2); id++) { mitem *it = menu_find(m, id, A32(4)); if (it) { if (id == A32(3)) it->flags |= MF_CHECKED; else it->flags &= ~MF_CHECKED; } } RET(1, 5); }
+static void u_SetMenu(void)         { win_t *x = W(A32(0)); if (x) x->menu = A32(1); RET(1, 2); }
+static void u_DrawMenuBar(void)     { RET(1, 1); }
+static void u_HiliteMenuItem(void)  { RET(1, 4); }
+static void u_TrackPopupMenu(void)  { RET(0, 7); }       /* no selection (not drawn yet) */
+static void u_LoadMenuA(void) {                          /* (hModule, lpMenuName) */
+    uint32_t hr = hle_find_resource(A32(0), A32(1), 4 /* RT_MENU */);
+    if (!hr) RET(0, 2);
+    uint32_t data = hle_resource_data(A32(0), hr, NULL);
+    if (!data) RET(0, 2);
+    const uint8_t *p = (const uint8_t *)hle_ptr(data);
+    uint16_t ver = (uint16_t)(p[0] | p[1] << 8);
+    if (ver != 0) RET(0, 2);                             /* MENUEX (version 1) not handled */
+    p += 4;                                              /* MENUHEADER: version, headerSize (both 0) */
+    RET(parse_menu(&p), 2);
+}
 
 /* RECTs */
 static void u_CopyRect(void)     { uint32_t d=A32(0), s=A32(1); if(d&&s){MEM32(d)=MEM32(s);MEM32(d+4)=MEM32(s+4);MEM32(d+8)=MEM32(s+8);MEM32(d+12)=MEM32(s+12);} RET(1,2); }
@@ -1918,6 +2297,7 @@ static void u_PtInRect(void) {                           /* (rect, POINT by valu
     int x = (int)A32(1), y = (int)A32(2);
     RET(r && x >= (int)MEM32(r) && x < (int)MEM32(r + 8) && y >= (int)MEM32(r + 4) && y < (int)MEM32(r + 12), 3);
 }
+static void u_EqualRect(void) { uint32_t a = A32(0), b = A32(1); RET(a && b && MEM32(a) == MEM32(b) && MEM32(a+4) == MEM32(b+4) && MEM32(a+8) == MEM32(b+8) && MEM32(a+12) == MEM32(b+12), 2); }
 static void u_IsRectEmpty(void) { uint32_t r = A32(0); RET(!r || (int)MEM32(r + 8) <= (int)MEM32(r) || (int)MEM32(r + 12) <= (int)MEM32(r + 4), 1); }
 static void u_IntersectRect(void) {                      /* (dst, a, b) */
     uint32_t d = A32(0), a = A32(1), b = A32(2);
@@ -1953,15 +2333,12 @@ static void u_DrawTextA(void) {                          /* (hdc, text, n, rect,
 
 /* wsprintfA is cdecl: the caller pops, so only the return address goes. */
 static void u_wsprintfA(void) {
-    char *out = ASTR(0);
-    const char *fmt = ASTR(1);
-    int n = hle_vsnprintf_guest(out, 1024, fmt ? fmt : "", g_esp + 12);   /* the arguments: 4-byte slots after fmt */
-    RET((uint32_t)(n < 0 ? 0 : n > 1023 ? 1023 : n), 0);
+    int n = hle_guest_format(ASTR(0), 1024, ASTR(1), g_esp + 12);   /* the arguments follow the format on the stack */
+    RET((uint32_t)n, 0);
 }
 static void u_wvsprintfA(void) {
-    char *out = ASTR(0);
-    int n = hle_vsnprintf_guest(out, 1024, ASTR(1) ? ASTR(1) : "", A32(2));
-    RET((uint32_t)(n < 0 ? 0 : n > 1023 ? 1023 : n), 3);
+    int n = hle_guest_format(ASTR(0), 1024, ASTR(1), A32(2));
+    RET((uint32_t)n, 3);
 }
 
 /* Message boxes print, and answer the first button. */
@@ -1972,8 +2349,8 @@ static void u_MessageBoxA(void) {
 }
 static void u_MessageBoxIndirectA(void) {
     uint32_t p = A32(0);
-    fprintf(stderr, "[MessageBox] %s: %s\n", MEM32(p + 12) ? (const char *)G2H(MEM32(p + 12)) : "",
-            MEM32(p + 8) ? (const char *)G2H(MEM32(p + 8)) : "");
+    fprintf(stderr, "[MessageBox] %s: %s\n", MEM32(p + 12) ? (const char *)hle_ptr(MEM32(p + 12)) : "",
+            MEM32(p + 8) ? (const char *)hle_ptr(MEM32(p + 8)) : "");
     RET(1, 1);
 }
 
@@ -2005,14 +2382,43 @@ uint32_t hle_first_hwnd(void) {
     return 0;
 }
 
+/* RegisterWindowMessageA: intern a message name to a unique id in the
+ * 0xC000.. range (what Windows gives these). MFC leans on it for its own
+ * internal messages; same name -> same id across the process. */
+static struct { char name[64]; } g_winmsg[256];
+static int g_winmsg_n;
+static void u_RegisterWindowMessageA(void) {
+    const char *s = ASTR(0);
+    if (!s) RET(0, 1);
+    for (int i = 0; i < g_winmsg_n; i++) if (!strcmp(g_winmsg[i].name, s)) RET(0xC000u + (uint32_t)i, 1);
+    if (g_winmsg_n < 256) { snprintf(g_winmsg[g_winmsg_n].name, 64, "%s", s); RET(0xC000u + (uint32_t)g_winmsg_n++, 1); }
+    RET(0xC000u, 1);
+}
+
+static void u_SetMessageQueue(void) { RET(1, 1); }       /* obsolete since Win32; always succeeds */
+
 const win32hle_shim win32hle_user32[] = {
+    { "RegisterWindowMessageA", u_RegisterWindowMessageA },
+    { "SetMessageQueue", u_SetMessageQueue },
+    { "SetWindowsHookExA", u_SetWindowsHookExA }, { "SetWindowsHookExW", u_SetWindowsHookExA },
+    { "UnhookWindowsHookEx", u_UnhookWindowsHookEx }, { "CallNextHookEx", u_CallNextHookEx },
     { "CopyRect", u_CopyRect }, { "SetRectEmpty", u_SetRectEmpty }, { "SetRect", u_SetRect },
     { "OffsetRect", u_OffsetRect }, { "InflateRect", u_InflateRect }, { "PtInRect", u_PtInRect },
+    { "EqualRect", u_EqualRect },
     { "IsRectEmpty", u_IsRectEmpty }, { "IntersectRect", u_IntersectRect }, { "UnionRect", u_UnionRect },
     { "AdjustWindowRect", u_AdjustWindowRect }, { "AdjustWindowRectEx", u_AdjustWindowRectEx },
     { "FindWindowA", u_FindWindowA }, { "LoadIconA", u_LoadIconA }, { "LoadCursorA", u_LoadCursorA },
     { "LoadImageA", u_LoadImageA }, { "LoadBitmapA", u_LoadBitmapA }, { "LoadAcceleratorsA", u_LoadAcceleratorsA },
     { "LoadMenuA", u_LoadMenuA }, { "TranslateAcceleratorA", u_TranslateAcceleratorA },
+    { "CreateMenu", u_CreateMenu }, { "CreatePopupMenu", u_CreatePopupMenu }, { "DestroyMenu", u_DestroyMenu },
+    { "AppendMenuA", u_AppendMenuA }, { "InsertMenuA", u_InsertMenuA }, { "ModifyMenuA", u_ModifyMenuA },
+    { "DeleteMenu", u_DeleteMenu }, { "RemoveMenu", u_RemoveMenu }, { "GetMenuItemCount", u_GetMenuItemCount },
+    { "GetSubMenu", u_GetSubMenu }, { "GetMenuItemID", u_GetMenuItemID }, { "CheckMenuItem", u_CheckMenuItem },
+    { "EnableMenuItem", u_EnableMenuItem }, { "GetMenuState", u_GetMenuState }, { "CheckMenuRadioItem", u_CheckMenuRadioItem },
+    { "SetMenu", u_SetMenu }, { "DrawMenuBar", u_DrawMenuBar }, { "HiliteMenuItem", u_HiliteMenuItem },
+    { "TrackPopupMenu", u_TrackPopupMenu },
+    { "GetCursor", u_GetCursor }, { "OpenClipboard", u_OpenClipboard }, { "CloseClipboard", u_CloseClipboard },
+    { "EmptyClipboard", u_EmptyClipboard }, { "SetClipboardData", u_SetClipboardData }, { "GetClipboardData", u_GetClipboardData },
     { "SetCursor", u_SetCursor }, { "ShowCursor", u_ShowCursor }, { "ClipCursor", u_ClipCursor },
     { "GetCursorPos", u_GetCursorPos }, { "SetCursorPos", u_SetCursorPos },
     { "GetDesktopWindow", u_GetDesktopWindow }, { "GetParent", u_GetParent }, { "GetWindow", u_GetWindow },
@@ -2024,6 +2430,8 @@ const win32hle_shim win32hle_user32[] = {
     { "BringWindowToTop", u_BringWindowToTop }, { "EnableWindow", u_EnableWindow },
     { "IsWindowEnabled", u_IsWindowEnabled }, { "IsWindowVisible", u_IsWindowVisible }, { "IsWindow", u_IsWindow },
     { "SetWindowPos", u_SetWindowPos }, { "MoveWindow", u_MoveWindow },
+    { "BeginDeferWindowPos", u_BeginDeferWindowPos }, { "DeferWindowPos", u_DeferWindowPos },
+    { "EndDeferWindowPos", u_EndDeferWindowPos },
     { "SetWindowLongA", u_SetWindowLongA }, { "GetWindowLongA", u_GetWindowLongA },
     { "GetWindowContextHelpId", u_GetWindowContextHelpId }, { "GetMenu", u_GetMenu },
     { "GetSystemMetrics", u_GetSystemMetrics }, { "GetClientRect", u_GetClientRect },
@@ -2037,11 +2445,13 @@ const win32hle_shim win32hle_user32[] = {
     { "RegisterClassA", u_RegisterClassA }, { "RegisterClassExA", u_RegisterClassExA },
     { "GetClassInfoA", u_GetClassInfoA }, { "GetClassNameA", u_GetClassNameA },
     { "CreateWindowExA", u_CreateWindowExA }, { "DefWindowProcA", u_DefWindowProcA },
+    { "DefFrameProcA", u_DefFrameProcA }, { "DefMDIChildProcA", u_DefMDIChildProcA },
     { "CallWindowProcA", u_CallWindowProcA }, { "ShowWindow", u_ShowWindow },
     { "CloseWindow", u_CloseWindow }, { "DestroyWindow", u_DestroyWindow },
     { "SetWindowTextA", u_SetWindowTextA }, { "GetWindowTextA", u_GetWindowTextA },
     { "GetWindowTextLengthA", u_GetWindowTextLengthA },
     { "PostMessageA", u_PostMessageA }, { "PostQuitMessage", u_PostQuitMessage },
+    { "PostThreadMessageA", u_PostThreadMessageA }, { "MsgWaitForMultipleObjects", u_MsgWaitForMultipleObjects },
     { "GetMessageA", u_GetMessageA }, { "PeekMessageA", u_PeekMessageA }, { "WaitMessage", u_WaitMessage },
     { "TranslateMessage", u_TranslateMessage }, { "DispatchMessageA", u_DispatchMessageA },
     { "SendMessageA", u_SendMessageA },

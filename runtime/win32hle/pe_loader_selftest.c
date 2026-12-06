@@ -2,8 +2,8 @@
  * pe_loader_selftest.c - builds a minimal but real PE32 in memory (one section,
  * two KERNEL32 imports, one HIGHLOW base relocation), writes it to a temp file,
  * then maps / binds / relocates it and checks each step. Proves the loader with
- * no game binary. Build -m32 -no-pie so the image's ImageBase (0x00400000) is
- * free to map fixed.
+ * no game binary. Flat, build -m32 -no-pie so the image's ImageBase
+ * (0x00400000) is free to map fixed; based, it is free in guest memory.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -120,7 +120,7 @@ int main(void) {
 
     int unresolved = recomp_pe_bind(&img, hle_resolve);
     ok("all imports resolved",   unresolved == 0);
-    uint32_t *iat = (uint32_t *)G2H(img.base + RVA_IAT);
+    uint32_t *iat = (uint32_t *)hle_ptr(img.base + RVA_IAT);
     ok("IAT[0] -> GetTickCount shim", iat[0] == hle_resolve("GetTickCount") && iat[0] != 0);
     ok("IAT[1] -> HeapAlloc shim",    iat[1] == hle_resolve("HeapAlloc")    && iat[1] != 0);
 

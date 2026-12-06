@@ -16,16 +16,21 @@ import json
 # never been the paths -- so it did not import at all, and every project forked
 # it instead of using it.
 _TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Compared normalised: a driver that already put tools/pe on the path as
+# `G:/x/pcrecomp/tools\pe` or `..\pcrecomp\tools\pe` would otherwise get a
+# second copy at the front, ahead of its own tools/, and pe/rebase.py shadowed
+# the project's tools/rebase.py (Kiss and Shogo: `cannot import name 'MODULES'`).
+_have = {os.path.normcase(os.path.abspath(p)) for p in sys.path}
 for _d in ('pe', 'lift', 'disasm'):
     _p = os.path.join(_TOOLS, _d)
-    if _p not in sys.path:
+    if os.path.normcase(_p) not in _have:
         sys.path.insert(0, _p)
 
 import lift32
 from pe_analyze import analyze_pe, build_iat_map
 from lift32 import Lifter
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_CS
 from disasm32 import decode
 
 
@@ -243,8 +248,174 @@ def push_return_label(insn, nxt, leaders, body=()):
     return None
 
 
+# Flags are machine state: a `jmp` from one lifted body into another (an
+# optimiser's shared tail, Windows 2000 ntdll's LdrpSnapThunk jumping to
+# `sbb ecx, ecx; sbb ecx, -1` inside LdrpNameToOrdinal's body) carries them,
+# and RECOMP_CALL / RECOMP_ITAIL store them on the way out. A body whose entry
+# reads a flag before anything sets one reloads them; with fresh locals that
+# sbb read CF 0, every export lookup's hint check failed, and the guest's own
+# loader could not find MSVCRT!longjmp.
+_FLAG_READ = ('adc', 'sbb', 'rcl', 'rcr', 'pushfd', 'pushf', 'lahf', 'cmc', 'into', 'loope', 'loopne')
+_FLAG_WRITE = ('cmp', 'test', 'add', 'sub', 'and', 'or', 'xor', 'neg', 'clc', 'stc', 'sahf', 'popfd', 'popf',
+               'bt', 'bts', 'btr', 'btc', 'cmpxchg', 'xadd', 'imul', 'mul', 'scasb', 'scasd', 'cmpsb', 'cmpsd')
+
+
+def entry_reads_flags(instructions):
+    for ins in instructions[:32]:
+        m = ins.mnemonic
+        if m in _FLAG_READ or m.startswith(('set', 'cmov')) or (m.startswith('j') and m not in ('jmp', 'jecxz', 'jcxz')):
+            return True
+        if m in _FLAG_WRITE or m.startswith(('call', 'ret', 'jmp')):
+            return False
+    return False
+
+
+# ---- LIFT32_ABI: the callee-saved register plan (after XRC's x_abi_plan) ----
+# RECOMP_CALL reloads all eight registers from the globals after the callee
+# returns. Compiled code keeps ebx esi edi ebp for its caller, and where that
+# is proven the caller keeps its own locals for them instead (RECOMP_CALL_K):
+# four loads fewer a call, and the C compiler knows their values across it.
+#
+# LIFT32_ABI=<file>: every body lift_function_linear sees is scanned and the
+# scans are written to <file> at exit; when <file> already exists (a previous
+# run of the same lift), its plan is used. So: lift twice. A body keeps r when,
+# on every path from its entry, r is pushed before it is written and popped
+# back at most once (a must-analysis over its own CFG), and every direct
+# callee and tail target keeps r too: a greatest fixpoint, as XRC's (which
+# also lets a push around the call excuse its callee; not here, since an
+# argument push looks the same). Indirect calls and jumps are trusted, as there.
+# A target nothing scanned keeps nothing. RECOMP_ABI_CHECK checks every claim
+# at run time (native32 recomp_abi_violation).
+_ABI_PATH = os.environ.get('LIFT32_ABI')
+_ABI_REGS = {'ebx': 1, 'esi': 2, 'edi': 4, 'ebp': 8}
+_ABI_REC = {}            # this run: va -> [own, [callee, ...], [tail, ...], hash]
+_ABI_KEEP = {}           # the plan: va -> mask
+_ABI_HASH = {}
+_ABI_STALE = []
+
+
+def _abi_fixpoint(rec):
+    keep = {va: r[0] for va, r in rec.items()}
+    changed = True
+    while changed:
+        changed = False
+        for va, (own, calls, tails, _h) in rec.items():
+            k = keep[va]
+            for c in calls:
+                k &= keep.get(c, 0)
+            for t in tails:
+                k &= keep.get(t, 0)
+            if k != keep[va]:
+                keep[va], changed = k, True
+    return keep
+
+
+if _ABI_PATH and os.path.exists(_ABI_PATH):
+    _rec = {int(k): v for k, v in json.load(open(_ABI_PATH)).items()}
+    _ABI_KEEP = {va: k for va, k in _abi_fixpoint(_rec).items() if k}
+    _ABI_HASH = {va: r[3] for va, r in _rec.items()}
+    del _rec
+
+
+def _abi_write():
+    json.dump({str(k): v for k, v in _ABI_REC.items()}, open(_ABI_PATH, 'w'))
+    print('[*] LIFT32_ABI: %d bodies scanned, %d keep a callee-saved register (plan %s)'
+          % (len(_ABI_REC), sum(1 for m in _abi_fixpoint(_ABI_REC).values() if m), _ABI_PATH))
+    if _ABI_STALE:
+        print('[!] LIFT32_ABI: %d bodies changed since the plan was made (first 0x%08X): lift again'
+              % (len(_ABI_STALE), _ABI_STALE[0]))
+
+
+if _ABI_PATH:
+    import atexit
+    atexit.register(_abi_write)
+
+
+def _abi_writes(insn):
+    """The callee-saved registers an instruction writes (bits as _ABI_REGS)."""
+    m = insn.mnemonic.split()[-1]
+    w = 0
+    for op in insn.operands:
+        if op.type == 1 and op.access & 2:          # X86_OP_REG, CS_AC_WRITE
+            w |= _ABI_REGS.get(lift32.reg_name(op.reg), 0)
+    if m[:4] in ('movs', 'stos', 'lods', 'scas', 'cmps') or m[:3] in ('ins', 'out'):
+        w |= 6
+    if m == 'cpuid':
+        w |= 1
+    if m == 'enter':
+        w |= 8
+    return w
+
+
+def abi_scan(instructions, va, leaders=()):
+    """[own, calls, tails, hash] for one body: see LIFT32_ABI."""
+    import hashlib
+    idx = {i.address: k for k, i in enumerate(instructions)}
+    local = [idx[a] for a in set(leaders) | {t for i in instructions if i.is_jump
+                                              for t in [i.get_branch_target()] if t is not None} if a in idx]
+    calls, tails, own = [], set(), 0xF
+    state = {}                      # k -> registers pushed (and not yet popped) on every path to it
+    work = [(idx[va], 0)] if va in idx else []
+    while work:
+        k, p = work.pop()
+        if k in state:
+            if state[k] & p == state[k]:
+                continue
+            p &= state[k]
+        state[k] = p
+        i = instructions[k]
+        m = i.mnemonic.split()[-1]
+        r = _ABI_REGS.get(i.op_str.strip())
+        if m == 'push' and r:
+            p |= r
+        elif m == 'pushal' or m == 'pushad':
+            p |= 0xF
+        elif m == 'pop' and r:
+            own &= ~(r & ~p)
+            p &= ~r
+        elif m in ('popal', 'popad'):
+            own &= p
+            p = 0
+        elif m == 'leave':
+            own &= ~(8 & ~p)
+            p &= ~8
+        elif (m == 'mov' and i.op_str.split(', ')[:1] * 2 == i.op_str.split(', ')) or (
+                m == 'lea' and i.op_str == '%s, [%s]' % ((i.op_str.split(',')[0],) * 2)):
+            pass                                    # mov edi, edi / lea esi, [esi]: no-ops
+        else:
+            own &= ~(_abi_writes(i) & ~p)
+        succ = []
+        tgt = i.get_branch_target() if (i.is_jump or i.is_call) else None
+        if i.is_ret or m in ('int3', 'hlt', 'ud2'):
+            pass
+        elif i.is_call:
+            if tgt is not None:
+                calls.append(tgt)
+            succ.append(i.end_address)
+        elif i.is_uncond_jump:
+            if tgt is None and i.operands and i.operands[0].type == X86_OP_MEM and \
+                    i.operands[0].mem.base == 0 and i.operands[0].mem.index == 0:
+                tails.add(0)                        # jmp [import]: an import thunk keeps nothing
+            elif tgt is None:                       # (w2k calc's jmp [_EH_prolog] set ebp)
+                succ += [instructions[j].address for j in local]   # a switch: trusted, as XRC
+            else:
+                succ.append(tgt)
+        else:
+            if i.is_cond_jump and tgt is not None:
+                succ.append(tgt)
+            succ.append(i.end_address)
+        for a in succ:
+            if a in idx:
+                work.append((idx[a], p))
+            else:
+                tails.add(a)                        # leaves the body: a tail call
+    h = hashlib.md5(b''.join(i.address.to_bytes(4, 'little') + i.bytes for i in instructions)).hexdigest()[:12]
+    return [own, sorted(set(calls)), sorted(tails), h]
+
+
 def lift_function_linear(lifter, name, instructions, leaders, func_start,
-                         indirect_targets=None, eh_resume=None):
+                         indirect_targets=None, eh_resume=None, alias_entries=None,
+                         eh_off=None):
     """Lift a linearly-disassembled function to C code.
 
     The preamble comes from `lift32.FUNCTION_LOCALS`, not from a list written
@@ -268,7 +439,17 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     `eh_resume`: where this function continues after one of its own catch
     blocks (eh32.resume_points). Those become labels in the local dispatch and
     the body gets a landing pad (RECOMP_EH_ENTER) that the runtime longjmps to
-    on a caught guest throw (runtime/native32/eh32.c).
+    on a caught guest throw (runtime/native32/eh32.c). With `eh_off` (the
+    second half of eh32.frame()) the pad is an MSVC exception frame's,
+    RECOMP_EH_FRAME: the runtime also takes a guest handler's indirect call
+    or jump to one of these addresses back into it (an __except block, a
+    catch's continuation reached by the guest's own frame handler).
+
+    `alias_entries`: addresses inside this body that are also entries (catalog
+    aliases). Each gets a label and a case in the local dispatch, and the
+    prologue jumps there when g_alias_entry names it; `alias_stub` writes the
+    entry function that sets it. Lifting each alias as its own body instead
+    copies the rest of this one: on Rise of Legends that was 75% of the C.
     """
     va = func_start & 0xFFFFFFFF
     lines = [f'void {name}(void) {{']
@@ -276,13 +457,32 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         lines.append(f'    {decl}')
     lines.append('    RECOMP_REGS_LOCALS')   # empty unless RECOMP_LOCAL_REGS
     lines.append(f'    RECOMP_ENTER(0x{va:08X}u);')
+    if entry_reads_flags(instructions):
+        lines.append('    RECOMP_FLAGS_IN();   /* the entry reads flags its caller or jumper set */')
     eh = sorted(a for a in (eh_resume or ()) if a in {i.address for i in instructions})
-    if eh:
+    if eh and eh_off is not None:
+        lines.append('    static const uint32_t _eh_at[] = { %s, 0 };'
+                     % ', '.join('0x%08Xu' % a for a in eh))
+        lines.append('    RECOMP_EH_FRAME(%du, _eh_at);' % eh_off)
+    elif eh:
         lines.append('    RECOMP_EH_ENTER();')
+    if eh:
         leaders = set(leaders) | set(eh)
+    aliases = sorted(a for a in (alias_entries or ()) if a in {i.address for i in instructions})
+    if aliases:
+        lines.append('    if (g_alias_entry) { RECOMP_FLAGS_IN(); _itail_tgt = g_alias_entry; g_alias_entry = 0; goto _ljump; }')
+        leaders = set(leaders) | set(aliases)
     lines.append('')
 
     lifter._flag_state = None
+    lifter._seg_fn = (lifter.seg_function(instructions)   # LIFT32_W9X: reloads ds/es
+                      or (lifter.dos and lifter.ds_function(instructions)))   # DOS: loads ds
+    # LIFT32_W9X: every function addresses its stack through ss's base, not
+    # only those that load ss: kernel32's 16->32 dispatcher (0xBFF71903) runs
+    # its first pushes on the 16-bit caller's stack and loads ss in a block
+    # catalogued as another function. ponytail: one add per stack access;
+    # SS_BASE is 0 on a flat stack.
+    lifter._ss_fn = lift32.W9X
 
     # An indirect jump inside a function (a switch/jump table) can compute a
     # target that lands on ANY instruction in it, so when one is present every
@@ -312,7 +512,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     # TEST_Z of an unrelated `and` just above it (Nocturne's window procedure
     # never saw a WM_CHAR). Forget it there; the jcc reads _flag_k at runtime.
     targets = {t for i in instructions if i.is_jump
-               for t in [i.get_branch_target()] if t is not None} | set(eh)
+               for t in [i.get_branch_target()] if t is not None} | set(eh) | set(aliases)
 
     # A gap inside the body: instruction k can fall through, but the next one
     # emitted is not at its end, because the extent walk stopped there (a
@@ -331,8 +531,40 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
                 and cur.mnemonic not in ('int3', 'hlt')):
             gaps[k] = cur.end_address
     leaders = set(leaders) | {a for a in gaps.values() if a in addrs}
+    # A gap's landing is a join point too: the textually preceding instruction is not the one
+    # the goto comes from. Win98 shell32 0x7FCB4EB4 `cmp eax,0x32` jumped past an overlapping
+    # decode (`clc; xor dh,...` at 4EB5) to the `je` at 4EB7, which then tested TEST_Z of that
+    # xor's static state: a .lnk file's pidl was classed "Directory".
+    targets |= {a for a in gaps.values() if a in addrs}
     body_addrs = addrs
 
+    if _ABI_PATH and not lift32.W9X:
+        scan = _ABI_REC[va] = abi_scan(instructions, va, leaders)
+        if va in _ABI_HASH and _ABI_HASH[va] != scan[3]:
+            _ABI_STALE.append(va)
+        lifter.abi_keep = _ABI_KEEP
+
+    # LIFT32_W9X: `push L; ...; ret` with L in this body is a jump to L, not a
+    # return (Windows 98 kernel32 runs an inline finally that way: 0xBFF850F4
+    # pushes 0xBFF85117 and the block ends in a bare `ret`). A lifted `ret`
+    # returns from the C function, so it left the frame on the stack and the
+    # service thread's APC loop overflowed its stack. Each such L gets a label,
+    # and every bare `ret` here first checks the stack top against them.
+    push_ret, push_ret_far = set(), set()
+    if lift32.W9X:
+        for k, i in enumerate(instructions):
+            nxt_i = instructions[k + 1] if k + 1 < len(instructions) else None
+            if i.mnemonic == 'push' and not (nxt_i is not None and nxt_i.mnemonic == 'jmp'):
+                t = i.get_branch_target()
+                if t is not None and t in addrs and t != i.end_address:
+                    push_ret.add(t)
+                elif t is not None and lifter.lifted is not None and t in lifter.lifted and t > va:
+                    push_ret_far.add(t)   # the catalog made the continuation its own entry
+    leaders = set(leaders) | push_ret
+    targets |= push_ret
+
+    lifter._branch_targets = targets | leaders
+    lifter._body_addrs = addrs
     skip = False
     for k, insn in enumerate(instructions):
         if label_all or insn.address in leaders:
@@ -360,7 +592,17 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         tgt = insn.get_branch_target() if insn.is_jump else None
         if tgt is not None and tgt <= insn.address and tgt in addrs:
             lines.append('    RECOMP_BACKEDGE();')
+        if (push_ret or push_ret_far) and insn.mnemonic in ('ret', 'retn') and not insn.op_str:
+            for t in sorted(push_ret):
+                lines.append(f'    if (MEM32(esp) == 0x{t:08X}u) {{ esp += 4; goto L_{t:08X}; }} /* push 0x{t:08X}; ret */')
+            for t in sorted(push_ret_far):
+                lines.append(f'    if (MEM32(esp) == 0x{t:08X}u) {{ esp += 4; RECOMP_FLAGS_OUT(); RECOMP_ITAIL(0x{t:08X}u); return; }} /* push 0x{t:08X}; ret */')
         for line in lifter.lift_instruction(insn):
+            if lifter._ss_fn:   # pushes and pops through ss's base (recomp_types.h PUSH32_SS)
+                line = (line.replace('PUSH32(esp,', 'PUSH32_SS(esp,').replace('PUSH16(esp,', 'PUSH16_SS(esp,')
+                        .replace('POP32(esp,', 'POP32_SS(esp,').replace('POP32_VAL(esp)', 'POP32_SS_VAL(esp)')
+                        .replace('POP16_VAL(esp)', 'POP16_SS_VAL(esp)')
+                        .replace('RECOMP_CALL(', 'RECOMP_CALL_SS(').replace('RECOMP_ICALL(', 'RECOMP_ICALL_SS('))
             lines.append(f'    {line}')
         if k in gaps:
             t = gaps[k]
@@ -390,7 +632,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     defined = sorted(set(re.findall(r'(?m)^\s*(L_[0-9A-Fa-f]{8})\s*:', body)))
     indirect = [i for i, l in enumerate(lines)
                 if 'RECOMP_ITAIL(' in l and 'RECOMP_ITAIL(0x' not in l]
-    if (indirect or eh) and defined:
+    if (indirect or eh or aliases) and defined:
         for i in indirect:
             m = re.search(r'RECOMP_ITAIL\((.+?)\);\s*return;', lines[i])
             if m:
@@ -400,7 +642,7 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
         lines.append('    switch (_itail_tgt) {')
         cases = ([] if not indirect else defined if indirect_targets is None else
                  [lbl for lbl in defined if int(lbl[2:], 16) in indirect_targets])
-        cases = sorted(set(cases) | {f'L_{a:08X}' for a in eh})
+        cases = sorted(set(cases) | {f'L_{a:08X}' for a in eh} | {f'L_{a:08X}' for a in aliases})
         for lbl in cases:
             lines.append(f'      case 0x{int(lbl[2:], 16):08X}u: goto {lbl};')
         lines.append('      default: RECOMP_ITAIL(_itail_tgt); return;')
@@ -418,8 +660,20 @@ def lift_function_linear(lifter, name, instructions, leaders, func_start,
     lines.append(f'    {leave}RECOMP_REGS_OUT();')
     lines.append('}')
     out = re.sub(r'\breturn;', '{ %sRECOMP_REGS_OUT(); return; }' % leave, '\n'.join(lines))
+    # x87 slots through _ST(i)/_STI(i) (recomp_types.h): the ring's st(i),
+    # or under RECOMP_X87_LOCAL a local while the function pushed it
+    out = re.sub(r'(?<![\w])_st\[(\d+)\]', r'_ST(\1)', out)
+    out = re.sub(r'(?<![\w])g_st_i64\[(\d+)\]', r'_STI(\1)', out)
     return re.sub(r'CMP_(\w+)\(_fpu_cmp\)',
                   lambda m: f'((_fpu_cmp) {FPU_CMP.get(m.group(1), "==")} 0)', out)
+
+
+def alias_stub(name, va, parent):
+    """The entry function for an alias whose code lifts inside `parent`
+    (lift_function_linear's alias_entries): enter the parent at `va`. The
+    alias was reached by a call or a dispatch like any entry, so this is a
+    plain C call, and the parent's `ret` on that path is the alias's own."""
+    return 'void %s(void) { g_alias_entry = 0x%08Xu; %s(); }\n' % (name, va & 0xFFFFFFFF, parent)
 
 
 def write_chunk(output_dir, file_idx, funcs):
@@ -443,13 +697,25 @@ EXTENT_REACH = 0x40000      # cap on how far one function's body may reach
 BACK_REACH = 0x100          # ...and how far below its entry a chunk may sit
 
 
-def _jump_table(ins, code, code_start, lo, hi, limit=1024):
-    """Arms of `jmp dword ptr [reg*4 + table]`, read while they land in [lo, hi)."""
+def _jump_table(ins, code, code_start, lo, hi, limit=1024, read=None):
+    """Arms of `jmp dword ptr [reg*4 + table]`, read while they land in [lo, hi).
+
+    read(va, n), when given, reads a table outside `code`: CodeWarrior keeps
+    its switch tables in .data, and an unread table left the arms out of the
+    body, each lifted as an entry of its own that jumped back in through the
+    dispatcher -- one host stack frame per character its strtoul scanned,
+    until the stack ran out (Tribes 2, 0x006D0EF0)."""
     if not ins.operands or ins.operands[0].type != X86_OP_MEM:
         return []
     mem = ins.operands[0].mem
-    if mem.base or not mem.index or mem.scale != 4:
+    # or a byte-offset index into a cs: table (user32 0xBFF55BDA: `jmp cs:[edx + table]`)
+    cs_bytes = mem.segment == X86_REG_CS and mem.base and not mem.index
+    if not cs_bytes and (mem.base or not mem.index or mem.scale != 4):
         return []
+    disp = mem.disp & 0xFFFFFFFF
+    if read is not None and not 0 <= disp - code_start < len(code):
+        buf = read(disp - 64, 64 + 4 * limit) or b''
+        return _jump_table(ins, buf, disp - 64, lo, hi, limit) if len(buf) > 64 else []
     # A table's first entries can be unused: CRT memmove indexes one with
     # `edi & 3` on a path where that is never 0, and its slot 0 overlaps the
     # bytes of the jmp before it. Stopping at the first bad entry lost every
@@ -480,9 +746,14 @@ def _jump_table(ins, code, code_start, lo, hi, limit=1024):
     # jmp through the same table reads the same dword (CRT memcpy's backward
     # copy: Hover! 0x00440489, SimCity 2000 0x0048ECB1), so the test is where
     # the entry points, not which jmp is reading.
+    #
+    # How far down: a signed char index reaches -128. Borland's hand-written
+    # preprocessor lexer does `movsx eax, byte [class + c]; jg ...; jmp cs:[eax*4
+    # + table]` with 35 arms below the base; a 64-byte cap kept 16 of them and
+    # the rest ran as unresolved ITAILs forever (BCC 5.5 bcc32, 0x0048E222).
     table_end = at + code_start          # where the upward scan stopped
     at = base - 4
-    while at >= 0 and base - at <= 64:
+    while at >= 0 and base - at <= 128 * 4:
         t = int.from_bytes(code[at:at + 4], 'little')
         if not lo <= t < hi or at + code_start <= t < table_end:
             break
@@ -491,8 +762,39 @@ def _jump_table(ins, code, code_start, lo, hi, limit=1024):
     return arms
 
 
+def _computed_jump(recent, lo, hi):
+    """Targets of `and r, M; ...; neg r; add r, imm; jmp r`: imm - 0 .. imm - M.
+
+    AMD's MMX memcpy (memcpy_amd, inlined as appMemcpy into every Unreal
+    Engine 2 module) copies the odd tail with a run of one-byte movsb/movsd
+    and enters the run part-way by computing the address: `and ecx, 7`, `neg
+    ecx`, `add ecx, <end of run>`, `jmp ecx`. Nothing branches to the run, so
+    the walk never reached it and every tail copy was an unresolved ITAIL
+    (Unreal Tournament 2004's Core.dll, 0x101011CE). The targets are exact:
+    one byte per step, from the end of the run back M bytes. `recent` is the
+    instructions before the jmp and the jmp, oldest first."""
+    if len(recent) < 4:
+        return []
+    jmp, add, neg = recent[-1], recent[-2], recent[-3]
+    if not (jmp.operands and jmp.operands[0].type == X86_OP_REG and add.mnemonic == 'add'
+            and neg.mnemonic == 'neg' and len(add.operands) == 2
+            and add.operands[0].type == X86_OP_REG and add.operands[1].type == X86_OP_IMM
+            and add.operands[0].reg == jmp.operands[0].reg and neg.operands
+            and neg.operands[0].type == X86_OP_REG and neg.operands[0].reg == jmp.operands[0].reg):
+        return []
+    reg, end = jmp.operands[0].reg, add.operands[1].imm & 0xFFFFFFFF
+    for ins in reversed(recent[:-3]):
+        if (ins.mnemonic == 'and' and len(ins.operands) == 2 and ins.operands[0].type == X86_OP_REG
+                and ins.operands[0].reg == reg and ins.operands[1].type == X86_OP_IMM):
+            m = ins.operands[1].imm & 0xFFFFFFFF
+            if m < 64 and lo <= end - m and end < hi:
+                return [end - k for k in range(m + 1)]
+            return []
+    return []
+
+
 def true_extent(md, code, code_start, start, hard_end, entries, reached=None, behind=None,
-                called=None):
+                called=None, seeds=(), far=None, read=None):
     """Exact end of the body at `start`: the highest address reached by
     fallthrough and direct branches. Returns (end, clean).
 
@@ -521,6 +823,10 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
       this every arm past the table was outside the body and CRT memcpy's
       tail copies became unresolved ITAILs (The Movies, 0x00ACDE33).
 
+    * A computed `jmp reg` into a run of one-byte copies (`and r, M; neg r;
+      add r, imm; jmp r`: memcpy_amd) takes imm - 0 .. imm - M as roots
+      (_computed_jump).
+
     `clean` is False when no path reached ret, int3, a tail call or another
     entry: a health metric for the catalog, not an error.
 
@@ -533,10 +839,21 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
 
     Pass a set as `called` to collect the targets of direct calls in the body:
     a lift driver needs every one of them dispatchable, catalogued or not.
+
+    Pass a set as `far` to collect direct branch targets past `hard_end`
+    that are not entries. The lifter makes them tail dispatches, so a driver
+    has to make them dispatchable. CA-Visual Objects' class-init stubs end
+    `je <shared failure tail>` megabytes away, in the middle of another body
+    (Retail Plus Lite: `je 0x0077A9FB` from 0x004723C8).
+
+    `seeds`: more addresses in this body that nothing in it branches to. An
+    __except block is one: only _except_handler3 reaches it, through the
+    scope table, and it must be in the body for the landing pad to reach it
+    (eh32.frame).
     """
     view = memoryview(code)
     seen = reached if reached is not None else set()
-    work, top, clean = [start], start, False
+    work, top, clean = [start] + [s for s in seeds if start < s < hard_end], start, False
     low = max(code_start, start - BACK_REACH)
     deferred = set()        # branches to entries: tail calls, unless inside our span
     while True:
@@ -545,7 +862,9 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
             if va in seen or not (low <= va < hard_end):
                 continue
             after_call = False
+            recent = []
             for ins in decode(md, view[va - code_start:hard_end - code_start], va):
+                recent = recent[-5:] + [ins]
                 if ins.address in seen:
                     break
                 if after_call and ins.address in entries:
@@ -569,6 +888,9 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
                 if (behind is not None and branch and t is not None and t < start
                         and t not in entries):
                     behind.add(t)
+                if (far is not None and branch and t is not None and t >= hard_end
+                        and t not in entries):
+                    far.add(t)
                 if branch and t is not None and start < t < hard_end:
                     (deferred.add if t in entries else work.append)(t)
                 # Hand-written CRT routines (strchr, strlen) put a shared exit
@@ -580,7 +902,8 @@ def true_extent(md, code, code_start, start, hard_end, entries, reached=None, be
                     work.append(t)
                 if m == 'jmp':
                     if t is None:
-                        arms = _jump_table(ins, code, code_start, start, hard_end)
+                        arms = (_jump_table(ins, code, code_start, start, hard_end, read=read)
+                                or _computed_jump(recent, start, hard_end))
                         work.extend(a for a in arms if a not in entries)
                         deferred.update(a for a in arms if a in entries)
                         clean = clean or not arms   # an indirect tail call ends the body
@@ -616,6 +939,23 @@ def find_splits(md, code, code_start, code_end, entries):
     `entries` gets, and keep them dispatchable.
     """
     ordered = sorted(e for e in entries if code_start <= e < code_end)
+    # Splits come in chains: Rise of Legends has 0x0063005F, 0x0063006D and
+    # 0x00630073 inside one loop at 0x0062FE40, each after a call. Each walk
+    # stops at the next false entry, so only 0x00630073 sees the back edge
+    # (to 0x00630060), and that lies below the entry just before it. Missed,
+    # the loop ran as nested calls and overflowed the host stack. So also
+    # count a back edge into code an earlier entry's own walk reaches.
+    # ponytail: looks back CHAIN entries; a longer chain stays unsplit.
+    CHAIN = 8
+    reach_of = {}
+
+    def reaches(p, t):
+        if p not in reach_of:
+            r = set()
+            true_extent(md, code, code_start, p, min(p + EXTENT_REACH, code_end), entries, reached=r)
+            reach_of[p] = r
+        return t in reach_of[p]
+
     splits = set()
     for i, e in enumerate(ordered):
         if i == 0:
@@ -623,7 +963,11 @@ def find_splits(md, code, code_start, code_end, entries):
         back = set()
         true_extent(md, code, code_start, e, min(e + EXTENT_REACH, code_end), entries,
                     behind=back)
-        if any(ordered[i - 1] <= t < e and code[t - code_start - 1] != 0xCC for t in back):
+        # A branch out of the code section (kernel32 2000 has them, into data
+        # the walk decoded) is no back edge of this one.
+        back = {t for t in back if code_start < t < e and code[t - code_start - 1] != 0xCC}
+        if any(ordered[i - 1] <= t for t in back) or any(
+                reaches(p, t) for t in back for p in ordered[max(0, i - CHAIN):i] if p <= t):
             splits.add(e)
     return splits
 
@@ -698,6 +1042,16 @@ def _selftest():
     # ...and with an indirect jump present, every instruction gets a label.
     labels = re.findall(r'(?m)^\s*(L_[0-9A-Fa-f]{8})\s*:', out)
     assert len(labels) >= len(insns) - 1, (len(labels), len(insns))
+
+    # memcpy_amd's tail: a computed jmp into a run of one-byte movsb. The run
+    # is reached only through `add ecx, <end of run>; jmp ecx`.
+    #   0x1000: and ecx,3 / neg ecx / add ecx,0x1010 / jmp ecx /
+    #   0x100D: movsb*3 / 0x1010: ret
+    amd = bytes([0x83, 0xE1, 0x03, 0xF7, 0xD9, 0x81, 0xC1, 0x10, 0x10, 0x00, 0x00,
+                 0xFF, 0xE1, 0xA4, 0xA4, 0xA4, 0xC3])
+    seen = set()
+    true_extent(md, amd, 0x1000, 0x1000, 0x1000 + len(amd), set(), reached=seen)
+    assert {0x100D, 0x100E, 0x100F, 0x1010} <= seen, sorted(seen)
 
     # int3 is padding BETWEEN functions and unreachable filler INSIDE one.
     #   cmp ebx,0x6c / jbe +1 / int3 / xor eax,eax / ret
@@ -833,6 +1187,14 @@ def _selftest():
     insns, _ = linear_disassemble_function(md, code, 0x1000, 0x1000, 0x1013, reached=got)
     assert [i.address for i in insns] == [0x1000, 0x1010, 0x1012], [hex(i.address) for i in insns]
 
+    # A table indexed by a negative signed char, 20 arms deep below its base
+    # (Borland's lexer, BCC 5.5): all 20 must be found, not the first 16.
+    #   1000 dd 1058..106B (20 arms) / 1050 jmp [eax*4+104C] / 1057 nop...
+    code = (b''.join((0x1058 + i).to_bytes(4, 'little') for i in range(20))
+            + bytes([0xFF, 0x24, 0x85, 0x4C, 0x10, 0x00, 0x00]) + bytes([0x90]) * 0x20)
+    jmp = next(md.disasm(code[0x50:0x57], 0x1050))
+    assert sorted(_jump_table(jmp, code, 0x1000, 0x1050, 0x1077)) == [0x1058 + i for i in range(20)]
+
     # A biased table: slot 0 is never used and holds garbage (memmove).
     #   1000 jmp [eax*4+1007] / 1007 dd garbage, 1010 / 1010 ret
     code = bytes([0xFF, 0x24, 0x85, 0x07, 0x10, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE,
@@ -872,6 +1234,14 @@ def _selftest():
     code = code + bytes([0xFF, 0x24, 0x85, 0x07, 0x10, 0x00, 0x00, 0xC3])
     second = next(md.disasm(code[0xC:0x13], 0x100C))
     assert _jump_table(second, code, 0x1000, 0x1000, 0x1014) == [0x100B]
+
+    # A table outside the code section (CodeWarrior's .data) is read through
+    # read(va, n): jmp [eax*4 + 0x5000], table {1003, 1007}.
+    far = next(md.disasm(bytes([0xFF, 0x24, 0x85, 0x00, 0x50, 0x00, 0x00]), 0x1000))
+    data = {0x5000 + i: b for i, b in enumerate(bytes.fromhex('03100000071000000000ffff'))}
+    rd = lambda va, n: bytes(data.get(va + i, 0) for i in range(n))  # noqa: E731
+    assert _jump_table(far, code, 0x1000, 0x1000, 0x1014, read=rd) == [0x1003, 0x1007]
+    assert _jump_table(far, code, 0x1000, 0x1000, 0x1014) == []
 
     # The _stat shape: a jump to a catalogued "entry" that lies inside this
     # body's own span is internal, not a tail call.

@@ -115,6 +115,30 @@ def thunk_tables(data, code_start, min_run=16):
     return runs
 
 
+class _Mem:
+    __slots__ = ('base', 'index', 'scale', 'disp')
+
+    def __init__(self, m):
+        self.base, self.index, self.scale, self.disp = m.base, m.index, m.scale, m.disp
+
+
+class _LightOp:
+    """The part of a capstone operand this catalog reads: type, imm, reg, mem.
+
+    A capstone operand pins its instruction's whole cs_detail struct. A
+    catalog-only run (release_operands) keeps these instead, so a round's
+    instructions cost a few small objects each until the harvest. Retail Plus
+    Lite's PLUSLITE.EXE (3.7 MB of CA-Visual Objects code, 31k candidates in
+    the first round) went past 20 GB without it."""
+    __slots__ = ('type', 'imm', 'reg', 'mem')
+
+    def __init__(self, op):
+        self.type = op.type
+        self.imm = op.imm if op.type == X86_OP_IMM else 0
+        self.reg = op.reg if op.type == X86_OP_REG else 0
+        self.mem = _Mem(op.mem) if op.type == X86_OP_MEM else None
+
+
 @dataclass
 class Instruction:
     address: int
@@ -249,7 +273,18 @@ def table_entries(read, table, is_code, limit=256):
 
 
 # `jmp dword ptr [idx*4 + table]`; with a base register the disp is not the table
-_TABLE_JMP = re.compile(r"dword ptr \[\w+\*4 \+ (0x[0-9a-f]+)\]$")
+# `jmp [reg*4 + table]`, or a byte-offset index into a cs: table (user32
+# 0xBFF55BDA, hand-written: `jmp cs:[edx + 0xBFF55BE1]`, capstone prints
+# the displacement negative; so it does for a table above 2 GB, comctl32 0xBFE9B664
+# `jmp [eax*4 - 0x401644B9]`).
+_TABLE_JMP = re.compile(r"dword ptr (?:\[\w+\*4 ([+-]) (0x[0-9a-f]+)\]|cs:\[\w+ ([+-]) (0x[0-9a-f]+)\])$")
+
+
+def table_va(m):
+    """The table address a _TABLE_JMP match names."""
+    sign, v = (m.group(1), m.group(2)) if m.group(2) else (m.group(3), m.group(4))
+    v = int(v, 16)
+    return (-v if sign == '-' else v) & 0xFFFFFFFF
 
 
 # Bytes decoded per linear scan inside a function. Straight-line code longer
@@ -275,6 +310,13 @@ class Disassembler:
         # operand detail for every instruction it walks past is the whole cost
         # of running it, and it throws all of it away.
         self._probe_md = Cs(CS_ARCH_X86, CS_MODE_32)
+        self.light_operands = False   # find_functions(release_operands=True) sets it
+        # --tail-jumps: a `jmp` to one of these is a tail call, not more of the
+        # body. CA-Visual Objects links thousands of class-init stubs that each
+        # end `jmp <the previous stub>`; followed, every stub's body is the
+        # whole chain before it (O(n^2): Retail Plus Lite's PLUSLITE.EXE went
+        # past 16 GB and an hour). Off by default: it changes catalogs.
+        self.tail_starts = frozenset()
 
         # Build VA -> file offset cache for code sections
         # adj = raw_offset - va_start, so file_offset = va + adj
@@ -383,12 +425,45 @@ class Disassembler:
         data = self.read_bytes(va, size)
         if not data:
             return False
+        # Three aligned code addresses in a row are a table, not code: a
+        # vtable in a code section (Windows 2000's binaries merge .rdata into
+        # .text) whose address `mov [esi], offset vtbl` stores. Decoded as a
+        # body it covered the slots, and the data scan then skipped the
+        # functions they name (mspaint's 0x0101E404, reached from MFC).
+        if va % 4 == 0 and len(data) >= 12 and all(
+                bounds[0] <= int.from_bytes(data[k:k + 4], 'little') < sec_end for k in (0, 4, 8)):
+            return False
+        # A NUL-terminated ASCII name is not code either: `push offset
+        # "GetLayout"` ahead of GetProcAddress (mspaint), whose bytes decode
+        # and ran on into the vtable after it.
+        # Unless it opens with two register pushes ('P'..'W'): `push ebx;
+        # push esi; push edi; push 0` reads "SVWj\0" (MPREXE's thread start
+        # 0x005010C3, pushed ahead of its CreateThread wrapper).
+        n = 0
+        while n < len(data) and 0x20 <= data[n] < 0x7F:
+            n += 1
+        pushes = len(data) >= 2 and 0x50 <= data[0] <= 0x57 and 0x50 <= data[1] <= 0x57
+        if n >= 4 and n < len(data) and data[n] == 0 and not pushes:
+            return False
+        n = 0      # and UTF-16 (L"gdi32.dll" right after it)
+        while 2 * n + 1 < len(data) and 0x20 <= data[2 * n] < 0x7F and data[2 * n + 1] == 0:
+            n += 1
+        if n >= 4 and data[2 * n:2 * n + 2] == b'\0\0':
+            return False
 
         end = va
+        zeros = 0
         for insn in decode(self._probe_md, data, va):
             if insn.mnemonic in RETS or insn.mnemonic in UNCOND_JUMPS:
                 return True
             if insn.mnemonic in NOT_COMPILED:
+                return False
+            # Zero fill decodes as `add [eax], al` for as long as it lasts, so
+            # a zeroed table passes the window test. No compiler emits four of
+            # those in a row: House of the Dead's Watcom build keeps 250 KB of
+            # zeroed tables in its code section.
+            zeros = zeros + 1 if insn.bytes == b'\x00\x00' else 0
+            if zeros >= 4:
                 return False
             end = insn.address + insn.size
 
@@ -472,7 +547,8 @@ class Disassembler:
                 mnemonic=insn.mnemonic,
                 op_str=insn.op_str,
                 bytes=bytes(insn.bytes),
-                operands=list(insn.operands) if insn.operands else [],
+                operands=([_LightOp(o) for o in insn.operands] if self.light_operands
+                          else list(insn.operands)) if insn.operands else [],
             )
 
     def jump_table_targets(self, insn, limit: int = 256) -> list:
@@ -540,6 +616,8 @@ class Disassembler:
 
                 if insn.is_uncond_jump:
                     target = insn.get_branch_target()
+                    if target and target != start_va and target in self.tail_starts:
+                        break    # a tail call to another start (--tail-jumps)
                     if target and self.is_code_address(target):
                         if abs(target - start_va) < 0x100000:
                             block_leaders.add(target)
@@ -702,10 +780,23 @@ class Disassembler:
         codegen on decoded garbage.
         """
         found = set()
-        probed = rejected = mid = padded = 0
+        probed = rejected = mid = padded = in_run = 0
+        in_code = 0
+        # Addresses code reads as a pointer: `call [abs]`, `jmp [abs]`,
+        # `mov reg, [abs]`. In a merged .text a lone slot is a function only
+        # with this evidence: Windows 2000's shell32/browseui/shdocvw lazy
+        # imports (a variable `mov esi, [slot]; call esi` whose first value
+        # is a stub that loads the DLL, patches the slot and jumps on).
+        import re
+        loads = set()
         for s in self.sections:
             if s.is_code:
-                continue
+                cd = self.read_bytes(self.image_base + s.virtual_address, s.raw_size) or b''
+                for m in re.finditer(rb'(?:\xff[\x15\x25]|\x8b[\x05\x0d\x15\x1d\x2d\x35\x3d]|\xa1)', cd):
+                    o = m.end()
+                    if o + 4 <= len(cd):
+                        loads.add(int.from_bytes(cd[o:o + 4], 'little'))
+        for s in self.sections:
             base = self.image_base + s.virtual_address
             data = self.read_bytes(base, s.raw_size)
             if not data:
@@ -714,7 +805,55 @@ class Disassembler:
                 va = int.from_bytes(data[off:off + 4], 'little')
                 if not (code_start <= va < code_end):
                     continue
-                if va in queued or va in found:
+                # In a code section only an aligned run of code pointers that
+                # no decoded instruction covers: a hand-written renderer's
+                # table of span routines between its functions (Sim Theme
+                # Park's assembler `cseg`, reached by `jmp [table + eax*4]`).
+                # Or one 24 bytes on: MFC's AFX_MSGMAP_ENTRY { msg, code, id,
+                # lastId, sig, pfn } array, the only reference to a handler
+                # (mspaint, in Windows 2000's merged .text).
+                if s.is_code:
+                    at = base + off
+                    def ptr(o):
+                        return 0 <= o <= len(data) - 4 and code_start <= int.from_bytes(data[o:o + 4], 'little') < code_end
+                    # The pfn of an AFX_MSGMAP_ENTRY { nMessage, nCode, nID,
+                    # nLastID, nSig, pfn }: a message, a notification code
+                    # (small or negative), IDs and an AfxSig all small. Two
+                    # pointers 24 bytes apart alone took any table: 22 -> 584
+                    # unimplemented instructions in mspaint, all dead code.
+                    # A neighbour entry, or the all-zero terminator after a
+                    # map of one (wordpad's WM_CREATE handler 0x0100C3C6).
+                    def msgmap(o):
+                        if o < 20 or not ptr(o):
+                            return False
+                        m, c, i, l, s = (int.from_bytes(data[o - 20 + 4 * k:o - 16 + 4 * k], 'little') for k in range(5))
+                        return m < 0x10000 and (c < 0x10000 or c >= 0xFFFF0000) and i < 0x10000 and l < 0x10000 \
+                            and (s < 0x100 or m == 0xC000)   # ON_REGISTERED_MESSAGE: &the message
+                    # Three in a row are a table even where a body decoded
+                    # from bad evidence claims the bytes (a vtable in
+                    # Windows 2000's merged .text, run over by data decoded
+                    # as code).
+                    # Any three: the slot can end the run (an IUnknown-only
+                    # vtable { QI, AddRef, Release } before a string: browseui
+                    # 0x20D1CE68 -> 0x20D0B840) or start it.
+                    run3 = (ptr(off - 4) and ptr(off + 4)) or (ptr(off - 8) and ptr(off - 4)) or (ptr(off + 4) and ptr(off + 8))
+                    if off % 4 or interior is None or not (code_start <= at and at + 4 <= code_end) \
+                            or (not run3 and any(interior[at - code_start + k] for k in range(4))) \
+                            or not (ptr(off - 4) or ptr(off + 4) or at in loads
+                                    or (msgmap(off) and (msgmap(off - 24) or msgmap(off + 24)
+                                                         or data[off + 4:off + 28] == bytes(24)))):
+                        continue
+                    in_code += 1
+                table = s.is_code and run3
+                if va in queued or va in found or va in getattr(self, 'seh_resume', ()):
+                    continue
+                # A vtable slot is a start even where a body decoded from a
+                # GUID before it runs over it (shdocvw 0x20E0AC30, covered by
+                # 0x20E0AC20, the IID's bytes): kept like the uncovered ones.
+                if table and va in covered:
+                    self.table_targets.add(va)
+                    in_run += 1
+                    found.add(va)
                     continue
                 if va in covered:
                     # An instruction some body already decoded. Normally a
@@ -726,8 +865,27 @@ class Disassembler:
                     if va % 16 == 0 and self.read_bytes(va - 1, 1) in (b'\x90', b'\xcc'):
                         padded += 1
                         found.add(va)
+                    # A table of code pointers can hold a label inside another
+                    # handler: the CRT's x87 dispatch (_trandisp) jumps through
+                    # {0x0106FA21, 0x0106E7AD, 0x0106E7B2, ...} in Rise of
+                    # Legends, where 0x0106E7AD is the second `fstp st(0)` of
+                    # the 0x0106E7AB tail. A label cannot be dispatched to, so
+                    # the jump was an unresolved ITAIL. One neighbor in the
+                    # same run that is also code is the evidence; the entry
+                    # becomes an alias of the body that owns it.
+                    elif any(code_start <= n < code_end and (n in covered or n in queued or n in found)
+                             for o in (off - 4, off + 4) if 0 <= o <= len(data) - 4
+                             for n in [int.from_bytes(data[o:o + 4], 'little')]):
+                        in_run += 1
+                        found.add(va)
                     continue
-                if interior is not None and interior[va - code_start]:
+                # A vtable (three code pointers in a row) inside code outranks
+                # a body decoded from data: riched20's slot 0x20711CA4 names
+                # 0x2070B6E0, the second byte of a `mov esi, imm32` that the
+                # GUID before it decoded as. Still probed below.
+                if table:
+                    self.table_targets.add(va)
+                if interior is not None and interior[va - code_start] and not table:
                     mid += 1
                     continue
                 probed += 1
@@ -735,9 +893,14 @@ class Disassembler:
                     rejected += 1
                     continue
                 found.add(va)
+        if in_code:
+            print(f"[*] Data scan: {in_code} pointers in tables inside code sections")
         if padded:
             print(f"[*] Data scan: {padded} pointer targets start a function after padding "
                   f"that another body ran through")
+        if in_run:
+            print(f"[*] Data scan: {in_run} pointer targets inside a body, kept because "
+                  f"they sit in a run of code pointers")
         if probed or mid:
             print(f"[*] Data scan: probed {probed} pointer targets, "
                   f"rejected {rejected} that do not decode as code "
@@ -745,7 +908,8 @@ class Disassembler:
         return found
 
     def find_functions(self, code_start: int, code_end: int, iat_map: dict = None,
-                       seeds=(), release_operands: bool = False) -> dict:
+                       seeds=(), release_operands: bool = False,
+                       tail_jumps: bool = False) -> dict:
         """
         Find all functions in the code section.
         Uses call target analysis + common prologue patterns.
@@ -762,6 +926,8 @@ class Disassembler:
 
         Returns dict of addr -> Function.
         """
+        self.light_operands = release_operands
+        self.table_targets = set()   # vtable slots in code (find_data_code_pointers)
         print(f"[*] Scanning for call targets in 0x{code_start:08X}-0x{code_end:08X}...")
         call_targets = self.find_branch_targets(code_start, code_end)
         print(f"[*] Found {len(call_targets)} potential call targets")
@@ -785,6 +951,8 @@ class Disassembler:
         # Filter to code range
         all_targets = {t for t in all_targets if code_start <= t < code_end}
         print(f"[*] Total unique function candidates: {len(all_targets)}")
+        if tail_jumps:
+            self.tail_starts = frozenset(all_targets)
 
         # Disassemble each function. Then iterate to a fixpoint, following
         # unconditional-jmp and call targets that land on code not yet covered by
@@ -801,7 +969,14 @@ class Disassembler:
         queue = list(all_targets)
         queued = set(all_targets)
 
+        # The import table is data even inside .text (Windows 2000 merges
+        # .idata into it): wordpad.exe's bound IAT decoded from a stray
+        # pointer to a slot as a 2,294-instruction body, 6,000 unimplemented.
+        iat_lo, iat_hi = (min(iat_map), max(iat_map) + 4) if iat_map else (0, 0)
+
         def _add_func(addr, entry_kind="start"):
+            if iat_lo <= addr < iat_hi:
+                return None
             real = self.past_padding(addr)
             if real != addr:
                 # Not a function: the one after the padding is. Queued rather
@@ -809,6 +984,10 @@ class Disassembler:
                 if real not in queued:
                     queued.add(real)
                     queue.append(real)
+                return None
+            # Zero fill is data, whichever scan named it: the E8/E9 byte scan
+            # is not probed, and a stray E8 in a zeroed table names more zeros.
+            if self.read_bytes(addr, 4) == b'\x00\x00\x00\x00':
                 return None
             func = self.disassemble_function(addr, iat_map)
             if not (func and func.blocks):
@@ -899,9 +1078,16 @@ class Disassembler:
               # data table, so neither the call scan nor the data scan finds it;
               # it surfaces at runtime as a callback that cannot be dispatched.
               for func in new_funcs:
-                  # The body's own span: an immediate into a hole inside it
-                  # is the function's data, a table it jumps over (Theme
-                  # Park's `mov edi, offset keys; repne scasw` switch).
+                  # The body's own span: an address loaded into a register
+                  # that points into a hole inside it is the function's data,
+                  # a table it jumps over (Theme Park's `mov edi, offset keys;
+                  # repne scasw` switch). An address pushed or stored to
+                  # memory into such a hole is code the function jumps to
+                  # through that memory: hand-written asm builds its own jump
+                  # tables (`mov [tbl], offset case`) and pushes continuations
+                  # before a setup call, then `jmp [esp+0x594]`. Intel's Indeo
+                  # 4.1 codec has 211 of them; skipped, every one was a lifted
+                  # jump with nowhere to go.
                   own = {i.address for b in func.blocks.values() for i in b.instructions}
                   own_lo, own_hi = (min(own), max(own)) if own else (0, 0)
                   for b in func.blocks.values():
@@ -916,7 +1102,16 @@ class Disassembler:
                                   continue
                               if not self.is_code_address(tgt):
                                   continue
-                              if own_lo < tgt < own_hi and tgt not in own:
+                              loaded = (ins.mnemonic == 'mov' and ins.operands[0].type == X86_OP_REG)
+                              # Unless an instruction of another body ends right
+                              # at it: then it is past that body, not a hole in
+                              # this one (riched20's `mov eax, 0x207108C0`
+                              # stores a method that follows another's `ret`).
+                              after_other = any(
+                                  tgt - n in covered and tgt - n not in own
+                                  and all(interior[k - code_start] for k in range(tgt - n + 1, tgt))
+                                  for n in range(1, 16) if code_start <= tgt - n)
+                              if own_lo < tgt < own_hi and tgt not in own and loaded and not after_other:
                                   continue
                               # Data kept in code is loaded the same way: Theme
                               # Park's startup does `mov edx, offset "con"` for
@@ -988,7 +1183,7 @@ class Disassembler:
         # Killing Floor's case).
         gone = drop_mid_instruction_entries(
             lambda va, n: self.read_bytes(va, n), sizes, code_start, code_end,
-            keep=set(seeds) & set(sizes), callers=callers, weak=weak & set(sizes))
+            keep=(set(seeds) | self.table_targets) & set(sizes), callers=callers, weak=weak & set(sizes))
         for a in list(functions):
             if a not in sizes:
                 del functions[a]
@@ -1061,6 +1256,52 @@ def eh_entries(read, code_start, code_end):
             n_catch, catches = dword(tries + 20 * t + 12), dword(tries + 20 * t + 16)
             acts += [dword(catches + 16 * c + 12) for c in range(min(n_catch, 64))]
         out.update(a for a in acts if code_start <= a < code_end)
+    return out
+
+
+def seh_entries(read, code_start, code_end, resume=None):
+    """__try/__except/__finally code (_except_handler3) that only a scope
+    table names: entries to seed.
+
+    The frame prologue `push -1; push scopetable; push handler; mov eax,
+    fs:[0]` names a table of (enclosing level, filter, handler). Filters and
+    __finally blocks (filter 0) are called -- by the handler, by
+    _local_unwind2 -- and return, so each is an entry that runs on its
+    parent's ebp. An __except block is a resume point of its function (eh32),
+    not an entry. Windows 2000's RtlSetCurrentDirectory_U has a __finally
+    nothing else names; unseeded, `cd` in cmd.exe failed with an unresolved
+    indirect call.
+    """
+    text = read(code_start, code_end - code_start) or b""
+    def dword(va):
+        raw = read(va, 4)
+        return int.from_bytes(raw, "little") if raw and len(raw) == 4 else 0
+    out = set()
+    tables = [int.from_bytes(m.group(1), "little")
+              for m in re.finditer(rb"\x6A\xFF\x68(.{4})\x68(.{4})\x64\xA1\x00\x00\x00\x00", text, re.S)]
+    # XP's ntdll and kernel32 build the same frame in a shared __SEH_prolog
+    # (`push handler; mov eax, fs:[0]; push eax; mov eax, [esp+10h];
+    # mov [esp+10h], ebp; lea ebp, [esp+10h]`), called as `push locals;
+    # push scopetable; call __SEH_prolog`. LdrpGetProcedureAddress's
+    # __finally is named only there; unseeded, GetProcAddress on a DLL
+    # not yet initialised (comctl32 6.0 from user32) never returned.
+    prologs = {code_start + m.start() for m in re.finditer(
+        rb"\x68.{4}\x64\xA1\x00\x00\x00\x00\x50\x8B\x44\x24\x10\x89\x6C\x24\x10\x8D\x6C\x24\x10", text, re.S)}
+    if prologs:
+        for m in re.finditer(rb"(?:\x6A.|\x68.{4})\x68(.{4})\xE8(.{4})", text, re.S):
+            if (code_start + m.end() + int.from_bytes(m.group(2), "little", signed=True)) & 0xFFFFFFFF in prologs:
+                tables.append(int.from_bytes(m.group(1), "little"))
+    for table in tables:
+        for k in range(64):
+            enclosing, flt, handler = dword(table + 12 * k), dword(table + 12 * k + 4), dword(table + 12 * k + 8)
+            if not (enclosing == 0xFFFFFFFF or enclosing < k) or not code_start <= handler < code_end:
+                break
+            if flt and code_start <= flt < code_end:
+                out.add(flt)
+                if resume is not None:
+                    resume.add(handler)
+            elif not flt:
+                out.add(handler)
     return out
 
 
@@ -1248,7 +1489,7 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
                         t = int(op, 16) if op.startswith("0x") else None
                         sw = _TABLE_JMP.search(op) if m == "jmp" and t is None else None
                         if sw:
-                            for arm in table_entries(read_va, int(sw.group(1), 16),
+                            for arm in table_entries(read_va, table_va(sw),
                                                      lambda v: code_start <= v < code_end):
                                 if addr <= arm < code_end and arm - addr < REACH \
                                    and arm not in seen:
@@ -1264,7 +1505,32 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
                 if not advanced:
                     break
 
+    # A body's walk depends only on its address and the image, and every round
+    # walks every body two or three times: kept here as (address, size) arrays.
+    # Retail Plus Lite (39k entries, CA-Visual Objects code full of long
+    # forward jumps) spent over half an hour here without it.
+    import array
+    walked = {}
+
+    def body(addr):
+        r = walked.get(addr)
+        if r is None:
+            va, sz = array.array('I'), array.array('B')
+            for ins in body_instructions(addr):
+                va.append(ins.address)
+                sz.append(ins.size)
+            r = walked[addr] = (va, sz)
+        return zip(*r)
+
     static_keep = set(keep)
+    # A start on a 16-byte boundary right after int3 padding is MSVC's own
+    # function alignment, and as good as a call for evidence: whatever decode
+    # straddles it began somewhere false. Sven Co-op's hw.dll registers its
+    # console commands with `push offset handler` only; 0x01D500F0 (after
+    # `ret; int3`) was dropped for a weak decode that ran over it, and the
+    # command's first call through the table found no lifted function.
+    static_keep |= {a for a in functions
+                    if a % 16 == 0 and code_start < a < code_end and read_va(a - 1, 1) == b'\xcc'}
     for _ in range(max_rounds):
         # A call is evidence only while the body making it is still an entry:
         # a garbage decode's `call` protected garbage (see `callers`).
@@ -1273,15 +1539,15 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
         evict = {a for a in set(weak) & set(functions)
                  if a not in keep and functions[a] > 0 and any(
                      k in keep and k in functions
-                     for ins in body_instructions(a)
-                     for k in range(ins.address + 1, ins.address + ins.size))}
+                     for iva, isz in body(a)
+                     for k in range(iva + 1, iva + isz))}
         def interior_of(skip):
             marks = bytearray(max(0, code_end - code_start))
             for addr in functions:
                 if functions[addr] <= 0 or addr in skip:
                     continue
-                for ins in body_instructions(addr):
-                    for k in range(ins.address + 1, ins.address + ins.size):
+                for iva, isz in body(addr):
+                    for k in range(iva + 1, iva + isz):
                         if code_start <= k < code_end:
                             marks[k - code_start] = 1
             return marks
@@ -1370,6 +1636,8 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
                 code = read_va(addr, size)
             except Exception:
                 continue
+            if not code:        # outside every section (ole32: an extent past its end)
+                continue
             end = addr + size
             for ins in md.disasm(code, addr):
                 if ins.mnemonic.split()[-1] not in BRANCH:
@@ -1378,7 +1646,7 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
                 if sw:
                     # A switch arm past a clamp is a dispatch too (MFC's
                     # 0x004A4B70, cut by chunks it calls, lost 0x004A5025).
-                    for t in table_entries(read_va, int(sw.group(1), 16),
+                    for t in table_entries(read_va, table_va(sw),
                                            lambda v: code_start <= v < code_end):
                         if not (addr <= t < end or t in functions or (inside and inside(t))):
                             wanted.add(t)
@@ -1595,6 +1863,9 @@ def demo():
     # window, are a pass -- garbage does not stay decodable that long.
     assert d.probes_as_function_body(BASE + 0x1100, window=16), \
         "a full clean window counts as corroboration"
+    # ...but zero fill is a table, however long it decodes (House of the Dead).
+    zd = Disassembler(b"\x00" * 0x600, BASE, [_Sec(".text", 0x1000, 0x400, 0x200, True)])
+    assert not zd.probes_as_function_body(BASE + 0x1000, window=64), "zero fill is not code"
 
     # A window that cuts its own last instruction in half stopped for a reason
     # that has nothing to do with the bytes, and must not read as a reject.
@@ -1649,6 +1920,17 @@ def demo():
     gone = drop_mid_instruction_entries(_read, cat, 0x1000, 0x1000 + len(blob),
                                         verbose=False, weak={0x1000})
     assert gone == 1 and list(cat) == [0x1000], (gone, cat)
+    # ...unless the inner one is 16-aligned right after int3 padding: that is
+    # MSVC's function alignment, and the straddling decode is the false one
+    # (Sven Co-op's hw.dll 0x01D500F0). 0x100C: mov eax, 0xC3CCCCCC; ret.
+    pad = bytes([0xCC] * 12) + bytes([0xB8, 0xCC, 0xCC, 0xCC, 0xC3, 0xC3])
+    def _read_pad(va, n):
+        off = va - 0x1000
+        return pad[off:off + n] if 0 <= off < len(pad) else b""
+    cat = {0x100C: 6, 0x1010: 1}
+    drop_mid_instruction_entries(_read_pad, cat, 0x1000, 0x1000 + len(pad),
+                                 verbose=False, weak={0x100C, 0x1010})
+    assert list(cat) == [0x1010], cat
 
     # ...and a neighbour that had been clamped onto the dropped entry gets its
     # extent back. Left at 2 bytes it would end in a fallthrough to an address
@@ -1889,6 +2171,10 @@ def main(argv=None):
                                       "analysis is recomputed from the exe regardless")
     ap.add_argument("--full", action="store_true",
                     help="Include per-instruction detail in the JSON (large output)")
+    ap.add_argument("--tail-jumps", action="store_true",
+                    help="A jmp to another function candidate is a tail call, not "
+                         "part of the body (CA-Visual Objects' chained class-init "
+                         "stubs; quadratic without it)")
     ap.add_argument("--min-size", type=int, default=0,
                     help="Drop recovered functions smaller than N bytes from the catalog")
     ap.add_argument("--seed-functions", metavar="FILE",
@@ -1938,11 +2224,37 @@ def main(argv=None):
     # were missing, and the engine's first call into the module was an
     # unresolved ICALL. An export into a code section only: a forwarder or an
     # exported variable is not a function.
+    # Windows 2000's kernel32 keeps its export directory, forwarder strings
+    # and all, inside .text: "NTDLL.RtlAllocateHeap" was seeded and lifted.
     exported = {info.image_base + e.rva for e in info.exports
-                if info.code_start <= info.image_base + e.rva < info.code_end}
+                if info.code_start <= info.image_base + e.rva < info.code_end
+                and not getattr(e, 'forwarder', None)}
     if exported:
         print(f"[*] {len(exported)} exports seeded")
     seeds |= exported
+
+    # A delay-load IAT slot holds, until its first call, the address of that
+    # import's load stub (push slot; jmp __delayLoadHelper): only the slot
+    # points at it, so no scan finds it (Windows 2000's shell32 calls
+    # CoUninitialize through one and the first call was an unresolved ICALL).
+    try:
+        import pefile
+        dpe = pefile.PE(data=pe_data, fast_load=True)
+        dpe.parse_data_directories([pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+        stubs = set()
+        for d in getattr(dpe, 'DIRECTORY_ENTRY_DELAY_IMPORT', []):
+            for imp in d.imports:
+                v = dpe.get_dword_at_rva(imp.address - info.image_base) if imp.address >= info.image_base \
+                    else dpe.get_dword_at_rva(imp.address)
+                if v and v < info.image_base:            # an RVA-based (VC7+) descriptor
+                    v += info.image_base
+                if v and info.code_start <= v < info.code_end:
+                    stubs.add(v)
+        if stubs:
+            print(f"[*] {len(stubs)} delay-load stubs seeded")
+        seeds |= stubs
+    except Exception as e:                               # (no pefile: no delay-load seeds)
+        print(f"[*] delay-load stubs not seeded: {e}")
 
     if args.seed_functions:
         with open(args.seed_functions) as f:
@@ -1954,11 +2266,20 @@ def main(argv=None):
         print(f"[*] {len(doc)} seeds from {args.seed_functions}")
 
     dis = Disassembler(pe_data, info.image_base, info.sections)
+    # The __except blocks (resume points, never entries): the data scan reads
+    # a scope table's (filter, block) pair as two code pointers and made
+    # rpcrt4's blocks functions, so _except_handler3's jump ran one as a call.
+    dis.seh_resume = set()
+    seh = seh_entries(dis.read_bytes, info.code_start, info.code_end, dis.seh_resume) - seeds
+    if seh:
+        print(f"[*] {len(seh)} SEH filters and __finally blocks seeded")
+    seeds |= seh
     # This CLI exports a catalog and never lifts, so it is the caller that can
     # afford to let the operand lists go -- which is where the memory went on a
     # multi-megabyte image.
     functions = dis.find_functions(info.code_start, info.code_end, iat,
-                                   seeds=seeds, release_operands=True)
+                                   seeds=seeds, release_operands=True,
+                                   tail_jumps=args.tail_jumps)
 
     funcs = [f for f in functions.values() if f.size >= args.min_size]
     funcs.sort(key=lambda x: x.address)

@@ -14,7 +14,6 @@ static pe_image g_img;
 static int      g_booted;
 
 void recomp_host_init(void) {
-    hle_guest_init();
     win32hle_register(win32hle_kernel32);
     win32hle_register(win32hle_kernel32_ext);
     win32hle_register(win32hle_kernel32_crt);
@@ -23,16 +22,20 @@ void recomp_host_init(void) {
     win32hle_register(win32hle_gdi32);
     win32hle_register(win32hle_user32);
     win32hle_register(win32hle_winmm);
+    win32hle_register(win32hle_lz32);
     win32hle_register(win32hle_wsock32);
     win32hle_register(win32hle_ole32);
     win32hle_register(win32hle_storage);
     win32hle_register(win32hle_advapi32);
     win32hle_register(win32hle_dsound);
     win32hle_register(win32hle_ddraw);
+    win32hle_register(win32hle_dinput);
     win32hle_register(win32hle_bink);
     win32hle_register(win32hle_d3d9);
     win32hle_register(win32hle_d3dx9);
     win32hle_register(win32hle_vorbisfile);
+    win32hle_register(win32hle_mss);
+    hle_dsound_register_com();
 }
 
 static int boot(const char *path, uint32_t (*resolve)(const char *)) {

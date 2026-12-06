@@ -18,7 +18,11 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/stat.h>
 #include "win32hle.h"
+#ifdef __APPLE__
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#endif
 
 #define HEAP_ZERO_MEMORY            0x00000008u
 #define HEAP_REALLOC_IN_PLACE_ONLY  0x00000010u
@@ -41,23 +45,59 @@ static void k_SetLastError(void)      { g_last_error = A32(0); RETV(1); }
 static void k_OutputDebugStringA(void){ fprintf(stderr, "[guest] %s", ASTR(0) ? ASTR(0) : ""); RETV(1); }
 
 /* --- process --- */
+int hle_exe_path(char *out, size_t n) {
+#ifdef __EMSCRIPTEN__
+    /* no program file: a name in the browser's saved folder (src/web/web.c),
+     * so a host keeps its settings beside it as it would beside the program */
+    struct stat st;
+    if (n < 16) return 0;
+    strcpy(out, stat("/opfs/save", &st) == 0 ? "/opfs/save/ra2" : "/save/ra2");
+    return 1;
+#elif defined(__APPLE__)
+    char raw[4096], real[4096];
+    uint32_t len = sizeof raw;
+    if (!n || _NSGetExecutablePath(raw, &len) != 0 || !realpath(raw, real) || strlen(real) >= n) return 0;
+    memcpy(out, real, strlen(real) + 1);
+    return 1;
+#else
+    ssize_t len = n ? readlink("/proc/self/exe", out, n - 1) : -1;
+    if (len <= 0) return 0;
+    out[len] = 0;
+    return 1;
+#endif
+}
 static const char g_default_cmdline[] = "game.exe";
 static const char *g_cmdline = g_default_cmdline;
 void hle_set_command_line(const char *cmdline) { g_cmdline = cmdline; }
 
 /* A host may want to close a recording or a window before the process goes. */
 void (*hle_on_exit)(int code);
+#ifdef __EMSCRIPTEN__
+/* From the game's thread (a pthread) only exit() reaches the page: _exit
+ * asks the page's thread to quit while it still holds the runtime alive for
+ * this one, so nothing happens. */
+#define HLE_LEAVE(code) exit(code)
+#else
+#define HLE_LEAVE(code) _exit(code)
+#endif
 void hle_exit(int code) {
     static volatile int once;
-    if (__sync_lock_test_and_set(&once, 1)) _exit(code);
+    if (__sync_lock_test_and_set(&once, 1)) HLE_LEAVE(code);
     if (hle_on_exit) hle_on_exit(code);
     fflush(stdout);
     fflush(stderr);
-    _exit(code);
+    HLE_LEAVE(code);
 }
 
 static void k_GetProcessHeap(void)      { RET(0x00000001u, 0); }        /* every heap is the one heap */
-static void k_GetCommandLineA(void)     { RET(hle_guest_strdup(g_cmdline), 0); }
+/* The guest keeps the pointer, so it gets a copy in its own memory, made once
+ * per command line. */
+static void k_GetCommandLineA(void) {
+    static const char *copied_from;
+    static uint32_t va;
+    if (copied_from != g_cmdline) va = hle_guest_strdup(g_cmdline), copied_from = g_cmdline;
+    RET(va, 0);
+}
 static void k_GetCurrentProcess(void)   { RET(0xFFFFFFFFu, 0); }        /* pseudo-handle */
 static void k_GetCurrentProcessId(void) { RET((uint32_t)getpid(), 0); }
 static void k_ExitProcess(void)         { fprintf(stderr, "[win32hle] ExitProcess(%u)\n", A32(0)); hle_exit((int)A32(0)); }
@@ -86,7 +126,7 @@ static void k_FormatMessageA(void) {                     /* (flags, source, id, 
     if (A32(0) & 0x100u) {                               /* FORMAT_MESSAGE_ALLOCATE_BUFFER */
         char *p = (char *)hle_alloc(n + 1);
         memcpy(p, text, n + 1);
-        if (A32(4)) MEM32(A32(4)) = H2G(p);
+        if (A32(4)) MEM32(A32(4)) = hle_va(p);
         RET(n, 7);
     }
     if (!A32(4) || A32(5) <= n) RET(0, 7);
@@ -98,12 +138,12 @@ static void k_GetExitCodeProcess(void) { if (A32(1)) MEM32(A32(1)) = 0; RET(1, 2
 /* Thread ids: small and stable per host thread (pthread_self is a pointer). */
 static __thread uint32_t g_tid;
 static volatile uint32_t g_next_tid = 0x100;
+uint32_t hle_thread_id_new(void) { return __sync_add_and_fetch(&g_next_tid, 4); }
+void hle_thread_id_adopt(uint32_t tid) { g_tid = tid; }
 uint32_t hle_thread_id(void) {
-    if (!g_tid) g_tid = __sync_add_and_fetch(&g_next_tid, 4);
+    if (!g_tid) g_tid = hle_thread_id_new();
     return g_tid;
 }
-uint32_t hle_thread_new_id(void) { return __sync_add_and_fetch(&g_next_tid, 4); }
-void hle_thread_adopt_id(uint32_t id) { g_tid = id; }
 static void k_GetCurrentThreadId(void) { RET(hle_thread_id(), 0); }
 
 /* GetVersion: Windows XP (5.1, build 2600, NT). LOWORD = major|minor<<8,
@@ -113,22 +153,18 @@ static void k_GetVersionExA(void) {                      /* OSVERSIONINFOA: size
     uint32_t v = A32(0);
     if (!v) RET(0, 1);
     MEM32(v + 4) = 5, MEM32(v + 8) = 1, MEM32(v + 12) = 2600, MEM32(v + 16) = 2;
-    snprintf((char *)G2H(v + 20), 128, "Service Pack 3");
+    snprintf((char *)hle_ptr(v + 20), 128, "Service Pack 3");
     RET(1, 1);
 }
 
 /* --- heap ---
- * One heap, the guest heap (guest_mem.c). Each block knows its size
- * (HeapSize and _msize answer from it, and a Local/Global block is the same
- * kind of block). These faces take and give host pointers into it. */
-static void *blk_alloc(uint32_t n, int zero) { uint32_t va = hle_guest_alloc2(n, zero); return va ? G2H(va) : NULL; }
-static int blk_ok(void *u) { return u && hle_guest_block_ok(H2G(u)); }
-static uint32_t blk_size(void *u) { return blk_ok(u) ? hle_guest_size(H2G(u)) : 0; }
-static void blk_free(void *u) { if (u) hle_guest_free(H2G(u)); }
-static void *blk_realloc(void *u, uint32_t n, int zero) {
-    uint32_t va = hle_guest_realloc(u ? H2G(u) : 0, n, zero);
-    return va ? G2H(va) : NULL;
-}
+ * One heap (guest_mem.c). Each block carries its size in front (HeapSize and
+ * _msize answer from it, and a Local/Global block is the same kind of block). */
+#define blk_alloc   hle_heap_alloc
+#define blk_free    hle_heap_free
+#define blk_realloc hle_heap_realloc
+#define blk_ok      hle_heap_ok
+#define blk_size    hle_heap_size
 
 static void k_HeapCreate(void)  { RET(0x00000001u, 3); }
 static void k_HeapDestroy(void) { RET(1, 1); }
@@ -142,8 +178,9 @@ static void k_HeapReAlloc(void) {                        /* (hHeap, flags, ptr, 
     uint32_t fl = A32(1), n = A32(3);
     void *u = APTR(2);
     if (fl & HEAP_REALLOC_IN_PLACE_ONLY) {
-        if (!blk_ok(u) || n > hle_guest_capacity(H2G(u))) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; RET(0, 4); }
-        RETP(blk_realloc(u, n, (fl & HEAP_ZERO_MEMORY) != 0), 4);   /* fits: stays where it is */
+        if (!blk_ok(u) || n > blk_size(u)) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; RET(0, 4); }
+        hle_heap_resize(u, n);
+        RETP(u, 4);
     }
     RETP(blk_realloc(u, n, (fl & HEAP_ZERO_MEMORY) != 0), 4);
 }
@@ -164,44 +201,63 @@ static void k_GlobalSize(void)  { RET(blk_size(APTR(0)), 1); }
 static void k_GlobalHandle(void){ RET(A32(0), 1); }
 
 /* --- virtual memory ---
- * A reservation is a guest mapping of the whole range (guest_mem.c), read-
- * write, its pages costing nothing until touched; commit within it hands
- * back the address; decommit gives the pages back (they read as zero when
- * committed again); release unmaps it. */
+ * A reservation is an mmap of the whole range, read-write (pages cost nothing
+ * until touched); commit within it hands back the address; decommit drops the
+ * pages (they read as zero when committed again); release unmaps the
+ * reservation, whose size is remembered here. */
 #define MEM_COMMIT   0x1000u
 #define MEM_RESERVE  0x2000u
 #define MEM_DECOMMIT 0x4000u
 #define MEM_RELEASE  0x8000u
+#define MAX_REGIONS 1024
+static struct { uint32_t base, size; } g_region[MAX_REGIONS];
+
+static int region_of(uint32_t a) {
+    for (int i = 0; i < MAX_REGIONS; i++)
+        if (g_region[i].size && a >= g_region[i].base && a - g_region[i].base < g_region[i].size) return i;
+    return -1;
+}
 
 static void k_VirtualAlloc(void) {                       /* (addr, size, type, protect) */
     uint32_t addr = A32(0), size = (A32(1) + 0xFFFu) & ~0xFFFu, type = A32(2);
-    if (addr && hle_guest_region_of(addr, NULL, NULL)) RET(addr & ~0xFFFu, 4);   /* commit inside a reservation */
+    if (addr && region_of(addr) >= 0) {                  /* commit inside a reservation */
+        RET(addr & ~0xFFFu, 4);
+    }
     if (!size) { g_last_error = ERROR_INVALID_PARAMETER; RET(0, 4); }
-    uint32_t lo = addr & ~0xFFFFu;
-    uint32_t va = addr ? hle_guest_map(lo, size + (addr - lo)) : hle_guest_map_any(size);
-    if (!va) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; RET(0, 4); }
+    uint32_t p = hle_vm_reserve(addr, size);
+    if (!p) { g_last_error = ERROR_NOT_ENOUGH_MEMORY; RET(0, 4); }
+    for (int i = 0; i < MAX_REGIONS; i++)
+        if (!g_region[i].size) { g_region[i].base = p, g_region[i].size = size; break; }
     (void)type;
-    RET(addr ? lo : va, 4);
+    RET(p, 4);
 }
 static void k_VirtualFree(void) {                        /* (addr, size, type) */
-    uint32_t addr = A32(0), size = A32(1), type = A32(2), base, rsize;
-    if (!hle_guest_region_of(addr, &base, &rsize)) { g_last_error = ERROR_INVALID_PARAMETER; RET(0, 3); }
-    if (type & MEM_RELEASE) hle_guest_unmap(base, rsize);
-    else if (type & MEM_DECOMMIT) {
-        uint32_t a = addr & ~0xFFFu, end = size ? (addr + size + 0xFFFu) & ~0xFFFu : base + rsize;
-        hle_guest_decommit(a, end - a);
+    uint32_t addr = A32(0), size = A32(1), type = A32(2);
+    int i = region_of(addr);
+    if (i < 0) { g_last_error = ERROR_INVALID_PARAMETER; RET(0, 3); }
+    if (type & MEM_RELEASE) {
+        /* as Windows: only a whole reservation, by its base and size 0. A
+         * release of a block inside one (a game freeing a chunk it
+         * committed in its own pool) fails there and must fail here, or
+         * the whole pool goes with it. */
+        if (addr != g_region[i].base || size) { g_last_error = ERROR_INVALID_PARAMETER; RET(0, 3); }
+        hle_vm_release(g_region[i].base, g_region[i].size);
+        g_region[i].size = 0;
+    } else if (type & MEM_DECOMMIT) {
+        uint32_t a = addr & ~0xFFFu, end = size ? (addr + size + 0xFFFu) & ~0xFFFu : g_region[i].base + g_region[i].size;
+        hle_vm_zero(a, end - a);
     }
     RET(1, 3);
 }
 static void k_VirtualProtect(void) { if (A32(3)) MEM32(A32(3)) = 0x04u; RET(1, 4); }   /* PAGE_READWRITE before */
 static void k_VirtualQuery(void) {                       /* (addr, &MEMORY_BASIC_INFORMATION, len) */
-    uint32_t a = A32(0), m = A32(1), base = 0, rsize = 0;
-    int in = hle_guest_region_of(a, &base, &rsize);
+    uint32_t a = A32(0), m = A32(1);
+    int i = region_of(a);
     if (!m || A32(2) < 28) RET(0, 3);
     MEM32(m) = a & ~0xFFFu;
-    MEM32(m + 4) = in ? base : a & ~0xFFFFu;
+    MEM32(m + 4) = i >= 0 ? g_region[i].base : a & ~0xFFFFu;
     MEM32(m + 8) = 0x04u;
-    MEM32(m + 12) = in ? base + rsize - (a & ~0xFFFu) : 0x1000u;
+    MEM32(m + 12) = i >= 0 ? g_region[i].base + g_region[i].size - (a & ~0xFFFu) : 0x1000u;
     MEM32(m + 16) = MEM_COMMIT, MEM32(m + 20) = 0x04u, MEM32(m + 24) = 0x20000u;
     RET(28, 3);
 }
@@ -270,16 +326,32 @@ static void k_QueryPerformanceCounter(void) {
     RET(1, 1);
 }
 /* Sleep gives the machine up for the wait, so another guest thread (a mixer,
- * a timer callback) runs meanwhile. Sleep(0) is a yield. */
-static void k_Sleep(void) {
-    uint32_t ms = A32(0);
-    if (!ms) hle_poll(HLE_POLL_YIELD);
+ * a timer callback) runs meanwhile. Sleep(0) is a yield. A thread that does
+ * nothing but poll with it (Theme Park World's pointer thread: read the
+ * mouse, Sleep(0), again) ran flat out, as it did on Windows, where it took
+ * every idle cycle, and it wanted the machine back at once, so the game's own
+ * thread kept handing it over. From the fourth Sleep(0) in a row, each less
+ * than 2 ms after the last, it sleeps a millisecond instead: a thousand polls
+ * a second. HLE_SLEEP0=yield keeps every Sleep(0) a yield. */
+static void guest_sleep(uint32_t ms) {
+    static int yield_only = -1;
+    static __thread uint64_t last_us;
+    static __thread unsigned run;
+    if (!ms) {
+        if (yield_only < 0) { const char *e = getenv("HLE_SLEEP0"); yield_only = e && !strcmp(e, "yield"); }
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+        run = now - last_us < 2000 ? run + 1 : 0;
+        last_us = now;
+        if (run >= 4 && !yield_only) ms = 1;
+    }
     hle_block_begin();
     if (ms) usleep(ms * 1000u); else sched_yield();
     hle_block_end();
-    RETV(1);
 }
-static void k_SleepEx(void) { uint32_t ms = A32(0); if (!ms) hle_poll(HLE_POLL_YIELD); hle_block_begin(); if (ms) usleep(ms * 1000u); else sched_yield(); hle_block_end(); RET(0, 2); }
+static void k_Sleep(void) { guest_sleep(A32(0)); RETV(1); }
+static void k_SleepEx(void) { guest_sleep(A32(0)); RET(0, 2); }
 
 /* --- strings (KERNEL32's lstr*; the CRT has the rest) --- */
 static void k_lstrlenA(void) { char *s = ASTR(0); RET(s ? (uint32_t)strlen(s) : 0u, 1); }
@@ -291,14 +363,14 @@ static void k_lstrcmpA(void) { RET((uint32_t)strcmp(ASTR(0) ? ASTR(0) : "", ASTR
 static void k_lstrcmpiA(void) { RET((uint32_t)strcasecmp(ASTR(0) ? ASTR(0) : "", ASTR(1) ? ASTR(1) : ""), 2); }
 
 /* STARTUPINFOA is 68 bytes; the CRT reads it early. */
-static void k_GetStartupInfoA(void) { uint32_t si = A32(0); if (si) { memset(G2H(si), 0, 68); MEM32(si) = 68; } RETV(1); }
+static void k_GetStartupInfoA(void) { uint32_t si = A32(0); if (si) { memset(hle_ptr(si), 0, 68); MEM32(si) = 68; } RETV(1); }
 
 /* --- critical sections ---
  * CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread,
  * LockSemaphore, SpinCount. The guest's own struct holds the state. */
 #define CS_REC(cs)   MEM32((cs) + 8)
 #define CS_OWNER(cs) MEM32((cs) + 12)
-static void k_InitializeCriticalSection(void) { uint32_t cs = A32(0); if (cs) memset(G2H(cs), 0, 24), MEM32(cs + 4) = 0xFFFFFFFFu; RETV(1); }
+static void k_InitializeCriticalSection(void) { uint32_t cs = A32(0); if (cs) memset(hle_ptr(cs), 0, 24), MEM32(cs + 4) = 0xFFFFFFFFu; RETV(1); }
 static void k_DeleteCriticalSection(void) { RETV(1); }
 void hle_enter_cs(uint32_t cs) {
     uint32_t me = hle_thread_id();
@@ -428,18 +500,21 @@ static int try_take(uint32_t h) {
         s->count--;
         return 1;
     }
-    case HLE_H_THREAD: {                                 /* signalled once the thread's routine returned, and stays so */
-        hle_thread_t *t = (hle_thread_t *)hle_handle_obj(h, HLE_H_THREAD);
-        return t && t->done;
-    }
+    case HLE_H_THREAD:
+        return hle_thread_done(h);                       /* kernel32_crt.c */
     default:
         return h == 0xFFFFFFFFu || h == 0xFFFFFFFEu ? 0 : -1;   /* this process/thread: never */
     }
 }
 
+/* A handle closed while a thread waits on it (a game that signals its
+ * worker's event, then closes it and frees the worker's object, as at exit):
+ * on Windows the wait holds the object and wakes signalled; here the closed
+ * handle is seen on a later poll, so it counts as signalled then. Invalid on
+ * the first poll is invalid. */
 uint32_t hle_wait(int n, const uint32_t *h, int all, uint32_t timeout) {
     uint32_t start = ticks_ms();
-    for (;;) {
+    for (int first = 1;; first = 0) {
         if (all) {
             int ready = 1;
             for (int i = 0; i < n; i++) { int r = try_take(h[i]); if (r < 0) return WAIT_FAILED; if (!r) { ready = 0; break; } }
@@ -447,7 +522,7 @@ uint32_t hle_wait(int n, const uint32_t *h, int all, uint32_t timeout) {
         } else {
             for (int i = 0; i < n; i++) {
                 int r = try_take(h[i]);
-                if (r < 0) { g_last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
+                if (r < 0 && first) { g_last_error = ERROR_INVALID_HANDLE; return WAIT_FAILED; }
                 if (r) return WAIT_OBJECT_0 + (uint32_t)i;
             }
         }
@@ -496,7 +571,59 @@ static void k_WriteConsoleA(void) {                      /* (h, buf, n, &written
     RET(1, 5);
 }
 
+/* Atoms: MFC interns its window-class names as global atoms very early in
+ * startup. A small intern table numbered from 0xC000 (the Win32 app-atom
+ * range); global and local atoms share it, which is all a single guest sees. */
+#define ATOM_BASE 0xC000u
+static struct { char *s; } g_atoms[1024];
+static int g_atom_n;
+static uint32_t atom_intern(const char *s) {
+    if (!s) return 0;
+    for (int i = 0; i < g_atom_n; i++) if (!strcmp(g_atoms[i].s, s)) return ATOM_BASE + (uint32_t)i;
+    if (g_atom_n >= 1024) return 0;
+    g_atoms[g_atom_n].s = strdup(s);
+    return ATOM_BASE + (uint32_t)g_atom_n++;
+}
+static const char *atom_name(uint32_t a) {
+    uint32_t i = a - ATOM_BASE;
+    return (a >= ATOM_BASE && (int)i < g_atom_n) ? g_atoms[i].s : NULL;
+}
+static void k_GlobalAddAtomA(void)  { RET(atom_intern(ASTR(0)), 1); }
+static void k_GlobalFindAtomA(void) {
+    const char *s = ASTR(0);
+    if (s) for (int i = 0; i < g_atom_n; i++) if (!strcmp(g_atoms[i].s, s)) RET(ATOM_BASE + (uint32_t)i, 1);
+    RET(0, 1);
+}
+static void k_GlobalDeleteAtom(void) { RET(0, 1); }   /* kept interned; refcount ignored */
+static void k_GlobalGetAtomNameA(void) {              /* (atom, buf, size) */
+    const char *n = atom_name(A32(0)); char *buf = ASTR(1); uint32_t sz = A32(2);
+    if (buf && sz) { if (n) { strncpy(buf, n, sz - 1); buf[sz - 1] = 0; } else buf[0] = 0; }
+    RET(n && buf ? (uint32_t)strlen(buf) : 0u, 3);
+}
+
+/* What a statically linked MFC asks on its way up, answered as Windows does
+ * for a single process with nothing to share: the version the process was
+ * built for (4.0, which keeps MFC on its Windows 95 paths), no flags on a
+ * global block, a duplicate that is the same handle, and file locks that
+ * always succeed. */
+static void k_GetProcessVersion(void) { RET(0x00040000u, 1); }
+static void k_GlobalFlags(void)       { RET(0, 1); }
+static void k_DuplicateHandle(void) {        /* (srcProc, src, dstProc, &dst, access, inherit, options) */
+    if (A32(3)) MEM32(A32(3)) = A32(1);
+    RET(1, 7);
+}
+static void k_LockFile(void)          { RET(1, 5); }
+
 const win32hle_shim win32hle_kernel32[] = {
+    { "GetProcessVersion",  k_GetProcessVersion },
+    { "GlobalFlags",        k_GlobalFlags },
+    { "DuplicateHandle",    k_DuplicateHandle },
+    { "LockFile",           k_LockFile },
+    { "UnlockFile",         k_LockFile },
+    { "GlobalAddAtomA",     k_GlobalAddAtomA },
+    { "GlobalFindAtomA",    k_GlobalFindAtomA },
+    { "GlobalDeleteAtom",   k_GlobalDeleteAtom },
+    { "GlobalGetAtomNameA", k_GlobalGetAtomNameA },
     { "GetProcessHeap",     k_GetProcessHeap },
     { "GetCommandLineA",    k_GetCommandLineA },
     { "GetCurrentProcess",  k_GetCurrentProcess },

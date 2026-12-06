@@ -32,59 +32,75 @@
 #include "recomp_types.h"   /* g_eax, g_esp, MEM*, recomp_func_t, the dispatch contract */
 
 /* ---- the Win32 ABI, portably ----
- * Win32 is 32-bit stdcall. A guest pointer is a 32-bit VA: on a 32-bit flat
- * host a host address too, on a 64-bit host an offset into the guest's
- * reservation (guest_mem.c). G2H and H2G convert; HANDLE/HWND/HDC are just
- * uint32_t the host looks up. */
+ * Win32 is 32-bit stdcall. HANDLE/HWND/HDC are uint32_t; a guest pointer is a
+ * guest address (VA), which hle_ptr turns into a host pointer. */
 typedef uint32_t win_handle;   /* HANDLE/HWND/HDC/HMODULE/HBITMAP... */
 
-/* ---- guest memory (guest_mem.c) ----
- * Every byte the guest can address is in guest memory, and every pointer a
- * shim hands the guest (RETP, a struct's field) is to guest memory: the
- * heap below, a mapping, or a copy made by hle_guest_static. A host pointer
- * into guest memory converts back with H2G; one that is not aborts. Values
- * below 0x10000 pass through both ways (0 is NULL, a Win32 atom is an atom). */
-void    *hle_g2h(uint32_t va);
-uint32_t hle_h2g(const void *p);
-/* In line: a shim turns a guest pointer into the host's for every argument
- * that is one, some of them thousands of times a frame. (hle_g2h is the same
- * and also makes the reservation if nothing has yet; a guest pointer worth
- * following came out of memory that already did.) */
-static inline void *hle_g2h_inline(uint32_t va) { return va < 0x10000u ? (void *)(uintptr_t)va : (void *)ADDR(va); }
-#define G2H(va) hle_g2h_inline(va)
-#define H2G(p)  hle_h2g(p)
-int      hle_guest_init(void);                           /* the reservation; implied by the first use */
-uint32_t hle_guest_map(uint32_t va, uint32_t size);      /* memory at a fixed VA (an image): the VA, or 0 if taken */
-uint32_t hle_guest_map_any(uint32_t size);               /* memory anywhere, zeroed, 64 KB aligned: the VA, or 0 */
-void     hle_guest_unmap(uint32_t va, uint32_t size);
-void     hle_guest_decommit(uint32_t va, uint32_t size); /* pages given back; zero when touched again */
-int      hle_guest_region_of(uint32_t va, uint32_t *base, uint32_t *size);   /* the mapping holding va, if any */
-uint32_t hle_guest_alloc(uint32_t n);                    /* a zeroed heap block: its VA, or 0 */
-uint32_t hle_guest_alloc2(uint32_t n, int zero);
-uint32_t hle_guest_realloc(uint32_t va, uint32_t n, int zero);
-void     hle_guest_free(uint32_t va);
-uint32_t hle_guest_size(uint32_t va);                    /* what was asked for; 0 if not a block */
-uint32_t hle_guest_capacity(uint32_t va);                /* what it can grow to in place */
-int      hle_guest_block_ok(uint32_t va);
-uint32_t hle_guest_static(const void *data, uint32_t n); /* a copy for the run; the same host pointer gives the same VA */
-uint32_t hle_guest_strdup(const char *s);
-void    *hle_alloc_raw(uint32_t n);                      /* hle_alloc without the zeroing */
-/* printf over the guest's 4-byte argument slots at args_va (hle_format.c):
- * a va_list cannot point at them on a 64-bit host. */
-int      hle_vsnprintf_guest(char *out, size_t cap, const char *fmt, uint32_t args_va);
+/* ---- guest addresses and host pointers ----
+ * With RECOMP_FLAT_MEMORY (a 32-bit host) a VA is a host address. Without it
+ * (a 64-bit host: macOS on arm64, Linux x86-64) the guest's 4 GB is one block
+ * at g_mem_base (guest_mem.c), and a VA is an offset into it. hle_ptr and
+ * hle_va convert either way; guest NULL is host NULL. Anything the guest is
+ * handed an address of must live in that block: allocate it with hle_alloc,
+ * hle_vm_reserve or hle_scratch, never malloc or the host's stack. */
+#if defined(RECOMP_FLAT_MEMORY) || UINTPTR_MAX == 0xFFFFFFFFu
+#define HLE_FLAT 1                                /* any 32-bit host: g_mem_base is 0 */
+static inline void    *hle_ptr(uint32_t va)   { return (void *)(uintptr_t)va; }
+static inline uint32_t hle_va(const void *p)  { return (uint32_t)(uintptr_t)p; }
+#else
+uint32_t hle_va_bad(const void *p);            /* fatal: a host pointer handed to the guest */
+static inline void *hle_ptr(uint32_t va) { return va ? (void *)ADDR(va) : NULL; }
+static inline uint32_t hle_va(const void *p) {
+    if (!p) return 0;
+    uintptr_t off = (uintptr_t)p - (uintptr_t)g_mem_base;
+    return (uint64_t)off >> 32 ? hle_va_bad(p) : (uint32_t)off;
+}
+#endif
 
 /* Stdcall argument access from inside a shim. g_esp -> [ret][arg0][arg1]...,
  * so argument i (0-based) is at g_esp + 4 + 4*i. */
-static inline uint32_t hle_a32(int i) { return MEM32(g_esp + 4u + 4u * (uint32_t)i); }
+static inline uint32_t hle_a32(int i) {
+    return MEM32(g_esp + 4u + 4u * (uint32_t)i);
+}
 #define A32(i)   hle_a32(i)                       /* arg i as uint32_t */
-#define APTR(i)  ((void *)G2H(hle_a32(i)))        /* arg i as a host pointer into guest memory */
-#define ASTR(i)  ((char *)G2H(hle_a32(i)))        /* arg i as a char*  */
+#define APTR(i)  hle_ptr(hle_a32(i))              /* arg i as a pointer */
+#define ASTR(i)  ((char *)hle_ptr(hle_a32(i)))    /* arg i as a char*  */
 
 /* Return from a stdcall shim: set eax and pop ret + argc args. Every shim ends
  * in exactly one of these; the argc is the callee's own purge. */
 #define RET(eax, argc)   do { g_eax = (uint32_t)(eax); g_esp += 4u + 4u * (uint32_t)(argc); return; } while (0)
 #define RETV(argc)       RET(0, argc)                       /* void-returning (eax undefined) */
-#define RETP(ptr, argc)  RET(H2G(ptr), argc)              /* a host pointer into guest memory */
+#define RETP(ptr, argc)  RET(hle_va(ptr), argc)
+
+/* ---- guest memory (guest_mem.c) ----
+ * Pages: a reservation at va (0: anywhere), zero-filled, 0 on failure. */
+void     hle_mem_init(void);                            /* map the guest block; idempotent */
+uint32_t hle_vm_reserve(uint32_t va, uint32_t size);
+void     hle_vm_release(uint32_t va, uint32_t size);
+void     hle_vm_zero(uint32_t va, uint32_t size);       /* decommit: reads as zero again */
+/* The heap every Heap/Local/Global block comes from: a 16-byte header before
+ * each block holds its size. */
+void    *hle_heap_alloc(uint32_t n, int zero);
+void    *hle_heap_realloc(void *p, uint32_t n, int zero);
+void     hle_heap_free(void *p);
+int      hle_heap_ok(const void *p);                    /* one of this heap's blocks */
+uint32_t hle_heap_size(const void *p);
+void     hle_heap_resize(void *p, uint32_t n);          /* shrink in place (the header's size) */
+uint32_t hle_guest_strdup(const char *s);               /* a heap copy, for a host string the guest keeps */
+/* This thread's scratch in guest memory, for a structure handed to the guest
+ * for the length of one call (a CREATESTRUCT, a QueryInterface's out pointer).
+ * Last in, first out: take a mark, allocate, release to the mark. */
+uint32_t hle_scratch_mark(void);
+uint32_t hle_scratch(uint32_t n);                       /* zeroed, 16-byte aligned */
+uint32_t hle_scratch_copy(const void *src, uint32_t n);
+void     hle_scratch_release(uint32_t mark);
+/* printf with a guest format's arguments read from guest memory at args
+ * (wsprintfA, a game's debug printf): %s is a VA. Returns the length. */
+int      hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args);
+/* A guest address for a host string that may already be one (an argument), or
+ * an atom (below 64 KB, passed as is); otherwise a copy in this thread's
+ * scratch, good until the caller releases its mark. */
+uint32_t hle_guest_str_or_atom(const char *s);
 
 /* ---- shim registry ----
  * A shim is named by the Win32 symbol it answers. The host assigns each a
@@ -115,6 +131,28 @@ const char *hle_name(uint32_t va);
 typedef struct { const char *volatile shim; volatile uint32_t from; volatile unsigned long calls; volatile int inside; } hle_thread_seen;
 extern hle_thread_seen hle_threads[HLE_THREADS_SEEN];
 extern int hle_threads_watched;     /* a host sets it to have them kept: they cost every call out a little */
+/* called when guest memory runs out (the heap or pages): a host's log may
+ * want to know */
+extern void (*hle_on_alloc_fail)(const char *what, uint32_t n);
+/* based hosts: where "anywhere" guest reservations stop (0x7F000000, as for a
+ * program that is not large-address-aware; up to 0xFFF00000) */
+extern uint32_t hle_vm_any_hi;
+/* Per-import time spent (ns) on the main thread (hle_mark_main_thread),
+ * indexed like registration order, once hle_shim_timing is set;
+ * hle_in_shim_main is the import that thread runs now, -1 in guest code. */
+extern int hle_shim_timing;
+extern uint64_t hle_shim_ns_main[];
+extern volatile int hle_in_shim_main;
+int hle_shim_total(void);
+const char *hle_shim_name_at(int i);
+void hle_mark_main_thread(void);
+uint64_t hle_mono_ns(void);                      /* CLOCK_MONOTONIC in ns */
+/* short spans, cheaply: hle_ticks_ns(hle_ticks() - t0) is ns. A host calls
+ * hle_tsc_calibrate once at start (it waits 20 ms) and may call it again (it
+ * refines the scale); before that, ticks are ns. */
+uint64_t hle_ticks(void);
+uint64_t hle_ticks_ns(uint64_t ticks);
+void hle_tsc_calibrate(void);
 
 /* ---- native -> guest ----
  * Run a lifted function (window proc, dialog proc, thread start, timer) from
@@ -161,15 +199,32 @@ void     hle_client_to_screen(uint32_t hwnd, int *x, int *y);             /* a p
 void     hle_input_key(int down, uint32_t vk, uint32_t scan);
 void     hle_input_cursor(int screen_x, int screen_y);                    /* GetCursorPos, without a message */
 void     hle_input_key_state(uint32_t vk, int down);                      /* GetKeyState, without a message */
+void     hle_input_position(int *screen_x, int *screen_y);                /* where the cursor is */
+void     hle_input_motion(int dx, int dy);                                /* a relative mouse moved: the cursor stops at the screen's edge, the count does not */
+void     hle_input_wheel(int delta);                                      /* the wheel turned: WHEEL_DELTA (120) a notch, away from the user positive */
+int      hle_input_wheel_total(void);                                     /* the wheel's turning so far (DirectInput's z axis) */
+void     hle_input_raw(int *x, int *y);                                   /* the mouse's movement so far, edges or not (DirectInput's relative axes) */
+extern void (*hle_input_relative_hook)(int on);                           /* a game holds the mouse for its movement alone (an exclusive DirectInput mouse) */
+uint8_t  hle_input_vk(uint32_t vk);                                       /* a key or button's state: bit 7 down */
+extern void (*hle_input_hook)(void);                                      /* after hle_input_mouse/_key: the state changed */
 uint32_t hle_window_at(int screen_x, int screen_y, int *client_x, int *client_y);
 uint32_t hle_focus_window(void);
 uint32_t hle_send(uint32_t hwnd, uint32_t msg, uint32_t wParam, uint32_t lParam);   /* SendMessageA */
 extern void (*hle_dialog_hook)(uint32_t hwnd, uint32_t resource_id);   /* a dialog made from a resource */
 extern void (*hle_cursor_hook)(int x, int y);                          /* the guest moved the cursor */
+/* GL mode: set hle_screen_gl before hle_screen_open (1 OpenGL, 2 Vulkan) and
+ * the window is made for that API with no SDL renderer; the host's 3D layer
+ * draws into it (hle_screen_sdl_window) and says where its picture lies
+ * (hle_screen_gl_picture: source size, then the rectangle in drawable
+ * pixels), so the mouse maps onto the game's coordinates. */
+extern int hle_screen_gl;
+struct SDL_Window *hle_screen_sdl_window(void);
+void hle_screen_gl_picture(int src_w, int src_h, int x, int y, int w, int h);
 /* A cursor from the guest's resources (LoadCursorA), 32x32 monochrome, rows top-down. */
 typedef struct { uint32_t handle; int hot_x, hot_y; uint8_t and_mask[128], xor_mask[128]; } hle_cursor_image_t;
 const hle_cursor_image_t *hle_cursor_image(uint32_t handle);   /* NULL: not one of those (show the system arrow) */
 uint32_t hle_current_cursor(void);                              /* the last SetCursor; 0 if none */
+int      hle_cursor_shown(void);                                /* ShowCursor's count is not negative */
 extern void (*hle_proc_hook)(uint32_t hwnd, uint32_t msg, uint32_t wParam, uint32_t lParam);   /* every message delivered */
 extern volatile int hle_lbutton_reads;   /* GetKeyState/GetAsyncKeyState(VK_LBUTTON) calls so far */
 int         hle_is_window(uint32_t h);
@@ -199,10 +254,7 @@ void  hle_present_close(void);
  * Typed: hle_handle_obj(h, type) is NULL for a handle of another type (type 0
  * takes any). CloseHandle calls the type's closer. */
 enum { HLE_H_FILE = 1, HLE_H_FIND, HLE_H_EVENT, HLE_H_MUTEX, HLE_H_THREAD, HLE_H_SEMAPHORE,
-       HLE_H_REGKEY, HLE_H_SOCKET, HLE_H_OTHER };
-/* A thread's object (HLE_H_THREAD): signalled once its routine has
- * returned, as Windows signals a thread handle; GetExitCodeThread reads it. */
-typedef struct { volatile int done; uint32_t code; } hle_thread_t;
+       HLE_H_REGKEY, HLE_H_SOCKET, HLE_H_OTHER, HLE_H_MAPPING, HLE_H_MMIO };
 uint32_t hle_handle_alloc(int type, void *obj);       /* 0 when the table is full */
 void    *hle_handle_obj(uint32_t h, int type);
 int      hle_handle_type(uint32_t h);
@@ -222,6 +274,7 @@ int  hle_overlay_of(const char *host, char *out, size_t n);       /* -1: not und
 int  hle_host_path_for_write(const char *guest, char *out, size_t n, int keep);
 int  hle_host_path_base(const char *guest, char *out, size_t n);  /* ignoring the overlay */
 void hle_guest_path(const char *host, char *out, size_t n);
+void hle_path_changed(void);          /* a file was made, removed or renamed: the kept directory listings go */
 
 /* ---- host services a shim may need (kernel32.c) ---- */
 void  hle_set_last_error(uint32_t code);           /* what GetLastError answers next */
@@ -230,18 +283,19 @@ void  hle_set_command_line(const char *cmdline);   /* what GetCommandLineA answe
 extern void (*hle_on_exit)(int code);              /* run by ExitProcess before the process goes */
 void  hle_exit(int code);                          /* flush and leave, once */
 uint32_t hle_thread_id(void);                      /* GetCurrentThreadId's answer for this thread */
-uint32_t hle_thread_new_id(void);                  /* an id for a thread about to start... */
-void     hle_thread_adopt_id(uint32_t id);         /* ...which that thread takes as its own */
+int   hle_thread_done(uint32_t h);                 /* a CreateThread handle's thread has ended */
+uint32_t hle_thread_id_new(void);                  /* an id for a thread about to start (CreateThread's) */
+void     hle_thread_id_adopt(uint32_t tid);        /* that thread, first thing: this is its id */
 uint32_t hle_ticks_ms(void);                       /* GetTickCount */
 struct timespec;
 void     hle_clock(struct timespec *ts);           /* the clock the guest's timers read: counted from the process's start */
 /* A polling guest (kernel32.c): a shim the game spins on (PeekMessage with
- * nothing there, the clock while a frame is not yet due, Sleep(0)) calls
- * this; after a burst of such calls inside a millisecond the host sleeps a
- * little, the machine given up, so the spin costs no core. */
+ * nothing there, the clock while a frame is not yet due) calls this; after a
+ * burst of such calls inside a millisecond the host sleeps a little, the
+ * machine given up, so the spin costs no core. Sleep(0) has its own rule. */
 enum { HLE_POLL_MESSAGE, HLE_POLL_TIME, HLE_POLL_YIELD, HLE_POLL_KINDS };
 void  hle_poll(int kind);
-void *hle_alloc(uint32_t n);                       /* a zeroed heap block (HeapFree-able) */
+void *hle_alloc(uint32_t n);                       /* a zeroed heap block (HeapFree-able), in guest memory */
 void  hle_free(void *p);
 void  hle_enter_cs(uint32_t cs);                   /* a guest CRITICAL_SECTION */
 void  hle_leave_cs(uint32_t cs);
@@ -250,6 +304,7 @@ extern int (*hle_wait_hook)(uint32_t h);           /* a host's own waitable: 1 r
 void  hle_set_event(uint32_t h);                    /* SetEvent, under the machine */
 int   hle_filetrace(void);                         /* HLE_FILETRACE=1: log file opens */
 void  hle_set_module_path(const char *real_path);  /* real image path -> GetModuleFileNameA */
+int   hle_exe_path(char *out, size_t n);           /* this program's own path (the host's, not the guest's); 0 if unknown */
 
 /* ---- modules and resources (module.c) ----
  * The host adds its main image (main_image 1); LoadLibraryA adds DLLs. A
@@ -271,19 +326,35 @@ extern const win32hle_shim win32hle_module[];         /* modules, resources, cur
 extern const win32hle_shim win32hle_gdi32[];
 extern const win32hle_shim win32hle_gdidc[];          /* DCs, fonts, text (SDL2_ttf) */
 uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /* a DC drawing into those pixels */
+/* A GDI game's screen: the pixels its window DCs (GetDC, BeginPaint) draw
+ * into, at the display mode's size; screen.c shows them when there is no
+ * DirectDraw primary. seq changes when they may have. */
+void     hle_gdi_window_surface(uint8_t *px, int w, int h, int pitch, int bpp);
+uint32_t hle_gdi_window_dc(void);
+int      hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq);
+void     hle_gdi_window_touched(void);                /* drawn into directly (a movie): show it */
+extern void (*hle_gdi_window_hook)(void);              /* called after a blit to it: screen.c presents */
+/* A DIB section's bitmap (gdi32.c's CreateDIBSection): bottom-up unless topdown. */
+uint32_t hle_gdi_dib_section(const uint8_t *bmi, uint32_t **bits);   /* CreateDIBSection from the host side */
+uint32_t hle_gdi_make_dib(int w, int h, int bpp, uint8_t *bits, int topdown, const uint32_t *ctab, int ncolors, int is555);
 void     hle_gdi_release_dc(uint32_t hdc);
 extern const win32hle_shim win32hle_user32[];
 extern const win32hle_shim win32hle_winmm[];
+extern const win32hle_shim win32hle_lz32[];          /* LZOpenFileA & co: SZDD expanded in memory (lz32.c) */
 extern const win32hle_shim win32hle_wsock32[];        /* by name and by ordinal */
+extern void (*hle_ws_broadcast_hook)(int fd, const void *buf, uint32_t len, unsigned port);   /* after a guest's broadcast sendto */
 void hle_ws_poll(void);                                /* the pump: WSAAsyncSelect notifications */
 extern const win32hle_shim win32hle_ole32[];          /* OLE32 + OLEAUT32 */
 extern const win32hle_shim win32hle_storage[];        /* structured storage: compound files */
 extern const win32hle_shim win32hle_dsound[];         /* DirectSound on SDL audio (dsound.c) */
 extern const win32hle_shim win32hle_ddraw[];          /* DirectDraw in software (ddraw.c) */
+extern const win32hle_shim win32hle_dinput[];         /* DirectInput: the system mouse and keyboard (dinput.c) */
 /* The primary surface, for a presenter: 0 until there is one. seq changes
  * when its pixels or palette may have. */
 int  hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);
 void hle_dd_mode(int *w, int *h, int *bpp);
+extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or palette changed (a blit, an Unlock, a Flip) */
+int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
 int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);   /* 0: not a surface */
 void hle_dsound_set_master(float gain);              /* 0 mutes */
 extern void (*hle_dsound_tap)(const int16_t *stereo, int frames, int rate);   /* what was just mixed, on the audio thread */
@@ -294,6 +365,14 @@ void     hle_audio_clip_stop(unsigned clip);
 int      hle_audio_clip_playing(unsigned clip);
 /* A whole Ogg Vorbis file decoded (vorbisfile.c): malloc'd samples, or NULL. */
 int16_t *hle_vorbis_decode_file(const char *host_path, uint32_t *frames, int *rate, int *channels);
+int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer's (or its 3D interface's) left and right gains, for tests */
+/* A host's answer to IDirectDrawSurface::QueryInterface for an interface the
+ * surface does not serve itself (a Direct3D texture, a device): the object
+ * (AddRef'd), or 0. */
+extern uint32_t (*hle_dd_surface_qi_hook)(uint32_t surface, const uint8_t *iid);
+/* The same for IDirectDraw::QueryInterface (IDirect3D3, say). */
+extern uint32_t (*hle_dd_qi_hook)(const uint8_t *iid);
+void hle_dsound_register_com(void);                  /* CoCreateInstance(CLSID_DirectSound) (recomp_host_init) */
 /* A host's own sound (a movie's), mixed with the game's buffers: interleaved
  * s16 pushed at its own rate. */
 int  hle_audio_stream_open(int rate, int channels);   /* an id, or -1 with no audio */
@@ -302,6 +381,7 @@ int  hle_audio_stream_queued(int id);                 /* frames pushed and not y
 void hle_audio_stream_gain(int id, float gain);
 void hle_audio_stream_close(int id);
 int  hle_file_fd(uint32_t handle);                    /* a file HANDLE's descriptor, or -1 */
+extern const win32hle_shim win32hle_mss[];            /* Miles: file helpers, an MP3 ASI codec on ffmpeg (mss.c) */
 extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink.c; stubs without HLE_WITH_FFMPEG) */
 extern const win32hle_shim win32hle_vorbisfile[];     /* vorbisfile.dll's ov_* by name, on stb_vorbis (vorbisfile.c) */
 /* Direct3D 9 on OpenGL ES 3 (d3d9.c, d3d9_gl.c) and the D3DX it is used with
@@ -381,13 +461,50 @@ extern const char *volatile hle_d3d9_doing;           /* what the drawing half i
 int  hle_screen_open(const char *title, int fullscreen, int headless);
 void hle_screen_pump(void);
 extern int (*hle_screen_key_hook)(int sdl_scancode, int down);   /* nonzero: the host took the key */
+/* Called on the window's thread at each pump, after the window's events, holding
+ * the machine: a host polls what SDL has no events for here (a game controller
+ * it turns into the mouse and keys, through hle_input_*). */
+extern void (*hle_screen_poll_hook)(void);
+/* Whether the window gives the game the mouse's movement alone (SDL's relative
+ * mode, for an exclusive DirectInput mouse). */
+int hle_screen_relative(void);
 void hle_screen_title(const char *title);
 extern int (*hle_screen_cursor_hook)(void);   /* nonzero: show the cursor the guest set (its Win32 menus); unset: the game draws its own */
 extern void (*hle_screen_frame_hook)(const uint8_t *px, int w, int h, int pitch, int bpp);   /* each shown frame */
 extern int (*hle_screen_compose_hook)(const uint8_t *px16, int pitch, int w, int h, uint32_t *out);   /* a 2x picture */
+/* Preferred over compose_hook when set: the presenter scales the 1x frame and
+ * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent
+ * elsewhere) over it, so the CPU does not upscale the whole frame. *dx..*dh
+ * get the 2x sub-rect changed since last call. Returns 1 if HD is live. */
+extern int (*hle_screen_overlay_hook)(const uint8_t *px16, int pitch, int w, int h,
+                                      uint32_t *ov, int *dx, int *dy, int *dw, int *dh);
 int  hle_screen_scale(const char *name);   /* sharp, smooth, crt, nearest, integer: 0 if unknown */
 void hle_screen_bars(int blur);            /* the bars beside the picture: a blur of it, or black */
 extern void (*hle_screen_settings_hook)(const char *scale, int bars, int fullscreen);   /* F11/F12 changed them */
+void hle_screen_fullscreen(int on);        /* as F11 does, the settings hook told */
+void hle_screen_confine(int on);           /* hold the mouse in the picture while focused (default on) */
+const char *hle_screen_settings(int *bars, int *fullscreen);   /* the scaling now; bars and fullscreen if asked */
+/* A popup menu over the picture, the kind the Windows presenter opens on F10:
+ * at the mouse, a submenu beside its item, the arrow keys, Enter and a click
+ * to choose, Esc or a click outside to close. The game has no input while it
+ * is open. The items are the caller's and must outlive the menu; chosen(id)
+ * runs on the game's thread, after the menu has closed. No-op headless. */
+typedef struct hle_menu_item {
+    const char *label;                     /* NULL: a separator */
+    const char *hint;                      /* right-aligned (its key: "F12"), or NULL */
+    int id;                                /* given to chosen(); 0 without a submenu: grayed */
+    int checked;
+    const struct hle_menu_item *sub;       /* a submenu of nsub items, instead of an id */
+    int nsub;
+} hle_menu_item_t;
+void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id));
+int  hle_screen_menu_open(void);
+int  hle_screen_desktop(int *w, int *h);  /* the display's size (logical on a Mac); 0 headless */
+/* The display modes DirectDraw offers (ddraw.c), smallest first, with a
+ * display of dw x dh among them (0 x 0: none); returns how many. */
+#define HLE_DD_MAX_MODES 32
+int  hle_dd_modes(int dw, int dh, int (*out)[2]);
+const char *hle_font_file(const char *face, int bold, int italic);   /* a TrueType file for a Windows face (gdidc.c) */
 extern const win32hle_shim win32hle_advapi32[];       /* the registry; COMCTL32, VERSION, SHELL32 */
 /* The registry (advapi32.c), in memory: seeded by the host, optionally saved
  * to a file on every write. Roots are the HKEY_ values (HKLM 0x80000002). */
@@ -401,6 +518,7 @@ void hle_reg_load(const char *file);
  * hle_com_QueryInterface/AddRef/Release are an IUnknown for such objects. */
 uint32_t hle_com_vtable(const win32hle_shim *methods);
 uint32_t hle_com_new(uint32_t vtable, uint32_t size);
+void     hle_com_free(uint32_t obj);                  /* the last Release of an hle_com_new object */
 void     hle_com_register_class(const uint8_t *clsid, uint32_t (*create)(const uint8_t *iid, uint32_t *out));
 void     hle_com_QueryInterface(void);
 void     hle_com_AddRef(void);

@@ -29,7 +29,14 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <strings.h>
 #include "win32hle.h"
+
+#ifndef MSG_NOSIGNAL             /* macOS: the socket says so instead (SO_NOSIGPIPE, at creation) */
+#define MSG_NOSIGNAL 0
+#endif
 
 #define SOCK_BASE 0x1000u
 #define INVALID_SOCKET 0xFFFFFFFFu
@@ -117,6 +124,9 @@ static void w_socket(void) {                             /* (af, type, protocol)
         RET(INVALID_SOCKET, 3);
     }
     int fd = ipx ? socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : socket(AF_INET, type == 2 ? SOCK_DGRAM : SOCK_STREAM, proto);
+#ifdef SO_NOSIGPIPE
+    if (fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
     if (fd < 0 || fd >= 0x10000) { if (fd >= 0) close(fd); g_wsa_error = wsa_errno(errno); RET(INVALID_SOCKET, 3); }
     if (ipx) g_ipx[fd >> 3] |= (uint8_t)(1 << (fd & 7));
     else g_ipx[fd >> 3] &= (uint8_t)~(1 << (fd & 7));
@@ -144,6 +154,9 @@ static void w_connect(void) {
 }
 static void w_listen(void) { if (listen(fd_of(A32(0)), (int)A32(1)) != 0) FAIL(2); RET(0, 2); }
 static int nettrace(void) { static int on = -1; if (on < 0) on = getenv("HLE_NETTRACE") != NULL; return on; }
+/* a datagram the guest broadcast (255.255.255.255), for a host that also
+ * sends it elsewhere (game servers on the Internet that answer a LAN search) */
+void (*hle_ws_broadcast_hook)(int fd, const void *buf, uint32_t len, unsigned port);
 static void w_sendto(void) {                             /* (s, buf, len, flags, to, tolen) */
     struct sockaddr_in a;
     ssize_t n;
@@ -152,6 +165,8 @@ static void w_sendto(void) {                             /* (s, buf, len, flags,
         else to_host((const uint8_t *)APTR(4), &a);
         n = sendto(fd_of(A32(0)), APTR(1), A32(2), MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof a);
         if (nettrace()) fprintf(stderr, "[net] sendto %s:%u %u bytes -> %d%s\n", inet_ntoa(a.sin_addr), ntohs(a.sin_port), A32(2), (int)n, n < 0 ? strerror(errno) : "");
+        if (n >= 0 && hle_ws_broadcast_hook && !is_ipx(fd_of(A32(0))) && a.sin_addr.s_addr == htonl(INADDR_BROADCAST))
+            hle_ws_broadcast_hook(fd_of(A32(0)), APTR(1), A32(2), ntohs(a.sin_port));
     }
     else n = send(fd_of(A32(0)), APTR(1), A32(2), MSG_NOSIGNAL);
     if (n < 0) FAIL(6);
@@ -203,7 +218,7 @@ static void w_getsockopt(void) {                         /* (s, level, opt, val,
     if (A32(1) == NSPROTO_IPX) {
         uint32_t o = A32(3);
         if (A32(2) == 0x4007u && o) {                    /* IPX_ADDRESS: IPXEmu's one adapter */
-            memset(G2H(o), 0, 24);
+            memset(hle_ptr(o), 0, 24);
             MEM8(o + 13) = 1;                            /* node 00:00:00:00:00:01 */
             MEM8(o + 15) = 1;                            /* status: up */
             MEM32(o + 16) = 1470, MEM32(o + 20) = 1000000;   /* max packet, link speed */
@@ -252,11 +267,11 @@ static void w_ntohl(void) { RET(ntohl(A32(0)), 1); }
 static void w_ntohs(void) { RET(ntohs((uint16_t)A32(0)), 1); }
 static void w_inet_addr(void) { RET(ASTR(0) ? inet_addr(ASTR(0)) : 0xFFFFFFFFu, 1); }
 static void w_inet_ntoa(void) {                          /* (in_addr by value) */
-    static __thread uint32_t bv;                         /* 16 bytes of guest memory per thread, as Winsock's */
-    if (!bv) bv = hle_guest_alloc(16);
+    static __thread char *buf;                           /* guest memory: the guest reads it */
+    if (!buf) buf = (char *)hle_alloc(16);
     uint32_t a = A32(0);
-    snprintf((char *)G2H(bv), 16, "%u.%u.%u.%u", a & 255, (a >> 8) & 255, (a >> 16) & 255, a >> 24);
-    RET(bv, 1);
+    snprintf(buf, 16, "%u.%u.%u.%u", a & 255, (a >> 8) & 255, (a >> 16) & 255, a >> 24);
+    RETP(buf, 1);
 }
 static void w_gethostname(void) {
     if (gethostname(ASTR(0), A32(1)) != 0) FAIL(2);
@@ -265,23 +280,42 @@ static void w_gethostname(void) {
 /* hostent, in guest-readable memory: name, aliases, addrtype(2), length(2),
  * addr_list. One per thread, as Winsock's is. */
 static void w_gethostbyname(void) {
-    /* in guest memory: hostent (16), then lp[9], addr[8], a null, the name */
-    static __thread uint32_t hv;
-    enum { HE = 16, LP = HE, ADDR_ = LP + 36, NONE = ADDR_ + 32, NM = NONE + 4, ALL = NM + 256 };
-    if (!hv) hv = hle_guest_alloc(ALL);
-    struct hostent *h = ASTR(0) ? gethostbyname(ASTR(0)) : NULL;
-    if (!h || h->h_addrtype != AF_INET) { g_wsa_error = WSAHOST_NOT_FOUND; RET(0, 1); }
-    memset(G2H(hv), 0, ALL);
-    snprintf((char *)G2H(hv + NM), 256, "%s", h->h_name);
-    MEM32(hv) = hv + NM;                                 /* h_name */
-    MEM32(hv + 4) = hv + NONE;                           /* h_aliases: an empty list */
-    MEM16(hv + 8) = 2, MEM16(hv + 10) = 4;               /* AF_INET, 4 bytes */
-    MEM32(hv + 12) = hv + LP;                            /* h_addr_list */
-    for (int i = 0; i < 8 && h->h_addr_list[i]; i++) {
-        memcpy(G2H(hv + ADDR_ + 4u * (uint32_t)i), h->h_addr_list[i], 4);
-        MEM32(hv + LP + 4u * (uint32_t)i) = hv + ADDR_ + 4u * (uint32_t)i;
+    typedef struct { uint32_t name, aliases; uint16_t type, len; uint32_t list; uint32_t lp[9]; uint32_t addr[8]; uint32_t none; char nm[256]; } guest_hostent;
+    static __thread guest_hostent *he;
+    if (!he) he = (guest_hostent *)hle_alloc(sizeof *he);
+    const char *name = ASTR(0);
+    struct hostent *h = name ? gethostbyname(name) : NULL;
+    memset(he, 0, sizeof *he);
+    he->name = hle_va(he->nm);
+    he->aliases = hle_va(&he->none);
+    he->type = 2, he->len = 4;
+    he->list = hle_va(he->lp);
+    if (h && h->h_addrtype == AF_INET) {
+        snprintf(he->nm, sizeof he->nm, "%s", h->h_name);
+        for (int i = 0; i < 8 && h->h_addr_list[i]; i++) {
+            memcpy(&he->addr[i], h->h_addr_list[i], 4);
+            he->lp[i] = hle_va(&he->addr[i]);
+        }
+        RETP(he, 1);
     }
-    RET(hv, 1);
+    /* Windows always resolves its own name; a Mac's (a .local name) may not
+     * be in the resolver gethostbyname uses, and a game that looks itself up
+     * goes on as if it had an address (Yuri's Revenge's WOnline screen does).
+     * Its own name is its interfaces' IPv4 addresses, or loopback. */
+    char self[256];
+    if (!name || gethostname(self, sizeof self) != 0 || strcasecmp(name, self)) { g_wsa_error = WSAHOST_NOT_FOUND; RET(0, 1); }
+    snprintf(he->nm, sizeof he->nm, "%s", self);
+    int n = 0;
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) == 0) {
+        for (struct ifaddrs *i = ifs; i && n < 8; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !(i->ifa_flags & IFF_LOOPBACK) && (i->ifa_flags & IFF_UP))
+                memcpy(&he->addr[n++], &((struct sockaddr_in *)i->ifa_addr)->sin_addr, 4);
+        freeifaddrs(ifs);
+    }
+    if (!n) he->addr[n++] = htonl(INADDR_LOOPBACK);
+    for (int i = 0; i < n; i++) he->lp[i] = hle_va(&he->addr[i]);
+    RETP(he, 1);
 }
 
 /* ---- WSAAsyncSelect ---- */
@@ -315,14 +349,53 @@ void hle_ws_poll(void) {
 /* EnumProtocolsA(protocols, buffer, &length): what IPXEmu answers, the IPX
  * entry (when IPX is asked for, or everything is), as a PROTOCOL_INFOA. */
 static void w_EnumProtocolsA(void) {
-    static char ipx_name[] = "IPX";
+    static uint32_t ipx_name;                            /* the guest keeps it */
+    if (!ipx_name) ipx_name = hle_guest_strdup("IPX");
     uint32_t list = A32(0), buf = A32(1), lenp = A32(2), want = !list;
     for (uint32_t p = list; p && MEM32(p); p += 4) if (MEM32(p) == NSPROTO_IPX) want = 1;
     if (!want) RET(0, 3);
     if (!lenp || MEM32(lenp) < 32) { if (lenp) MEM32(lenp) = 32; g_wsa_error = 10055u /* WSAENOBUFS */; RET(SOCKET_ERROR, 3); }
     MEM32(buf) = 0x609, MEM32(buf + 4) = AF_IPX_WIN, MEM32(buf + 8) = 16, MEM32(buf + 12) = 14;
-    MEM32(buf + 16) = 2, MEM32(buf + 20) = NSPROTO_IPX, MEM32(buf + 24) = 576, MEM32(buf + 28) = hle_guest_strdup(ipx_name);
+    MEM32(buf + 16) = 2, MEM32(buf + 20) = NSPROTO_IPX, MEM32(buf + 24) = 576, MEM32(buf + 28) = ipx_name;
     RET(1, 3);
+}
+
+/* select(nfds, read, write, except, timeout): Winsock's fd_set is a count and
+ * an array of up to 64 SOCKETs (not a bitmap), timeval two 32-bit longs, a
+ * NULL timeout waits for ever. Done with poll(); each set is rewritten to hold
+ * only its ready sockets, and the total is returned. A wait gives the
+ * machine to the other guest threads. */
+static void w_select(void) {
+    uint32_t set[3] = { A32(1), A32(2), A32(3) }, tv = A32(4);
+    struct pollfd pf[192];
+    int which[192], n = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!set[k]) continue;
+        uint32_t cnt = MEM32(set[k]);
+        if (cnt > 64) cnt = 64;
+        for (uint32_t i = 0; i < cnt; i++) {
+            int fd = fd_of(MEM32(set[k] + 4 + 4 * i));
+            if (fd < 0) { g_wsa_error = WSAENOTSOCK; RET(SOCKET_ERROR, 5); }
+            pf[n].fd = fd, pf[n].revents = 0;
+            pf[n].events = k == 0 ? POLLIN : k == 1 ? POLLOUT : POLLPRI;
+            which[n++] = k;
+        }
+    }
+    int ms = tv ? (int)(MEM32(tv) * 1000u + MEM32(tv + 4) / 1000u) : -1;
+    if (ms) hle_block_begin();
+    int r = poll(pf, (nfds_t)n, ms);
+    if (ms) hle_block_end();
+    if (r < 0) FAIL(5);
+    uint32_t total = 0, out[3] = { 0, 0, 0 };
+    for (int j = 0; j < n; j++) {
+        short ev = pf[j].revents;
+        int k = which[j];
+        int ready = k == 0 ? (ev & (POLLIN | POLLHUP | POLLERR)) != 0
+                  : k == 1 ? (ev & (POLLOUT | POLLERR)) != 0 : (ev & (POLLPRI | POLLERR)) != 0;
+        if (ready) MEM32(set[k] + 4 + 4 * out[k]++) = (uint32_t)pf[j].fd + SOCK_BASE, total++;
+    }
+    for (int k = 0; k < 3; k++) if (set[k]) MEM32(set[k]) = out[k];
+    RET(total, 5);
 }
 
 #define SHIM2(ord, name, fn) { "wsock32.dll#" #ord, fn }, { name, fn }
@@ -343,6 +416,7 @@ const win32hle_shim win32hle_wsock32[] = {
     SHIM2(15, "ntohs", w_ntohs),
     SHIM2(16, "recv", w_recv),
     SHIM2(17, "recvfrom", w_recvfrom),
+    SHIM2(18, "select", w_select),
     SHIM2(19, "send", w_send),
     SHIM2(20, "sendto", w_sendto),
     SHIM2(21, "setsockopt", w_setsockopt),

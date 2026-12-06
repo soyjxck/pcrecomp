@@ -162,7 +162,7 @@ static void k_GetProcAddress(void) {                     /* (hModule, name or or
             snprintf(nm, sizeof nm, "%s#%u", g_mod[i].base_name, n);
             va = hle_resolve(nm);
         } else {
-            va = hle_resolve((const char *)G2H(n));
+            va = hle_resolve((const char *)hle_ptr(n));
         }
     } else if (i >= 0 && n >= 0x10000u) {
         /* A DLL that was mapped: its own code is not run, but a host may have
@@ -171,7 +171,7 @@ static void k_GetProcAddress(void) {                     /* (hModule, name or or
     }
     if (!va) {
         fprintf(stderr, "[module] GetProcAddress(%s, %s%s): not answered\n", i >= 0 ? g_mod[i].base_name : "?",
-                n < 0x10000u ? "#" : "", n < 0x10000u ? "" : (const char *)G2H(n));
+                n < 0x10000u ? "#" : "", n < 0x10000u ? "" : (const char *)hle_ptr(n));
         hle_set_last_error(ERROR_PROC_NOT_FOUND);
     }
     RET(va, 2);
@@ -185,7 +185,7 @@ static void k_GetProcAddress(void) {                     /* (hModule, name or or
  * entry's address. */
 static int name_matches(uint32_t root, uint32_t entry_name, uint32_t want) {
     if (want < 0x10000u) return !(entry_name & 0x80000000u) && entry_name == want;
-    const char *w = (const char *)G2H(want);
+    const char *w = (const char *)hle_ptr(want);
     if (w[0] == '#') return !(entry_name & 0x80000000u) && entry_name == (uint32_t)atoi(w + 1);
     if (!(entry_name & 0x80000000u)) return 0;
     uint32_t s = root + (entry_name & 0x7FFFFFFFu);
@@ -207,7 +207,21 @@ static uint32_t dir_lookup(uint32_t root, uint32_t dir, uint32_t want, int any) 
     }
     return 0xFFFFFFFFu;
 }
+/* The main image is registered before it is mapped (hle_set_module_path runs
+ * first), so its resource directory is filled in lazily here, on the first
+ * lookup, from the now-mapped PE's DataDirectory[2]. Without this an EXE's own
+ * resources (MFC's strings, dialogs, menus) are invisible and MFC aborts. */
+static void ensure_rsrc(int m) {
+    if (m < 0 || g_mod[m].rsrc || !g_mod[m].base) return;
+    uint32_t base = g_mod[m].base;
+    if (MEM16(base) != 0x5A4D) return;                   /* 'MZ' */
+    uint32_t nt = base + MEM32(base + 0x3C);
+    if (MEM32(nt) != 0x00004550u || MEM16(nt + 24) != 0x10B) return;   /* 'PE\0\0', PE32 */
+    uint32_t dd = nt + 24 + 0x70;                        /* optional header + DataDirectory[2] (resource) */
+    g_mod[m].rsrc = MEM32(dd), g_mod[m].rsrc_size = MEM32(dd + 4);
+}
 static uint32_t find_resource(int m, uint32_t name, uint32_t type) {
+    ensure_rsrc(m);
     if (m < 0 || !g_mod[m].rsrc) return 0;
     uint32_t root = g_mod[m].base + g_mod[m].rsrc;
     uint32_t t = dir_lookup(root, root, type, 0);

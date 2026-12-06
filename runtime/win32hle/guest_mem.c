@@ -1,412 +1,502 @@
 /*
- * guest_mem.c - the guest's address space, and a heap inside it.
+ * guest_mem.c - the memory a guest can see: page reservations (VirtualAlloc,
+ * the PE images, thread stacks), the heap (HeapAlloc, Local/Global, COM
+ * objects, surfaces) and per-thread scratch. See win32hle.h.
  *
- * Lifted code holds 32-bit guest addresses (VAs). On a 32-bit flat host a VA
- * is a host address (g_mem_base is 0). On a 64-bit host the guest's 4 GB is
- * one reservation, g_mem_base is its host address, and recomp_types.h's ADDR
- * adds the two; no host pointer is ever handed to the guest, and nothing the
- * guest can see lives outside the reservation. This file is the one place
- * that knows which of the two the host is.
+ * Flat (HLE_FLAT: any 32-bit host): a VA is a host address, so pages
+ * are mmaps where the guest asks for them and the heap is malloc.
  *
- * Everything the guest can address comes through here: the image (pe_loader),
- * VirtualAlloc regions, guest thread stacks and TIBs (host_lite), the heap
- * (kernel32's HeapAlloc and the host's own hle_alloc), COM objects and their
- * vtables (ole32), surfaces (ddraw), sound buffers (dsound), and the few
- * constants a shim hands the guest (hle_guest_static).
- *
- * Layout of the guest space, as Windows lays a 32-bit process out:
- *   0x00000000  64 KB never mapped (a null pointer faults, atoms live here)
- *   0x00400000  the image, at its own base
- *   0x10000000  heap chunks, stacks, DLLs, VirtualAlloc(NULL): upwards
- *   0x7E000000  pseudo-modules and the shim VAs (host_lite): never memory
- * Nothing goes above 2 GB, so a game that treats pointers as signed is safe.
- *
- * The heap is a size-class allocator: small blocks from per-class free
- * lists carved out of 1 MB chunks, large ones as their own page-rounded
- * chunks. Each block has a 16-byte header (size, 'HEAP', class), so
- * HeapSize and _msize answer from it, and a free of something that is not a
- * block is caught. One mutex: guest code runs under the machine lock, but a
- * host thread (a mixer, a recorder) may allocate too.
+ * Based (a 64-bit host): the guest's 4 GB is one mapping at g_mem_base, and
+ * nothing outside it has a VA. Pages are ranges of that mapping, tracked here
+ * and left inaccessible until reserved, as on Windows; the heap is size
+ * classes carved from reservations. Host pages may be larger than the guest's
+ * 4 KB (16 KB on Apple silicon), so reservations go in 64 KB units, the
+ * Windows allocation granularity.
  */
-#define _GNU_SOURCE
+#define _GNU_SOURCE   /* MAP_ANONYMOUS */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include "win32hle.h"
 
-/* A host with no mmap (the Switch: newlib, and no way for a homebrew program
- * to reserve address space without committing it) keeps the guest in ONE
- * ALLOCATED BLOCK of HLE_GUEST_ARENA bytes instead of a 4 GB reservation.
- * Guest addresses are offsets into it just the same; what changes is that
- * the space ends at the block's size and that everything without an address
- * of its own is placed low, straight after the image, so the block can be a
- * few hundred megabytes. */
-#if defined(__SWITCH__) && !defined(HLE_GUEST_ARENA)
-#define HLE_GUEST_ARENA 0x20000000u      /* 512 MB */
-#endif
-#ifdef HLE_GUEST_ARENA
-#include <malloc.h>
-#else
-#include <sys/mman.h>
-#endif
-
-#define GUEST_LOW   0x00010000u          /* below: never mapped */
-#define GUEST_TOP   0x7E000000u          /* the pseudo-modules and shim VAs start here */
-#ifdef HLE_GUEST_ARENA
-#define GUEST_DYN   0x02000000u          /* where anything without an address goes */
-#define GUEST_END   ((uint32_t)(HLE_GUEST_ARENA))   /* where guest memory ends */
-#else
-#define GUEST_DYN   0x10000000u
-#define GUEST_END   GUEST_TOP
-#endif
-#define GRAN        0x10000u             /* allocation granularity, as Windows' */
-#define CHUNK       (1u << 20)           /* a heap chunk */
-#define HDR         16u
-#define MAGIC       0x48454150u          /* 'HEAP' */
-
-/* One lock, recursive: the heap holds it while it asks the region layer for
- * a chunk, and a free hands a large block back through the same layer. */
-static pthread_mutex_t g_lock;
-static pthread_once_t  g_lock_once = PTHREAD_ONCE_INIT;
-static void lock_init(void) {
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g_lock, &a);
-    pthread_mutexattr_destroy(&a);
-}
-static void lock(void)   { pthread_once(&g_lock_once, lock_init); pthread_mutex_lock(&g_lock); }
-static void unlock(void) { pthread_mutex_unlock(&g_lock); }
-static int g_inited;
-static size_t g_page;
-
-/* ---- the reservation ------------------------------------------------- */
-
-static int is64(void) { return sizeof(void *) > 4; }
-
-static void init_locked(void) {
-    if (g_inited) return;
-    g_inited = 1;
-#ifdef HLE_GUEST_ARENA
-    g_page = 0x1000;
-    void *block = memalign(GRAN, HLE_GUEST_ARENA);
-    if (!block) { fprintf(stderr, "[guest] cannot allocate %u MB for the guest\n", (unsigned)(HLE_GUEST_ARENA >> 20)); abort(); }
-    g_mem_base = (ptrdiff_t)(uintptr_t)block;
-    return;
-#else
-    g_page = (size_t)sysconf(_SC_PAGESIZE);
-    if (!is64()) { g_mem_base = 0; return; }             /* flat: a VA is a host address */
-    /* The whole 4 GB, read-write but untouched (so unbacked), except the
-     * first 64 KB, which stays inaccessible so a guest null dereference
-     * faults as it would on Windows. */
-    void *m = mmap(NULL, 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) { fprintf(stderr, "[guest] cannot reserve 4 GB of address space\n"); abort(); }
-    if (mprotect((uint8_t *)m + GUEST_LOW, 0x100000000ull - GUEST_LOW, PROT_READ | PROT_WRITE) != 0) {
-        fprintf(stderr, "[guest] cannot make the guest space writable\n"); abort();
-    }
-    g_mem_base = (ptrdiff_t)(uintptr_t)m;
-#endif
-}
-static void init(void) { lock(); init_locked(); unlock(); }
-int hle_guest_init(void) { init(); return 0; }
-
-void *hle_g2h(uint32_t va) {
-    /* Small values pass through: 0 stays NULL and a Win32 atom (a class name
-     * below 0x10000) stays an atom, so `if (!p)` and `(uintptr_t)p < 0x10000`
-     * mean the same on both hosts. */
-    if (va < GUEST_LOW) return (void *)(uintptr_t)va;
-    if (!g_inited) init();
-    return (void *)ADDR(va);
-}
-uint32_t hle_h2g(const void *p) {
-    uintptr_t h = (uintptr_t)p;
-    if (h < GUEST_LOW) return (uint32_t)h;
-    if (!g_inited) init();
-    uintptr_t off = h - (uintptr_t)g_mem_base;
-    if (off >= 0x100000000ull || off < GUEST_LOW) {
-        fprintf(stderr, "[guest] host pointer %p is not in guest memory (in sub_%08X, import %s)\n", p, g_cur_func,
-                g_cur_import ? g_cur_import : "(none)");
-        abort();
-    }
-    return (uint32_t)off;
-}
-
-/* ---- regions: who has which part of the space ------------------------ */
-
-#define MAX_REGIONS 4096
-static struct { uint32_t va, size; } g_region[MAX_REGIONS];
-static int g_nregion;
-static uint32_t g_cursor = GUEST_DYN;
-
-static int overlaps(uint32_t va, uint32_t size) {
-    for (int i = 0; i < g_nregion; i++)
-        if (va < g_region[i].va + g_region[i].size && g_region[i].va < va + size) return 1;
-    return 0;
-}
-static int region_add(uint32_t va, uint32_t size) {
-    if (g_nregion >= MAX_REGIONS) return 0;
-    g_region[g_nregion].va = va, g_region[g_nregion].size = size;
-    g_nregion++;
-    return 1;
-}
-static uint32_t round_gran(uint32_t v) { return (v + GRAN - 1) & ~(GRAN - 1); }
-
-/* Memory at a fixed VA (an image at its base, VirtualAlloc with an address):
- * the VA, or 0 if that range is taken. */
-uint32_t hle_guest_map(uint32_t va, uint32_t size) {
-    init();
-    uint32_t lo = va & ~(GRAN - 1), hi = round_gran(va + size);
-    if (lo < GUEST_LOW || hi > GUEST_END || hi <= lo) return 0;
-    lock();
-    if (overlaps(lo, hi - lo) || !region_add(lo, hi - lo)) { unlock(); return 0; }
-    unlock();
-#ifdef HLE_GUEST_ARENA
-    memset((void *)ADDR(lo), 0, hi - lo);                /* allocated memory is not zero until made so */
-#else
-    if (!is64()) {
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-        void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED || (uint32_t)(uintptr_t)p != lo) { if (p != MAP_FAILED) munmap(p, hi - lo); hle_guest_unmap(lo, hi - lo); return 0; }
-    }
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
 #endif
-    return va;
-}
-/* Memory anywhere: a 64 KB-aligned VA, zero-filled. */
-uint32_t hle_guest_map_any(uint32_t size) {
-    init();
-    size = round_gran(size);
+
+#define HDR   16u            /* [size][magic][class][-] before every heap block */
+#define MAGIC 0x48454150u    /* 'HEAP' */
+#define GRAN  0x10000u       /* the reservation unit */
+
+/* out of guest memory: a host's log may want to know (flat: the 32-bit space
+ * is small; based: the guest's 4 GB) */
+void (*hle_on_alloc_fail)(const char *what, uint32_t n);
+
+#ifdef HLE_FLAT
+/* ================================================================ flat */
+
+#ifdef __EMSCRIPTEN__
+/* WebAssembly: one linear memory, and a guest VA is an address in it. There
+ * is no mmap at a fixed address and no protection, so a fixed reservation
+ * (the PE image at its base) is simply a range below HLE_FIXED_END, where
+ * the toolchain puts nothing (the program is linked with GLOBAL_BASE there;
+ * everything of its own, data, stack and heap, is above), tracked here so
+ * two cannot overlap; a reservation anywhere is a 64 KB-aligned block from
+ * malloc. Both are zeroed. */
+#ifndef HLE_FIXED_END
+#define HLE_FIXED_END 0x01000000u
+#endif
+#define WASM_GRAN 0x10000u
+#define WASM_MAX_RES 1024
+static pthread_mutex_t g_res_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t lo, hi; int fixed; } g_res[WASM_MAX_RES];
+static int g_nres;
+
+void hle_mem_init(void) {}
+
+uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
     if (!size) return 0;
-#ifndef HLE_GUEST_ARENA
-    if (!is64()) {
-        void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return 0;
-        lock();
-        region_add((uint32_t)(uintptr_t)p, size);
-        unlock();
-        return (uint32_t)(uintptr_t)p;
+    uint32_t r = 0;
+    pthread_mutex_lock(&g_res_lock);
+    if (g_nres >= WASM_MAX_RES) { pthread_mutex_unlock(&g_res_lock); return 0; }
+    if (va) {
+        uint64_t lo = va & ~(uint64_t)(WASM_GRAN - 1), hi = ((uint64_t)va + size + WASM_GRAN - 1) & ~(uint64_t)(WASM_GRAN - 1);
+        int ok = lo >= WASM_GRAN && hi <= HLE_FIXED_END;
+        for (int i = 0; ok && i < g_nres; i++) if (lo < g_res[i].hi && hi > g_res[i].lo) ok = 0;
+        if (ok) {
+            memset((void *)(uintptr_t)lo, 0, (size_t)(hi - lo));
+            g_res[g_nres].lo = (uint32_t)lo, g_res[g_nres].hi = (uint32_t)hi, g_res[g_nres].fixed = 1, g_nres++;
+            r = (uint32_t)lo;
+        }
+    } else {
+        size_t n = ((size_t)size + WASM_GRAN - 1) & ~(size_t)(WASM_GRAN - 1);
+        void *p = NULL;
+        if (posix_memalign(&p, WASM_GRAN, n) == 0 && p) {
+            memset(p, 0, n);
+            g_res[g_nres].lo = (uint32_t)(uintptr_t)p, g_res[g_nres].hi = (uint32_t)((uintptr_t)p + n), g_res[g_nres].fixed = 0, g_nres++;
+            r = (uint32_t)(uintptr_t)p;
+        }
     }
-#endif
-    lock();
-    uint32_t va = g_cursor;
-    for (int tries = 0; tries < MAX_REGIONS; tries++) {  /* first fit from the cursor, wrapping once */
-        if (va + size > GUEST_END || va + size < va) { va = GUEST_DYN; }
-        if (!overlaps(va, size)) break;
-        /* step past the region in the way */
-        uint32_t next = 0xFFFFFFFFu;
-        for (int i = 0; i < g_nregion; i++)
-            if (va < g_region[i].va + g_region[i].size && g_region[i].va < va + size) {
-                uint32_t e = g_region[i].va + g_region[i].size;
-                if (e < next) next = e;
-            }
-        va = round_gran(next);
-    }
-    if (overlaps(va, size) || va + size > GUEST_END || !region_add(va, size)) {
-        unlock();
-        fprintf(stderr, "[guest] out of guest address space (%u bytes)\n", size);
-        return 0;
-    }
-    g_cursor = va + size;
-    unlock();
-    memset((void *)ADDR(va), 0, size);                   /* a reused range may hold old bytes */
-    return va;
+    pthread_mutex_unlock(&g_res_lock);
+    return r;
 }
-void hle_guest_unmap(uint32_t va, uint32_t size) {
-    uint32_t lo = va & ~(GRAN - 1), hi = round_gran(va + size);
-    lock();
-    for (int i = 0; i < g_nregion; i++)
-        if (g_region[i].va == lo) { g_region[i] = g_region[--g_nregion]; break; }
-    unlock();
-#ifndef HLE_GUEST_ARENA
-    if (!is64()) { munmap((void *)(uintptr_t)lo, hi - lo); return; }
-#endif
-    hle_guest_decommit(lo, hi - lo);
+void hle_vm_release(uint32_t va, uint32_t size) {
+    (void)size;
+    pthread_mutex_lock(&g_res_lock);
+    for (int i = 0; i < g_nres; i++) {
+        if (g_res[i].lo != va) continue;
+        if (g_res[i].fixed) memset((void *)(uintptr_t)va, 0, g_res[i].hi - g_res[i].lo);
+        else free((void *)(uintptr_t)va);
+        g_res[i] = g_res[--g_nres];
+        break;
+    }
+    pthread_mutex_unlock(&g_res_lock);
 }
-/* Give the pages back; they read as zero when touched again. */
-void hle_guest_decommit(uint32_t va, uint32_t size) {
-    if (!g_inited) return;
-    uintptr_t a = ADDR(va), e = ADDR(va) + size;
-    a = (a + g_page - 1) & ~(g_page - 1);
-    e &= ~(g_page - 1);
-#ifdef HLE_GUEST_ARENA
-    if (e > a) memset((void *)a, 0, e - a);              /* nothing to hand back; only the promise of zeros */
+void hle_vm_zero(uint32_t va, uint32_t size) { memset((void *)(uintptr_t)va, 0, size); }
+
 #else
-    if (e > a) madvise((void *)a, e - a, MADV_DONTNEED);
+void hle_mem_init(void) {}
+
+uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
+    void *p = mmap(va ? (void *)(uintptr_t)(va & ~0xFFFFu) : NULL, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | (va ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+    if (p == MAP_FAILED) { if (hle_on_alloc_fail && !va) hle_on_alloc_fail("pages", size); return 0; }
+    if (va && (uint32_t)(uintptr_t)p != (va & ~0xFFFFu)) { munmap(p, size); return 0; }
+    return (uint32_t)(uintptr_t)p;
+}
+void hle_vm_release(uint32_t va, uint32_t size) { munmap((void *)(uintptr_t)va, size); }
+void hle_vm_zero(uint32_t va, uint32_t size)    { madvise((void *)(uintptr_t)va, size, MADV_DONTNEED); }
+#endif /* !__EMSCRIPTEN__ */
+
+void *hle_heap_alloc(uint32_t n, int zero) {
+    uint8_t *p = (uint8_t *)(zero ? calloc(1, (size_t)n + HDR) : malloc((size_t)n + HDR));
+    if (!p) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap", n); return NULL; }
+    ((uint32_t *)p)[0] = n, ((uint32_t *)p)[1] = MAGIC;
+    return p + HDR;
+}
+void hle_heap_free(void *u) {
+    if (!u) return;
+    if (!hle_heap_ok(u)) { fprintf(stderr, "[win32hle] free of a block this heap did not hand out: %p\n", u); return; }
+    ((uint32_t *)((uint8_t *)u - HDR))[1] = 0;
+    free((uint8_t *)u - HDR);
+}
+void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+    if (!u) return hle_heap_alloc(n, zero);
+    uint32_t old = hle_heap_size(u);
+    uint8_t *p = (uint8_t *)realloc((uint8_t *)u - HDR, (size_t)n + HDR);
+    if (!p) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap grow", n); return NULL; }
+    ((uint32_t *)p)[0] = n;
+    if (zero && n > old) memset(p + HDR + old, 0, n - old);
+    return p + HDR;
+}
+
+#else
+/* =============================================================== based */
+
+#define SPAN      0x100000000ull       /* the guest's whole 32-bit space */
+#define ANY_LO    0x10000000u          /* "anywhere" starts above the images */
+#define ANY_HI    hle_vm_any_hi        /* under GetSystemInfo's highest application address */
+#define SHIM_LO   0x7F000000u          /* host_lite.c's synthetic import VAs: never mapped */
+#define SHIM_HI   0x80000000u
+#define MAX_RANGES 8192
+
+static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t lo, hi; } g_rng[MAX_RANGES];   /* reserved, sorted by lo */
+static int g_nrng;
+static size_t g_host_page;
+
+uint32_t hle_va_bad(const void *p) {
+    hle_fatal("host pointer %p handed to the guest (not in guest memory at %p)", p, (void *)g_mem_base);
+    return 0;
+}
+
+static void mem_init_once(void) {
+    g_host_page = (size_t)getpagesize();
+    /* Nothing is accessible until reserved, page zero included: a guest NULL
+     * (or a VA nobody handed out) faults, as it would on Windows. */
+#ifdef RECOMP_MEM_BASE
+    /* The lift adds RECOMP_MEM_BASE as a constant (recomp_types.h): the block
+     * goes there or nowhere. Asked for, not forced, so nothing the host has
+     * mapped is replaced (Linux says so with NOREPLACE; macOS honours a free
+     * hint). */
+    void *want = (void *)(uintptr_t)(RECOMP_MEM_BASE);
+    void *p = mmap(want, SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+#ifdef __linux__
+                   | MAP_FIXED_NOREPLACE
 #endif
+                   , -1, 0);
+    if (p != want) hle_fatal("cannot reserve the guest's 4 GB at %p (RECOMP_MEM_BASE): the range is in use", want);
+#else
+    void *p = mmap(NULL, SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) hle_fatal("cannot reserve the guest's 4 GB");
+#endif
+    g_mem_base = (ptrdiff_t)p;
 }
-int hle_guest_region_of(uint32_t va, uint32_t *base, uint32_t *size) {
-    int found = 0;
-    lock();
-    for (int i = 0; i < g_nregion && !found; i++)
-        if (va >= g_region[i].va && va - g_region[i].va < g_region[i].size) {
-            if (base) *base = g_region[i].va;
-            if (size) *size = g_region[i].size;
-            found = 1;
-        }
-    unlock();
-    return found;
+void hle_mem_init(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, mem_init_once);
 }
 
-/* ---- the heap -------------------------------------------------------- */
+static uint8_t *host(uint32_t va) { return (uint8_t *)g_mem_base + va; }
 
-/* Size classes: 16-byte steps to 256, then a 3/4-geometric ladder to 256 KB. */
-static const uint32_t g_class_size[] = {
-    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
-    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288, 14336, 16384,
-    20480, 24576, 28672, 32768, 40960, 49152, 57344, 65536, 81920, 98304, 114688, 131072, 163840, 196608,
-    229376, 262144 };
-#define NCLASS ((int)(sizeof g_class_size / sizeof *g_class_size))
-#define LARGE  0xFFFFu
-
-static uint32_t g_free[NCLASS];         /* free lists: the VA of the first free block's user area */
-static uint32_t g_chunk_va, g_chunk_left;
-static struct { uint32_t va, size; } g_large_free[256];  /* freed large blocks, whole */
-static int g_nlarge_free;
-
-static int class_of(uint32_t n) {
-    int lo = 0, hi = NCLASS;
-    while (lo < hi) { int mid = (lo + hi) / 2; if (g_class_size[mid] < n) lo = mid + 1; else hi = mid; }
-    return lo < NCLASS ? lo : -1;
+/* Fresh zero pages over [va, va+size), host-page aligned, with prot. */
+static int remap(uint32_t va, uint64_t size, int prot) {
+    void *p = mmap(host(va), (size_t)size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | (prot ? 0 : MAP_NORESERVE), -1, 0);
+    return p == (void *)host(va) ? 0 : -1;
 }
-static uint32_t hdr_size(uint32_t user)  { return MEM32(user - HDR); }
-static uint32_t hdr_magic(uint32_t user) { return MEM32(user - HDR + 4); }
-static uint32_t hdr_class(uint32_t user) { return MEM32(user - HDR + 8); }
-static void     hdr_set(uint32_t user, uint32_t size, uint32_t cls) { MEM32(user - HDR) = size; MEM32(user - HDR + 4) = MAGIC; MEM32(user - HDR + 8) = cls; MEM32(user - HDR + 12) = 0; }
 
-/* Carve `bytes` (16-aligned, header included) out of the current chunk. */
-static uint32_t carve(uint32_t bytes) {
-    if (g_chunk_left < bytes) {
-        uint32_t want = bytes > CHUNK ? round_gran(bytes) : CHUNK;
-        uint32_t va = hle_guest_map_any(want);
-        if (!va) return 0;
-        g_chunk_va = va, g_chunk_left = want;
+static int overlaps(uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < g_nrng; i++)
+        if (lo < g_rng[i].hi && hi > g_rng[i].lo) return 1;
+    return 0;
+}
+static void add_range(uint64_t lo, uint64_t hi) {
+    int i = g_nrng;
+    while (i > 0 && g_rng[i - 1].lo > lo) { g_rng[i] = g_rng[i - 1]; i--; }
+    g_rng[i].lo = lo, g_rng[i].hi = hi;
+    g_nrng++;
+}
+
+/* Where "anywhere" reservations stop: under 2 GB, as for a Windows program
+ * that is not large-address-aware. A host may raise it (up to 0xFFF00000:
+ * the 4 GB a large-address-aware program gets on a 64-bit Windows). */
+uint32_t hle_vm_any_hi = 0x7F000000u;
+/* First fit above ANY_LO, past the shim range. */
+static uint32_t find_gap(uint32_t size) {
+    uint64_t at = ANY_LO;
+    for (int i = 0; i <= g_nrng; i++) {
+        uint64_t next = i < g_nrng ? g_rng[i].lo : ANY_HI;
+        if (at < SHIM_HI && at + size > SHIM_LO) at = SHIM_HI;
+        if (next > at && next - at >= size && at + size <= ANY_HI && !(at < SHIM_HI && at + size > SHIM_LO))
+            return (uint32_t)at;
+        if (i < g_nrng && g_rng[i].hi > at) at = g_rng[i].hi;
     }
-    uint32_t va = g_chunk_va;
-    g_chunk_va += bytes, g_chunk_left -= bytes;
-    return va;
+    return 0;
 }
 
-static uint32_t alloc_locked(uint32_t n, int zero) {
-    int c = class_of(n);
-    if (c >= 0) {
-        uint32_t user = g_free[c];
-        if (user) {
-            g_free[c] = MEM32(user);                     /* the next free block, kept in the first word */
-            hdr_set(user, n, (uint32_t)c);
-            if (zero) memset((void *)ADDR(user), 0, g_class_size[c]);
-            return user;
-        }
-        uint32_t blk = carve(HDR + g_class_size[c]);
-        if (!blk) return 0;
-        hdr_set(blk + HDR, n, (uint32_t)c);              /* fresh pages are zero already */
-        return blk + HDR;
+static uint32_t vm_reserve_locked(uint32_t va, uint32_t size) {
+    if (!size) return 0;
+    uint64_t lo = va & ~(uint64_t)(GRAN - 1);
+    uint64_t hi = ((uint64_t)(va ? va : 0) + size + GRAN - 1) & ~(uint64_t)(GRAN - 1);
+    if (!va) {
+        uint64_t n = ((uint64_t)size + GRAN - 1) & ~(uint64_t)(GRAN - 1);
+        if (n >= SPAN) return 0;
+        lo = find_gap((uint32_t)n);
+        if (!lo) return 0;
+        hi = lo + n;
+    } else if (lo < GRAN || hi > SPAN || overlaps(lo, hi)) {
+        return 0;                                         /* page zero stays unmapped */
     }
-    /* large: a mapping of its own, reused whole when one of a close size was freed */
-    uint32_t need = round_gran(HDR + n);
-    for (int i = 0; i < g_nlarge_free; i++)
-        if (g_large_free[i].size >= need && g_large_free[i].size <= need + need / 2) {
-            uint32_t va = g_large_free[i].va;
-            g_large_free[i] = g_large_free[--g_nlarge_free];
-            if (zero) memset((void *)ADDR(va), 0, need);
-            hdr_set(va + HDR, n, LARGE);
-            return va + HDR;
-        }
-    uint32_t va = hle_guest_map_any(need);
-    if (!va) return 0;
-    hdr_set(va + HDR, n, LARGE);
-    return va + HDR;
+    if (g_nrng >= MAX_RANGES || remap((uint32_t)lo, hi - lo, PROT_READ | PROT_WRITE)) return 0;
+    add_range(lo, hi);
+    return (uint32_t)lo;
 }
 
-uint32_t hle_guest_alloc(uint32_t n) { return hle_guest_alloc2(n, 1); }
-uint32_t hle_guest_alloc2(uint32_t n, int zero) {
-    init();
-    lock();
-    uint32_t va = alloc_locked(n ? n : 1, zero);
-    unlock();
-    if (!va) fprintf(stderr, "[guest] heap: cannot allocate %u bytes\n", n);
-    return va;
-}
-int hle_guest_block_ok(uint32_t user) {
-    return user >= GUEST_LOW + HDR && hdr_magic(user) == MAGIC;
-}
-uint32_t hle_guest_size(uint32_t user) { return hle_guest_block_ok(user) ? hdr_size(user) : 0; }
-uint32_t hle_guest_capacity(uint32_t user) {
-    if (!hle_guest_block_ok(user)) return 0;
-    uint32_t c = hdr_class(user), size = 0;
-    if (c != LARGE) return g_class_size[c];
-    hle_guest_region_of(user - HDR, NULL, &size);
-    return size ? size - HDR : hdr_size(user);
+uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
+    hle_mem_init();
+    pthread_mutex_lock(&g_mem_lock);
+    uint32_t r = vm_reserve_locked(va, size);
+    pthread_mutex_unlock(&g_mem_lock);
+    return r;
 }
 
-static void free_locked(uint32_t user) {
-    uint32_t c = hdr_class(user);
-    MEM32(user - HDR + 4) = 0;                           /* no longer a block */
-    if (c == LARGE) {
-        uint32_t base = user - HDR, size = 0;
-        hle_guest_region_of(base, NULL, &size);
-        if (g_nlarge_free < 256 && size) { g_large_free[g_nlarge_free].va = base, g_large_free[g_nlarge_free].size = size; g_nlarge_free++; hle_guest_decommit(base + g_page, size > g_page ? size - g_page : 0); }
-        else hle_guest_unmap(base, size);
+/* Release the reservation that starts at va (size is the caller's note of
+ * it; the table knows). Its pages go back to inaccessible and zero. */
+static void vm_release_locked(uint32_t va) {
+    for (int i = 0; i < g_nrng; i++) {
+        if (g_rng[i].lo != va) continue;
+        remap((uint32_t)g_rng[i].lo, g_rng[i].hi - g_rng[i].lo, PROT_NONE);
+        memmove(&g_rng[i], &g_rng[i + 1], sizeof g_rng[0] * (size_t)(g_nrng - i - 1));
+        g_nrng--;
         return;
     }
-    MEM32(user) = g_free[c];
-    g_free[c] = user;
 }
-void hle_guest_free(uint32_t user) {
-    if (!user) return;
-    if (!hle_guest_block_ok(user)) {
-        fprintf(stderr, "[guest] free of 0x%08X, which this heap did not hand out (in sub_%08X)\n", user, g_cur_func);
-        return;
-    }
-    lock();
-    free_locked(user);
-    unlock();
-}
-uint32_t hle_guest_realloc(uint32_t user, uint32_t n, int zero) {
-    if (!user) return hle_guest_alloc2(n, zero);
-    if (!hle_guest_block_ok(user)) return 0;
-    uint32_t old = hdr_size(user), c = hdr_class(user);
-    uint32_t cap = c == LARGE ? 0 : g_class_size[c];
-    if (c == LARGE) { uint32_t size = 0; hle_guest_region_of(user - HDR, NULL, &size); cap = size ? size - HDR : old; }
-    if (n <= cap) {                                      /* fits where it is */
-        if (zero && n > old) memset((void *)ADDR(user + old), 0, n - old);
-        lock();
-        hdr_set(user, n, c);
-        unlock();
-        return user;
-    }
-    uint32_t nu = hle_guest_alloc2(n, 0);
-    if (!nu) return 0;
-    memcpy((void *)ADDR(nu), (void *)ADDR(user), old);
-    if (zero) memset((void *)ADDR(nu + old), 0, n - old);
-    hle_guest_free(user);
-    return nu;
+void hle_vm_release(uint32_t va, uint32_t size) {
+    (void)size;
+    pthread_mutex_lock(&g_mem_lock);
+    vm_release_locked(va);
+    pthread_mutex_unlock(&g_mem_lock);
 }
 
-/* A constant the guest reads (a driver's name, an IID): copied into guest
- * memory once, for the run. The same host pointer gives the same VA. */
-uint32_t hle_guest_static(const void *data, uint32_t n) {
-    static struct { const void *host; uint32_t va; } memo[256];
-    static int nmemo;
-    lock();
-    for (int i = 0; i < nmemo; i++)
-        if (memo[i].host == data) { uint32_t va = memo[i].va; unlock(); return va; }
-    unlock();
-    uint32_t va = hle_guest_alloc2(n, 0);
-    if (!va) return 0;
-    memcpy((void *)ADDR(va), data, n);
-    lock();
-    if (nmemo < 256) memo[nmemo].host = data, memo[nmemo++].va = va;
-    unlock();
+/* Decommit: the range reads as zero when touched again. Whole host pages are
+ * replaced (dropping their memory); the partial ones at either end cleared. */
+void hle_vm_zero(uint32_t va, uint32_t size) {
+    uint64_t lo = va, hi = (uint64_t)va + size;
+    uint64_t plo = (lo + g_host_page - 1) & ~(uint64_t)(g_host_page - 1), phi = hi & ~(uint64_t)(g_host_page - 1);
+    if (plo >= phi) { memset(host(va), 0, size); return; }
+    memset(host((uint32_t)lo), 0, (size_t)(plo - lo));
+    remap((uint32_t)plo, phi - plo, PROT_READ | PROT_WRITE);
+    memset(host((uint32_t)phi), 0, (size_t)(hi - phi));
+}
+
+/* ---- the heap ----
+ * Small blocks (header included, up to 32 KB) in size classes, four to each
+ * power of two, carved from 1 MB reservations and kept on a free list per
+ * class once freed. Large ones are reservations of their own, returned on
+ * free. A free small block's first word links the list (a VA). */
+#define SMALL_MAX  0x8000u
+#define CARVE      0x100000u
+#define NCLASS     64
+#define LARGE      0xFFu
+
+static uint32_t g_free[NCLASS];
+static uint32_t g_carve, g_carve_end;
+
+static uint32_t class_size(int c) {       /* c 0..: 32, 48, 64, 80, 96, 112, 128, 160, 192, ... */
+    if (c < 7) return 32u + 16u * (uint32_t)c;
+    int k = c - 7;                         /* 128 * 2^(k/4) * (1 + (k%4+1)/4) */
+    uint32_t p = 128u << (k / 4);
+    return p + p / 4u * (uint32_t)(k % 4 + 1);
+}
+static int class_of(uint32_t total) {
+    for (int c = 0; c < NCLASS; c++) if (class_size(c) >= total) return c;
+    return -1;
+}
+
+static uint32_t small_alloc(int c) {
+    uint32_t va = g_free[c];
+    if (va) { g_free[c] = *(uint32_t *)host(va + HDR); return va; }
+    uint32_t sz = class_size(c);
+    if (g_carve + sz > g_carve_end || !g_carve) {
+        uint32_t r = vm_reserve_locked(0, CARVE);
+        if (!r) return 0;
+        g_carve = r, g_carve_end = r + CARVE;
+    }
+    va = g_carve;
+    g_carve += sz;
     return va;
 }
-uint32_t hle_guest_strdup(const char *s) { return hle_guest_static(s, (uint32_t)strlen(s) + 1); }
 
-/* Host-pointer faces of the heap, for the shims that hold a block as a
- * pointer (a surface's pixels, a sound buffer's samples). */
-void *hle_alloc(uint32_t n) { uint32_t va = hle_guest_alloc2(n, 1); return va ? (void *)ADDR(va) : NULL; }
-void *hle_alloc_raw(uint32_t n) { uint32_t va = hle_guest_alloc2(n, 0); return va ? (void *)ADDR(va) : NULL; }
-void  hle_free(void *p) { if (p) hle_guest_free(hle_h2g(p)); }
+void *hle_heap_alloc(uint32_t n, int zero) {
+    hle_mem_init();
+    if (n > 0xFFFFFFFFu - GRAN - HDR) return NULL;
+    uint32_t total = n + HDR, va;
+    int c = total <= SMALL_MAX ? class_of(total) : -1;
+    pthread_mutex_lock(&g_mem_lock);
+    va = c >= 0 ? small_alloc(c) : vm_reserve_locked(0, total);
+    pthread_mutex_unlock(&g_mem_lock);
+    if (!va) { if (hle_on_alloc_fail) hle_on_alloc_fail("heap", n); return NULL; }
+    uint32_t *h = (uint32_t *)host(va);
+    h[0] = n, h[1] = MAGIC, h[2] = c >= 0 ? (uint32_t)c : LARGE, h[3] = 0;
+    if (zero) memset(h + 4, 0, n);
+    return h + 4;
+}
+
+static uint32_t capacity(const uint32_t *h) {
+    return h[2] == LARGE ? ((h[0] + HDR + GRAN - 1) & ~(GRAN - 1)) - HDR : class_size((int)h[2]) - HDR;
+}
+
+void hle_heap_free(void *u) {
+    if (!u) return;
+    if (!hle_heap_ok(u)) { fprintf(stderr, "[win32hle] free of a block this heap did not hand out: %p\n", u); return; }
+    uint32_t *h = (uint32_t *)u - 4;
+    uint32_t va = hle_va(h);
+    h[1] = 0;
+    pthread_mutex_lock(&g_mem_lock);
+    if (h[2] == LARGE) vm_release_locked(va);
+    else { *(uint32_t *)u = g_free[h[2]]; g_free[h[2]] = va; }
+    pthread_mutex_unlock(&g_mem_lock);
+}
+
+void *hle_heap_realloc(void *u, uint32_t n, int zero) {
+    if (!u) return hle_heap_alloc(n, zero);
+    if (!hle_heap_ok(u)) return NULL;
+    uint32_t *h = (uint32_t *)u - 4, old = h[0];
+    if (n <= capacity(h)) {                /* in place (a large block's capacity shrinks with it: harmless) */
+        if (zero && n > old) memset((uint8_t *)u + old, 0, n - old);
+        h[0] = n;
+        return u;
+    }
+    void *p = hle_heap_alloc(n, zero);
+    if (!p) return NULL;
+    memcpy(p, u, old < n ? old : n);
+    hle_heap_free(u);
+    return p;
+}
+#endif
+
+/* ================================================================ both */
+
+int hle_heap_ok(const void *u) {
+    return u && ((const uint32_t *)((const uint8_t *)u - HDR))[1] == MAGIC;
+}
+uint32_t hle_heap_size(const void *u) {
+    return hle_heap_ok(u) ? ((const uint32_t *)((const uint8_t *)u - HDR))[0] : 0;
+}
+void hle_heap_resize(void *u, uint32_t n) {
+    if (hle_heap_ok(u) && n <= hle_heap_size(u)) ((uint32_t *)((uint8_t *)u - HDR))[0] = n;
+}
+
+void *hle_alloc(uint32_t n) { return hle_heap_alloc(n, 1); }
+void  hle_free(void *p)     { hle_heap_free(p); }
+
+uint32_t hle_guest_strdup(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s) + 1;
+    char *p = (char *)hle_heap_alloc((uint32_t)n, 0);
+    if (!p) return 0;
+    memcpy(p, s, n);
+    return hle_va(p);
+}
+
+/* ---- scratch ----
+ * 256 KB a thread, reserved on its first use and kept. */
+#define SCRATCH 0x40000u
+static __thread uint32_t g_scr_lo, g_scr_top;
+
+uint32_t hle_scratch_mark(void) { return g_scr_top; }
+uint32_t hle_scratch(uint32_t n) {
+    if (!g_scr_lo) {
+        void *p = hle_heap_alloc(SCRATCH, 1);
+        if (!p) hle_fatal("no guest memory for scratch");
+        g_scr_lo = g_scr_top = hle_va(p);
+    }
+    uint32_t va = (g_scr_top + 15u) & ~15u;
+    if (va + n > g_scr_lo + SCRATCH) hle_fatal("guest scratch exhausted (%u bytes)", n);
+    g_scr_top = va + n;
+    memset(hle_ptr(va), 0, n);
+    return va;
+}
+uint32_t hle_scratch_copy(const void *src, uint32_t n) {
+    uint32_t va = hle_scratch(n);
+    memcpy(hle_ptr(va), src, n);
+    return va;
+}
+void hle_scratch_release(uint32_t mark) { if (g_scr_lo) g_scr_top = mark ? mark : g_scr_lo; }
+
+/* ---- printf with the guest's arguments ----
+ * wsprintfA and a game's own debug printf hand over a format and their
+ * arguments on the guest stack. A va_list cannot be made from guest memory
+ * off i386, and a %s there is a VA, so each conversion is read from args and
+ * formatted on its own. Returns the length written (out is always ended). */
+int hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args) {
+    size_t k = 0;
+    if (!n) return 0;
+    out[0] = 0;
+    while (fmt && *fmt && k + 1 < n) {
+        if (*fmt != '%') { out[k++] = *fmt++; continue; }
+        if (fmt[1] == '%') { out[k++] = '%'; fmt += 2; continue; }
+        char spec[32];
+        size_t s = 0;
+        spec[s++] = *fmt++;
+        while (*fmt && strchr("-+ #0", *fmt) && s < 20) spec[s++] = *fmt++;
+        for (int part = 0; part < 2; part++) {              /* width, then .precision */
+            if (part) { if (*fmt != '.') break; spec[s++] = *fmt++; }
+            if (*fmt == '*') {                               /* the number, cut at 28 like the digits: ll, the letter and the end must fit */
+                s += (size_t)snprintf(spec + s, sizeof spec - s, "%d", (int32_t)MEM32(args)), args += 4, fmt++;
+                if (s > 28) s = 28;
+            }
+            else while (*fmt >= '0' && *fmt <= '9' && s < 28) spec[s++] = *fmt++;
+            if (s >= 28) break;
+        }
+        int wide = 0;                                        /* 64-bit: ll, I64 */
+        for (;;) {
+            if (*fmt == 'h' || *fmt == 'l' || *fmt == 'L') { if (fmt[0] == 'l' && fmt[1] == 'l') wide = 1, fmt++; fmt++; }
+            else if (fmt[0] == 'I' && fmt[1] == '6' && fmt[2] == '4') wide = 1, fmt += 3;
+            else if (fmt[0] == 'I' && fmt[1] == '3' && fmt[2] == '2') fmt += 3;
+            else break;
+        }
+        char c = *fmt ? *fmt++ : 0, piece[512];
+        int r = 0;
+        if (!c) break;
+        switch (c) {
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'c':
+            if (wide) {
+                uint64_t v = (uint64_t)MEM32(args) | (uint64_t)MEM32(args + 4) << 32;
+                args += 8;
+                spec[s++] = 'l', spec[s++] = 'l', spec[s++] = c, spec[s] = 0;
+                r = c == 'd' || c == 'i' ? snprintf(piece, sizeof piece, spec, (long long)v) : snprintf(piece, sizeof piece, spec, (unsigned long long)v);
+            } else {
+                uint32_t v = MEM32(args);
+                args += 4;
+                spec[s++] = c, spec[s] = 0;
+                r = c == 'd' || c == 'i' ? snprintf(piece, sizeof piece, spec, (int)(int32_t)v) : snprintf(piece, sizeof piece, spec, (unsigned)v);
+            }
+            break;
+        case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': {
+            uint64_t bits = (uint64_t)MEM32(args) | (uint64_t)MEM32(args + 4) << 32;
+            double d;
+            memcpy(&d, &bits, 8);
+            args += 8;
+            spec[s++] = c, spec[s] = 0;
+            r = snprintf(piece, sizeof piece, spec, d);
+            break;
+        }
+        case 's': case 'S': {
+            const char *str = (const char *)hle_ptr(MEM32(args));
+            args += 4;
+            spec[s++] = 's', spec[s] = 0;
+            r = snprintf(piece, sizeof piece, spec, str ? str : "(null)");
+            break;
+        }
+        case 'p':
+            r = snprintf(piece, sizeof piece, "%08X", MEM32(args));
+            args += 4;
+            break;
+        default:                                             /* not a conversion: as written */
+            spec[s++] = c, spec[s] = 0;
+            r = snprintf(piece, sizeof piece, "%s", spec);
+            break;
+        }
+        if (r < 0) r = 0;
+        if ((size_t)r >= sizeof piece) r = (int)sizeof piece - 1;
+        for (int i = 0; i < r && k + 1 < n; i++) out[k++] = piece[i];
+    }
+    out[k] = 0;
+    return (int)k;
+}
+
+uint32_t hle_guest_str_or_atom(const char *s) {
+    if ((uintptr_t)s < 0x10000u) return (uint32_t)(uintptr_t)s;
+#ifndef HLE_FLAT
+    uintptr_t off = (uintptr_t)s - (uintptr_t)g_mem_base;
+    if ((uint64_t)off >> 32) return hle_scratch_copy(s, (uint32_t)strlen(s) + 1);
+#endif
+    return hle_va(s);
+}

@@ -29,33 +29,55 @@
  * A guest thread runs lifted code, so it enters through hle_call_guest, which
  * takes the machine and gives the thread its own guest stack + TIB. The lifted
  * start routine is stdcall with one argument (lpParameter). */
-struct thread_arg { uint32_t start, param, tid; hle_thread_t *obj; };
+/* A thread's handle object: how many ResumeThreads it still waits for
+ * (CREATE_SUSPENDED), and once it has ended, its exit code, so a wait on the
+ * handle returns. Never freed: CloseHandle can come while it still runs. */
+struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; };
+static __thread struct thread_arg *t_self;
 static void *thread_trampoline(void *p) {
-    struct thread_arg a = *(struct thread_arg *)p; free(p);
-    hle_thread_aside();
-    hle_thread_adopt_id(a.tid);
-    uint32_t args[1] = { a.param };
-    a.obj->code = hle_call_guest(a.start, 1, args);
-    a.obj->done = 1;                           /* a wait on the handle now returns; the object lives on for it */
+    struct thread_arg *a = (struct thread_arg *)p;
+    hle_thread_aside();                              /* off the first thread's core, where a host has others */
+    hle_thread_id_adopt(a->tid);                   /* the id CreateThread gave out (PostThreadMessageA) */
+    while (a->suspend > 0) usleep(1000);
+    t_self = a;
+    uint32_t args[1] = { a->param };
+    a->code = hle_call_guest(a->start, 1, args);
+    a->done = 1;
     return NULL;
 }
 static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
-    struct thread_arg *a = (struct thread_arg *)malloc(sizeof *a);
-    a->start = A32(2); a->param = A32(3);
-    a->obj = (hle_thread_t *)calloc(1, sizeof *a->obj);
-    uint32_t tid = a->tid = hle_thread_new_id();
-    uint32_t h = hle_handle_alloc(HLE_H_THREAD, a->obj);
+    struct thread_arg *a = (struct thread_arg *)calloc(1, sizeof *a);
+    a->start = A32(2); a->param = A32(3); a->suspend = (A32(4) & 4) != 0;   /* CREATE_SUSPENDED */
+    a->tid = hle_thread_id_new();
+    uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
     pthread_t t;
-    if (pthread_create(&t, NULL, thread_trampoline, a) != 0) { hle_handle_close(h); free(a->obj); free(a); RET(0, 6); }
+    if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
     pthread_detach(t);
-    uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = tid;
+    uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
     RET(h, 6);
 }
-static void k_GetExitCodeThread(void) {        /* (h, &code): STILL_ACTIVE (259) while it runs */
-    hle_thread_t *t = (hle_thread_t *)hle_handle_obj(A32(0), HLE_H_THREAD);
-    if (!t) { hle_set_last_error(6u /* ERROR_INVALID_HANDLE */); RET(0, 2); }
-    if (A32(1)) MEM32(A32(1)) = t->done ? t->code : 259u;
-    RET(1, 2);
+static void k_ResumeThread(void) {
+    struct thread_arg *a = (struct thread_arg *)hle_handle_obj(A32(0), HLE_H_THREAD);
+    if (!a) RET(0xFFFFFFFFu, 1);
+    int prev = a->suspend;
+    if (prev > 0) a->suspend = prev - 1;
+    RET((uint32_t)prev, 1);
+}
+/* ExitThread from lifted code: the machine is given up first (the thread
+ * will never hand it back), then the thread ends where it stands. */
+static void k_ExitThread(void) {
+    if (t_self) t_self->code = A32(0), t_self->done = 1;
+    hle_block_begin();
+    pthread_exit(NULL);
+}
+static void k_GetExitCodeThread(void) {        /* (h, &code) */
+    struct thread_arg *a = (struct thread_arg *)hle_handle_obj(A32(0), HLE_H_THREAD);
+    if (A32(1)) MEM32(A32(1)) = a && a->done ? a->code : 259u;   /* STILL_ACTIVE */
+    RET(a != NULL, 2);
+}
+int hle_thread_done(uint32_t h) {
+    struct thread_arg *a = (struct thread_arg *)hle_handle_obj(h, HLE_H_THREAD);
+    return a && a->done;
 }
 static void k_SetThreadPriority(void) { RET(1, 2); }
 static void k_GetThreadPriority(void) { RET(0, 1); }
@@ -262,8 +284,9 @@ static void k_GetThreadLocale(void)      { RET(0x0409u, 0); }
 static void k_IsValidLocale(void)        { RET(A32(0) == 0x0409u || A32(0) == 0x0400u || A32(0) == 0x0800u ? 1u : 0u, 2); }
 /* EnumSystemLocalesA(proc, flags): the one locale, to the guest's callback. */
 static void k_EnumSystemLocalesA(void) {
-    static char loc[] = "00000409";
-    uint32_t a[1] = { hle_guest_strdup(loc) };
+    static uint32_t loc;
+    if (!loc) loc = hle_guest_strdup("00000409");
+    uint32_t a[1] = { loc };
     if (A32(0)) hle_call_guest(A32(0), 1, a);
     RET(1, 2);
 }
@@ -328,13 +351,17 @@ static void k_GetDateFormatA(void) { date_or_time(0); }
 static void k_GetTimeFormatA(void) { date_or_time(1); }
 
 /* --- environment: the host's, filtered to nothing a game would misread --- */
-static char g_env[4096] = "PATH=C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS\0WINDIR=C:\\WINDOWS\0\0";
-static size_t env_len(void) { size_t k = 0; while (g_env[k]) k += strlen(g_env + k) + 1; return k + 1; }
-static void k_GetEnvironmentStrings(void) {        /* a copy in guest memory (FreeEnvironmentStrings lets it be) */
-    uint32_t n = (uint32_t)env_len(), v = hle_guest_alloc2(n, 0);
-    memcpy(G2H(v), g_env, n);
-    RET(v, 0);
+/* The block the guest is handed (GetEnvironmentStrings), so in its memory. */
+#define ENV_SIZE 4096u
+static char *env_block(void) {
+    static char *env;
+    static const char init[] = "PATH=C:\\WINDOWS\\SYSTEM32;C:\\WINDOWS\0WINDIR=C:\\WINDOWS\0\0";
+    if (!env) env = (char *)hle_alloc(ENV_SIZE), memcpy(env, init, sizeof init);
+    return env;
 }
+#define g_env (env_block())
+static size_t env_len(void) { size_t k = 0; while (g_env[k]) k += strlen(g_env + k) + 1; return k + 1; }
+static void k_GetEnvironmentStrings(void)   { RETP(g_env, 0); }
 static void k_GetEnvironmentStringsW(void)  { hle_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); RET(0, 0); }
 static void k_FreeEnvironmentStringsA(void) { RET(1, 1); }
 static void k_FreeEnvironmentStringsW(void) { RET(1, 1); }
@@ -354,7 +381,7 @@ static void k_GetEnvironmentVariableA(void) {      /* (name, buf, n) */
 }
 static void k_SetEnvironmentVariableA(void) {      /* (name, value or NULL) */
     const char *name = ASTR(0), *val = ASTR(1);
-    char rebuilt[sizeof g_env];
+    char rebuilt[ENV_SIZE];
     size_t o = 0, nl = name ? strlen(name) : 0;
     for (size_t k = 0; g_env[k]; k += strlen(g_env + k) + 1)
         if (!(name && !strncasecmp(g_env + k, name, nl) && g_env[k + nl] == '=')) {
@@ -424,7 +451,7 @@ static void k_GlobalMemoryStatus(void) {           /* (&MEMORYSTATUS) 32 bytes *
 static void k_GetSystemInfo(void) {                /* SYSTEM_INFO, 36 bytes */
     uint32_t s = A32(0);
     if (s) {
-        memset(G2H(s), 0, 36);
+        memset(hle_ptr(s), 0, 36);
         MEM32(s + 4) = 0x1000u, MEM32(s + 8) = 0x10000u, MEM32(s + 12) = 0x7FFEFFFFu;
         MEM32(s + 16) = 1, MEM32(s + 20) = 1, MEM32(s + 24) = 586, MEM32(s + 28) = 0x10000u;
         MEM16(s + 32) = 6;
@@ -509,6 +536,8 @@ const win32hle_shim win32hle_kernel32_crt[] = {
     { "RaiseException",               k_RaiseException },
     { "LoadModule",                   k_LoadModule },
     { "CreateThread",                 k_CreateThread },
+    { "ResumeThread",                 k_ResumeThread },
+    { "ExitThread",                   k_ExitThread },
     { "GetExitCodeThread",            k_GetExitCodeThread },
     { "SetThreadPriority",            k_SetThreadPriority },
     { "GetThreadPriority",            k_GetThreadPriority },
