@@ -58,7 +58,7 @@ static VkPipelineLayout g_pipe_layout;
 static VkCommandPool g_cmd_pool;
 static VkFormat g_depth24;                     /* D24S8, or what the device has instead */
 static int g_rgba4, g_aniso, g_independent_blend, g_max_targets = 1;
-static int g_wireframe, g_depth_clamp, g_depth_bias_clamp;
+static int g_wireframe, g_depth_clamp, g_depth_bias_clamp, g_cube_arrays;
 static int g_scaled = 1;                       /* USCALED/SSCALED vertex formats (Direct3D 9's UBYTE4, SHORT2, SHORT4) */
 static int g_queries, g_query_precise;         /* occlusion queries (host query reset), and exact counts */
 static int g_geometry;                         /* geometry shaders */
@@ -441,6 +441,8 @@ static int make_swapchain(int vsync);
 static VkFormat vk_format(gfx_format f);
 static gfx_texture vk_texture_create(const gfx_texture_desc *d);
 static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int hh, const void *px, int row_bytes);
+static gfx_view vk_view_create(const gfx_view_desc *d);
+static gfx_view g_stand_in[5][4];              /* (stand_in below) */
 static int vk_open(const gfx_open_desc *d) {
     g_cfg = *d;
     const char *exts[16];
@@ -481,6 +483,17 @@ static int vk_open(const gfx_open_desc *d) {
     f2.features.depthClamp = have.depthClamp, g_depth_clamp = have.depthClamp;
     f2.features.depthBiasClamp = have.depthBiasClamp, g_depth_bias_clamp = have.depthBiasClamp;
     g_wireframe = have.fillModeNonSolid;
+    /* what translated Direct3D 10/11 shaders use: clip and cull distances, stores from the
+     * pixel stage, images read and written without a format, cube arrays, gathers with
+     * offsets, doubles */
+    f2.features.shaderClipDistance = have.shaderClipDistance, f2.features.shaderCullDistance = have.shaderCullDistance;
+    f2.features.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
+    f2.features.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
+    f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
+    f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+    f2.features.imageCubeArray = have.imageCubeArray, g_cube_arrays = have.imageCubeArray;
+    f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
+    f2.features.shaderFloat64 = have.shaderFloat64;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R8G8B8A8_USCALED, &fp);
     g_scaled = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
@@ -564,6 +577,24 @@ static int vk_open(const gfx_open_desc *d) {
         if ((g_dummy[k] = vk_texture_create(&dd)) != 0)
             for (int l = 0; l < (k == GFX_TEX_CUBE ? 6 : 1); l++) vk_texture_upload(g_dummy[k], 0, l, 0, 0, 1, 1, black, 4);
     }
+    /* stand-ins for Direct3D 10/11's empty bindings: every view type, float, depth, int, uint (zeros) */
+    for (int vt = 0; vt < 5; vt++)
+        for (int cls = 0; cls < 4; cls++) {
+            if ((vt == GFX_VIEW_CUBE_ARRAY && !g_cube_arrays) || (vt == GFX_VIEW_3D && cls == 1)) continue;
+            static const gfx_format fmt[4] = { GFX_FMT_RGBA8, GFX_FMT_D16, GFX_FMT_RGBA32I, GFX_FMT_RGBA8UI };
+            static const uint8_t zeros[16];
+            gfx_texture_desc dd = { 1, 1, 1, fmt[cls], cls == 1 ? GFX_USE_DEPTH | GFX_USE_SAMPLED : GFX_USE_SAMPLED };
+            dd.type = vt == GFX_VIEW_CUBE || vt == GFX_VIEW_CUBE_ARRAY ? GFX_TEX_CUBE : vt == GFX_VIEW_3D ? GFX_TEX_3D : GFX_TEX_2D;
+            dd.depth = 1, dd.layers = vt == GFX_VIEW_CUBE_ARRAY ? 6 : 0;
+            gfx_texture tx = vk_texture_create(&dd);
+            if (!tx) continue;
+            int bytes, block;
+            bytes = gfx_format_bytes(fmt[cls], &block);
+            if (cls != 1)
+                for (int l = 0; l < (dd.type == GFX_TEX_CUBE ? 6 : 1); l++) vk_texture_upload(tx, 0, l, 0, 0, 1, 1, zeros, bytes);
+            gfx_view_desc vd = { tx, vt };
+            g_stand_in[vt][cls] = vk_view_create(&vd);
+        }
     if (g_surface && make_swapchain(1) != 0) goto fail;
     g_open = 1;
     fprintf(stderr, "[d3d9] Vulkan %u.%u, %s (%s)\n", VK_VERSION_MAJOR(g_props.apiVersion), VK_VERSION_MINOR(g_props.apiVersion),
@@ -962,7 +993,7 @@ static VkPipelineLayout layout_pl(gfx_layout l) {
     if (!l) return g_pipe_layout;
     return l <= (gfx_layout)g_nlayouts ? g_layouts[l - 1].pl : VK_NULL_HANDLE;
 }
-typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; } view_t;
+typedef struct { int used; gfx_texture t; VkImageView view, att; int level, layer, w, h; int vtype, integer; } view_t;
 #define MAX_VIEWS 8192
 static view_t g_views[MAX_VIEWS];
 static int g_nviews;
@@ -988,6 +1019,11 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
     vi.subresourceRange = (VkImageSubresourceRange){ asp, (uint32_t)first, (uint32_t)n, (uint32_t)fl, (uint32_t)nl };
     if (vkCreateImageView(g_dev, &vi, NULL, &g_views[i].view) != VK_SUCCESS) return 0;
     g_views[i].used = 1, g_views[i].t = d->texture, g_views[i].level = first, g_views[i].layer = fl;
+    static const int back[] = { [VK_IMAGE_VIEW_TYPE_2D] = GFX_VIEW_2D, [VK_IMAGE_VIEW_TYPE_2D_ARRAY] = GFX_VIEW_2D_ARRAY,
+                                [VK_IMAGE_VIEW_TYPE_CUBE] = GFX_VIEW_CUBE, [VK_IMAGE_VIEW_TYPE_CUBE_ARRAY] = GFX_VIEW_CUBE_ARRAY,
+                                [VK_IMAGE_VIEW_TYPE_3D] = GFX_VIEW_3D };
+    g_views[i].vtype = vi.viewType < (int)(sizeof back / sizeof back[0]) ? back[vi.viewType] : GFX_VIEW_2D;
+    g_views[i].integer = gfx_format_integer(d->fmt ? d->fmt : t->gfmt);
     g_views[i].w = t->w >> first ? t->w >> first : 1, g_views[i].h = t->h >> first ? t->h >> first : 1;
     return (gfx_view)(i + 1);
 }
@@ -1014,12 +1050,21 @@ static void vk_bind_sampled(int i, gfx_view v, const gfx_sampler *s) {
 static void vk_bind_image(int i, gfx_view v) { if (i >= 0 && i < BINDINGS) g_bind[GFX_RES_IMAGE][i].v = v; }
 static gfx_buffer vk_buffer_create_use(unsigned use, size_t size, const void *data);
 static gfx_buffer g_null_buf;                  /* 64 KB of zeros: behind a buffer a program names and the draw leaves empty */
-/* The texture behind a sampled or image binding (NULL: none, or not of the kind asked). */
+/* The texture behind a sampled or image binding (NULL: none, or not of the type
+ * and class the shader declares: a comparison needs a depth texture, an
+ * isampler an int format, a usampler a uint one). */
 static tex_t *bound_texture(const gfx_resource *r) {
     view_t *v = SLOT(g_views, g_nviews, g_bind[r->kind][r->binding < BINDINGS ? r->binding : 0].v);
     tex_t *t = v ? T(v->t) : NULL;
-    if (t && r->kind == GFX_RES_SAMPLED && (r->shadow ? !t->view_s : t->type != r->dim)) t = NULL;
+    if (t && r->kind == GFX_RES_SAMPLED && (v->vtype != r->dim || (r->shadow && !t->view_s) || v->integer != r->integer)) t = NULL;
     return t;
+}
+/* What stands in for an empty sampled binding: zeros, of the shader's type
+ * and class (made at open: float, depth, int, uint for each view type). */
+static view_t *stand_in(const gfx_resource *r) {
+    int vt = r->dim < 5 ? r->dim : 0, cls = r->shadow ? 1 : r->integer == 1 ? 2 : r->integer == 2 ? 3 : 0;
+    view_t *v = SLOT(g_views, g_nviews, g_stand_in[vt][cls]);
+    return v ? v : SLOT(g_views, g_nviews, g_stand_in[0][0]);
 }
 /* Before a pass or a dispatch: what is read sampled, what is written as an image. */
 static void prepare_resources(gfx_layout l) {
@@ -1029,7 +1074,8 @@ static void prepare_resources(gfx_layout l) {
         const gfx_resource *r = &d->r[i];
         if (r->kind != GFX_RES_SAMPLED && r->kind != GFX_RES_IMAGE) continue;
         tex_t *t = bound_texture(r);
-        if (!t && r->kind == GFX_RES_SAMPLED) t = T(g_dummy[r->shadow ? 3 : r->dim < 3 ? r->dim : 0]);
+        view_t *s = !t && r->kind == GFX_RES_SAMPLED ? stand_in(r) : NULL;
+        if (s) t = T(s->t);
         if (!t) continue;
         VkImageLayout want = r->kind == GFX_RES_IMAGE ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (t->layout != want) to_layout(t, want);
@@ -1060,9 +1106,10 @@ static void push_resources(VkCommandBuffer cb, VkPipelineBindPoint at, gfx_layou
         } else if (r->kind == GFX_RES_SAMPLED) {
             tex_t *t = bound_texture(r);
             VkImageView v = VK_NULL_HANDLE;
+            view_t *s;
             if (t) v = SLOT(g_views, g_nviews, g_bind[r->kind][n].v)->view;
-            else if ((t = T(g_dummy[r->shadow ? 3 : r->dim < 3 ? r->dim : 0])) != NULL) v = t->view_s ? t->view_s : t->view;
-            if (!v) continue;
+            else if ((s = stand_in(r)) != NULL) t = T(s->t), v = s->view;
+            if (!t || !v) continue;
             ii[i] = (VkDescriptorImageInfo){ sampler_for(&g_bind[r->kind][n].s, t->levels), v, t->layout };
             x->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, x->pImageInfo = &ii[i];
         } else if (r->kind == GFX_RES_IMAGE) {

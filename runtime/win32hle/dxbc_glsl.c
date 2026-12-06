@@ -414,7 +414,7 @@ static const char *sampler_type(ctx *c, int dim, int ret, int cmp) {
                                         "CubeArray", "Buffer", "Buffer" };
     char *e = tmp(c);
     const char *b = dim < 13 ? base[dim] : "2D";
-    if (c->es && (dim == 2 || dim == 7)) b = dim == 2 ? "2D" : "2DArray";      /* no 1D textures in ES: 2D, one row */
+    if ((dim == 2 || dim == 7)) b = dim == 2 ? "2D" : "2DArray";      /* no 1D textures in gfx: 2D, one row */
     snprintf(e, 512, "%ssampler%s%s", ret == 1 ? "i" : ret == 2 ? "u" : "", b, cmp ? "Shadow" : "");
     return e;
 }
@@ -436,11 +436,11 @@ static const char *pair(ctx *c, uint32_t t, uint32_t s, int cmp) {
     return e;
 }
 static int res_ret(uint8_t r) { return r == 3 ? T_I : r == 4 ? T_U : T_F; }
-/* The coordinate of a texture access: float (or int for fetches), ES's 1D made 2D. */
+/* The coordinate of a texture access: float (or int for fetches), 1D made 2D. */
 static const char *tex_coord(ctx *c, const dxbc_inst *in, int k, int dim, int ty, int extra_ref) {
     int n = coord_count(dim);
     char *e = tmp(c);
-    if (c->es && (dim == 2 || dim == 7)) {             /* (x[, layer]) -> (x, 0.5[, layer]) */
+    if ((dim == 2 || dim == 7)) {             /* (x[, layer]) -> (x, 0.5[, layer]) */
         const char *half = ty == T_F ? "0.5" : "0";
         if (dim == 2) snprintf(e, 512, "%s(%s, %s)", ty == T_F ? "vec2" : "ivec2", operand_value(c, in, k, 0, ty), half);
         else snprintf(e, 512, "%s(%s, %s, %s)", ty == T_F ? "vec3" : "ivec3", operand_value(c, in, k, 0, ty), half, operand_value(c, in, k, 1, ty));
@@ -466,9 +466,9 @@ static const char *vec4_of(int ty) { return ty == T_I ? "ivec4" : ty == T_U ? "u
 static const char *offset_arg(ctx *c, const dxbc_inst *in, int dim) {
     char *e = tmp(c);
     int n = grad_count(dim);
-    if (c->es && (dim == 2 || dim == 7)) n = 2;
+    if ((dim == 2 || dim == 7)) n = 2;
     if (n == 1) snprintf(e, 512, "%d", in->offset[0]);
-    else if (n == 2) snprintf(e, 512, "ivec2(%d, %d)", in->offset[0], c->es && (dim == 2 || dim == 7) ? 0 : in->offset[1]);
+    else if (n == 2) snprintf(e, 512, "ivec2(%d, %d)", in->offset[0], (dim == 2 || dim == 7) ? 0 : in->offset[1]);
     else snprintf(e, 512, "ivec3(%d, %d, %d)", in->offset[0], in->offset[1], in->offset[2]);
     return e;
 }
@@ -516,7 +516,7 @@ static void sample(ctx *c, const dxbc_inst *in) {
         break;
     case DXBC_SAMPLE_D: {
         int g = grad_count(dim);
-        if (c->es && (dim == 2 || dim == 7)) g = 2;
+        if ((dim == 2 || dim == 7)) g = 2;
         const char *dx = operand_vec(c, in, 4, grad_count(dim), T_F), *dy = operand_vec(c, in, 5, grad_count(dim), T_F);
         char gx[600], gy[600];
         if (g != grad_count(dim)) snprintf(gx, sizeof gx, "vec2(%s, 0.0)", dx), snprintf(gy, sizeof gy, "vec2(%s, 0.0)", dy);
@@ -565,7 +565,7 @@ static void resinfo(ctx *c, const dxbc_inst *in) {
     int n = coord_count(dim);
     if (dim == 6) n = 2;                               /* a cube's size is its face's */
     if (dim == 10) n = 3;
-    if (c->es && (dim == 2 || dim == 7)) n++;
+    if ((dim == 2 || dim == 7)) n++;
     snprintf(sz, sizeof sz, "textureSize(%s, %s)", tx, lod);
     if (c->es) snprintf(levels, sizeof levels, "1u");
     else snprintf(levels, sizeof levels, "uint(textureQueryLevels(%s))", tx);
@@ -666,7 +666,7 @@ static const char *image_of(ctx *c, const dxbc_inst *in, int k, int *dim, int *t
 static const char *image_coord(ctx *c, const dxbc_inst *in, int k, int dim) {
     int n = coord_count(dim);
     if (dim == 6 || dim == 10) n = 3;
-    if (c->es && (dim == 2 || dim == 7)) {
+    if ((dim == 2 || dim == 7)) {
         char *e = tmp(c);
         if (dim == 2) snprintf(e, 512, "ivec2(%s, 0)", operand_value(c, in, k, 0, T_I));
         else snprintf(e, 512, "ivec3(%s, 0, %s)", operand_value(c, in, k, 0, T_I), operand_value(c, in, k, 1, T_I));
@@ -842,6 +842,7 @@ static void interface(ctx *c, sb_t *pro, sb_t *epi) {
             else if (!e->sysval) {                 /* an attribute: its location is its register */
                 snprintf(nm, sizeof nm, "a%u", e->reg);
                 put(h, "layout(location = %u) in %s %s;\n", e->reg, type_vec(e->comptype), nm);
+                if (e->reg < 32 && (c->o->in_bgra >> e->reg & 1)) strcat(nm, ".zyxw");
                 put(pro, "  v[%u] = %s;\n", e->reg, bits_of(c, nm, e->comptype));
             } else fail(c, "vertex input system value %u is not translated", e->sysval);
             continue;
@@ -1356,7 +1357,7 @@ int dxbc_glsl(const dxbc_shader *s, const dxbc_glsl_opts *opts, dxbc_glsl_out *o
         int ty = res_ret(c->u[i].ret);
         const char *fmt = ty == T_U ? "r32ui" : ty == T_I ? "r32i" : "rgba32f";
         int d = c->u[i].dim < 13 ? c->u[i].dim : 3;
-        const char *dn = c->es && (d == 2 || d == 7) ? (d == 2 ? "2D" : "2DArray") : it[d];
+        const char *dn = (d == 2 || d == 7) ? (d == 2 ? "2D" : "2DArray") : it[d];
         char itype[32];
         snprintf(itype, sizeof itype, "%simage%s", ty == T_U ? "u" : ty == T_I ? "i" : "", dn);
         precision(c, itype);

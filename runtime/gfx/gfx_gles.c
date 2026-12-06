@@ -152,6 +152,7 @@ typedef struct {
     unsigned use;
     int type;                                  /* GFX_TEX_* */
     int kind;                                  /* GL's: 0 2D, 1 cube, 2 3D, 3 2D array, 4 cube array */
+    int vbase, vtop;                           /* the levels a view last told it (BASE_LEVEL, MAX_LEVEL; 0, 0: not told) */
     int layers;                                /* an array's (a cube array's: six a cube) */
     gfx_texture of;                            /* a texture view's texture (its storage is that one's) */
     GLenum target;                             /* GL_TEXTURE_2D, _CUBE_MAP, _3D, _2D_ARRAY, _CUBE_MAP_ARRAY */
@@ -1283,9 +1284,12 @@ static void bind_resources(gfx_layout l) {
         for (int kind = 0; kind < KINDS; kind++) bind_tex_as(n, kind, t && t->kind == kind ? t->name : 0);
         if (!t) continue;
         apply_sampler(n, t, &g_bind[k][n].s);
-        if (v->first || v->levels) {           /* the view's levels */
-            glTexParameteri(t->target, GL_TEXTURE_BASE_LEVEL, v->first);
-            glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, v->levels ? v->first + v->levels - 1 : t->levels - 1);
+        /* the view's levels, told on its unit, and again when another view of it wants others */
+        int base = v->first < t->levels ? v->first : 0, top = v->levels ? base + v->levels - 1 : t->levels - 1;
+        if (t->vbase != base || t->vtop != top) {
+            if (g_active_unit != n) glActiveTexture(GL_TEXTURE0 + (GLenum)n), g_active_unit = n;
+            glTexParameteri(t->target, GL_TEXTURE_BASE_LEVEL, base), glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, top);
+            t->vbase = base, t->vtop = top;
         }
     }
 }

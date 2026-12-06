@@ -178,7 +178,8 @@ typedef struct {
     uint16_t binding;
     uint8_t kind;                           /* GFX_RES_* */
     uint8_t stages;                         /* 1 << gfx_stage, a bit each */
-    uint8_t dim;                            /* SAMPLED, IMAGE: GFX_TEX_* (what stands in when nothing is bound) */
+    uint8_t dim;                            /* SAMPLED, IMAGE: GFX_VIEW_*, the shader's type (a view of another type
+                                             * reads as nothing bound: a stand-in of this type and class, all zeros) */
     uint8_t shadow;                         /* SAMPLED: compared */
     uint8_t integer;                        /* SAMPLED, IMAGE: 1 int, 2 uint */
     uint8_t unused;

@@ -26,6 +26,7 @@ typedef struct {
     int flip_y, z_minus1;       /* the last vertex stage's clip-space fix (gfx_caps) */
     int feeds_gs;               /* a vertex shader before a geometry shader: the position goes on as it is (location 31) */
     int cb_base, tex_base, img_base, ssbo_base;
+    uint32_t in_bgra;           /* vertex inputs (a bit per register) fed bytes B, G, R, A: read through .zyxw */
 } dxbc_glsl_opts;
 
 #define DXBC_GLSL_MAX_PAIRS 32
