@@ -76,6 +76,20 @@ int d3d9_draw_open(int w, int h, int headless) {
 int d3d9_draw_max_texture(void) { return g_gfx ? g_caps.max_texture : 4096; }
 const gfx_caps *d3d9_draw_caps(void) { return g_gfx ? &g_caps : NULL; }
 
+/* ---- occlusion queries ------------------------------------------------------------- */
+uint32_t d3d9_draw_query_new(void) { return g_gfx && g_caps.queries && g_gfx->query_create ? g_gfx->query_create() : 0; }
+void d3d9_draw_query_begin(uint32_t q) { if (g_gfx && q) g_gfx->query_begin(q); }
+void d3d9_draw_query_end(uint32_t q) { if (g_gfx && q) g_gfx->query_end(q); }
+int d3d9_draw_query_result(uint32_t q, uint32_t *pixels, int flush) {
+    uint64_t n = 0;
+    if (!g_gfx || !q) { *pixels = d3d9.vp.w * d3d9.vp.h; return 1; }
+    if (!g_gfx->query_result(q, &n, flush)) return 0;
+    if (!g_caps.query_exact && n) n = (uint64_t)d3d9.vp.w * d3d9.vp.h;
+    *pixels = n > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)n;
+    return 1;
+}
+void d3d9_draw_query_free(uint32_t q) { if (g_gfx && q) g_gfx->query_destroy(q); }
+
 /* ---- targets ---------------------------------------------------------------------- */
 /* A 2D texture's level 0 is drawn into as the texture itself; a cube's face
  * drawn into is a target of its own (and the cube is not sampled from it). */

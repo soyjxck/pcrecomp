@@ -7,13 +7,14 @@
  * game locks and writes them; nothing here calls the graphics library.
  * d3d9_draw.c draws from this state, through a gfx backend (runtime/gfx).
  *
- * What is here: the fixed-function pipeline, vertex shaders of models 1.1
- * to 3.0 and pixel shaders of models 2.0 to 3.0 (d3d9_sm.c) with their
- * float, integer and bool constants, 2D, cube and volume textures, up to
- * four render targets, the stencil buffer, one swap chain. Not yet: cube
- * textures drawn into (each face is a target of its own, and the cube reads
- * as black), state blocks, queries. A method that is not here stops the run
- * with its name the first time it is called.
+ * What is here: the fixed-function pipeline with its eight texture stages,
+ * vertex shaders of models 1.1 to 3.0 and pixel shaders of models 2.0 to
+ * 3.0 (d3d9_sm.c) with their float, integer and bool constants, 2D, cube and
+ * volume textures, up to four render targets, the stencil buffer, state
+ * blocks, queries (events, timestamps, occlusion), one swap chain. Not yet:
+ * cube textures drawn into (each face is a target of its own, and the cube
+ * reads as black). A method that is not here stops the run with its name
+ * the first time it is called.
  *
  * Built only with HLE_WITH_D3D9 (it needs d3d9_draw.c and a gfx backend).
  */
@@ -39,6 +40,7 @@ void hle_d3d9_desktop(int w, int h) { g_desk_w = w, g_desk_h = h; }
 static uint32_t g_d3d, g_dev;
 static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_vs, g_vt_ps, g_vt_decl;
 static uint32_t g_vt_cube, g_vt_voltex, g_vt_vol;      /* cube and volume textures, and a volume texture's levels */
+static void sb_forget(const void *obj);                 /* an object that goes, out of every state block */
 static int g_next_id = 1;
 
 /* An object is its vtable, its count, then the host's record of it. */
@@ -215,6 +217,7 @@ uint32_t d3d9_texture_new(int w, int h, int levels, int usage, int fmt, int pool
 }
 static void texture_free(d3d9_texture *t) {
     for (int i = 0; i < 8; i++) if (d3d9.tex[i] == t) d3d9.tex[i] = NULL;
+    sb_forget(t);
     d3d9_draw_forget_texture(t);
     for (int i = 0; i < 6 * D3D9_MAX_LEVELS; i++) if (t->level[i]) surface_free(t->level[i]);
     hle_heap_free(hle_ptr(t->self));
@@ -562,6 +565,7 @@ static void b_Release(void) {
         d3d9_buffer *b = HOSTP(A32(0));
         if (d3d9.vb == b) d3d9.vb = NULL;
         if (d3d9.ib == b) d3d9.ib = NULL;
+        sb_forget(b);
         d3d9_draw_forget_buffer(b);
         hle_heap_free(hle_ptr(b->data));
         hle_heap_free(hle_ptr(b->self));
@@ -595,6 +599,7 @@ static void vs_Release(void) {
         d3d9_vshader *v = HOSTP(A32(0));
         if (d3d9.vs == v) d3d9.vs = NULL;
         if (d3d9.ps == v) d3d9.ps = NULL;
+        sb_forget(v);
         free(v->tokens), free(v->glsl), free(v->globals);
         hle_heap_free(hle_ptr(v->self));
         free(v);
@@ -613,6 +618,7 @@ static void decl_Release(void) {
     if (!n) {
         d3d9_vdecl *d = HOSTP(A32(0));
         if (d3d9.decl == d) d3d9.decl = NULL;
+        sb_forget(d);
         hle_heap_free(hle_ptr(d->self));
         free(d);
     }
@@ -630,6 +636,178 @@ static void decl_GetDeclaration(void) {        /* (this, elements, &count) */
 }
 
 /* ---- the device's state -------------------------------------------------------------- */
+/* ---- state blocks ---------------------------------------------------------------------- */
+/* A state block is a copy of the device's state and a mask of which parts of
+ * it the block holds. Recorded (BeginStateBlock .. EndStateBlock), it holds
+ * what was set in between, and the device is left as it was before, as
+ * Direct3D 9 does: the sets go to the device as usual and mark the mask, and
+ * at the end the block takes those values and the device gets the old ones
+ * back. Made (CreateStateBlock), it holds the parts of the type asked for,
+ * as Wine lists them. Like the device, a block does not keep what it names
+ * alive: an object that goes is forgotten by every block. */
+typedef struct {
+    uint32_t rs[D3DRS_COUNT / 32];
+    uint64_t tss[8];
+    uint32_t ss[8];
+    uint32_t vsc[256 / 32], psc[224 / 32];
+    uint16_t vsci, vscb, psci, pscb;
+    uint16_t transforms;                       /* 1 world, 2 view, 4 projection, 8 << i texture matrix i */
+    uint8_t tex, lights;
+    uint16_t misc;                             /* SB_* */
+} sb_mask;
+enum { SB_VIEWPORT = 1, SB_SCISSOR = 2, SB_MATERIAL = 4, SB_VERTICES = 8 /* FVF and declaration */, SB_VS = 16, SB_PS = 32,
+       SB_STREAM = 64, SB_INDICES = 128 };
+typedef struct d3d9_sblock {
+    uint32_t self;
+    sb_mask m;
+    d3d9_state st;
+    struct d3d9_sblock *next;
+} d3d9_sblock;
+static d3d9_sblock *g_blocks, *g_rec;          /* every block; the one being recorded */
+static d3d9_state *g_rec_saved;                /* the device as it was when recording began */
+static uint32_t g_vt_sb;
+#define BIT(a, i) ((a)[(i) / 32] >> ((i) % 32) & 1)           /* in arrays of uint32_t */
+#define SETBIT(a, i) ((a)[(i) / 32] |= 1u << ((i) % 32))
+/* while a block is recorded, what a set touched */
+#define REC(stmt) do { if (g_rec) { sb_mask *m_ = &g_rec->m; stmt; } } while (0)
+static void rec_range(uint32_t *bits, uint32_t first, uint32_t n, uint32_t limit) {
+    for (uint32_t i = first; i < first + n && i < limit; i++) SETBIT(bits, i);
+}
+static void rec_range16(uint16_t *bits, uint32_t first, uint32_t n) {
+    for (uint32_t i = first; i < first + n && i < 16; i++) *bits |= (uint16_t)(1u << i);
+}
+
+/* The parts of `from` the mask holds, into `to`. */
+static void sb_copy(d3d9_state *to, const d3d9_state *from, const sb_mask *m) {
+    for (int i = 0; i < D3DRS_COUNT; i++) if (BIT(m->rs, i)) to->rs[i] = from->rs[i];
+    for (int s = 0; s < 8; s++) {
+        for (int i = 0; i < D3DTSS_COUNT; i++) if (m->tss[s] >> i & 1) to->tss[s][i] = from->tss[s][i];
+        for (int i = 0; i < D3DSAMP_COUNT; i++) if (m->ss[s] >> i & 1) to->ss[s][i] = from->ss[s][i];
+        if (m->tex >> s & 1) to->tex[s] = from->tex[s];
+        if (m->lights >> s & 1) to->light[s] = from->light[s];
+        if (m->transforms >> (3 + s) & 1) memcpy(to->texm[s], from->texm[s], 64);
+    }
+    if (m->transforms & 1) memcpy(to->world, from->world, 64);
+    if (m->transforms & 2) memcpy(to->view, from->view, 64);
+    if (m->transforms & 4) memcpy(to->proj, from->proj, 64);
+    if (m->misc & SB_VIEWPORT) to->vp = from->vp;
+    if (m->misc & SB_SCISSOR) memcpy(to->scissor, from->scissor, sizeof to->scissor);
+    if (m->misc & SB_MATERIAL) memcpy(to->material, from->material, sizeof to->material);
+    if (m->misc & SB_VERTICES) to->fvf = from->fvf, to->decl = from->decl;
+    if (m->misc & SB_VS) to->vs = from->vs;
+    if (m->misc & SB_PS) to->ps = from->ps;
+    if (m->misc & SB_STREAM) to->vb = from->vb, to->vb_offset = from->vb_offset, to->vb_stride = from->vb_stride;
+    if (m->misc & SB_INDICES) to->ib = from->ib;
+    int vsc = 0, psc = 0;
+    for (int i = 0; i < 256; i++) if (BIT(m->vsc, i)) memcpy(to->vsc[i], from->vsc[i], 16), vsc = 1;
+    for (int i = 0; i < 224; i++) if (BIT(m->psc, i)) memcpy(to->psc[i], from->psc[i], 16), psc = 1;
+    for (int i = 0; i < 16; i++) {
+        if (m->vsci >> i & 1) memcpy(to->vsci[i], from->vsci[i], 16), vsc = 1;
+        if (m->vscb >> i & 1) to->vscb[i] = from->vscb[i], vsc = 1;
+        if (m->psci >> i & 1) memcpy(to->psci[i], from->psci[i], 16), psc = 1;
+        if (m->pscb >> i & 1) to->pscb[i] = from->pscb[i], psc = 1;
+    }
+    if (vsc) to->vsc_serial++;                 /* the drawing half makes its blocks again */
+    if (psc) to->psc_serial++;
+}
+/* An object that goes, out of every block's state (and the recording's saved one). */
+static void sb_forget_in(d3d9_state *s, const void *obj) {
+    for (int i = 0; i < 8; i++) if (s->tex[i] == obj) s->tex[i] = NULL;
+    if (s->vb == obj) s->vb = NULL;
+    if (s->ib == obj) s->ib = NULL;
+    if (s->vs == obj) s->vs = NULL;
+    if (s->ps == obj) s->ps = NULL;
+    if (s->decl == obj) s->decl = NULL;
+}
+static void sb_forget(const void *obj) {
+    for (d3d9_sblock *b = g_blocks; b; b = b->next) sb_forget_in(&b->st, obj);
+    if (g_rec) sb_forget_in(&g_rec->st, obj);
+    if (g_rec_saved) sb_forget_in(g_rec_saved, obj);
+}
+
+/* What each type of block holds (D3DSBT_ALL 1, PIXELSTATE 2, VERTEXSTATE 3). */
+static void sb_mask_of(sb_mask *m, uint32_t type) {
+    static const uint8_t pixel_rs[] = {
+        27, 25, 24, 15, 176, 193, 171, 209, 186, 188, 187, 168, 190, 191, 192, 195, 20, 208, 26, 8, 38, 37, 36, 16, 174, 206,
+        9, 175, 19, 207, 194, 52, 53, 56, 58, 55, 57, 59, 54, 60, 185, 128, 129, 130, 131, 132, 133, 134, 135, 198, 199, 200,
+        201, 202, 203, 204, 205, 7, 23, 14, 189,
+    };
+    static const uint8_t vertex_rs[] = {
+        180, 181, 182, 183, 139, 147, 136, 152, 141, 22, 145, 148, 184, 34, 38, 28, 37, 36, 35, 140, 167, 137, 142, 179, 178,
+        161, 162, 173, 143, 163, 158, 159, 160, 157, 154, 166, 155, 156, 172, 48, 9, 29, 146, 170, 151,
+    };
+    static const uint8_t pixel_tss[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 22, 23, 24, 26, 27, 28, 32 };
+    memset(m, 0, sizeof *m);
+    if (type == 1) {
+        memset(m->rs, 0xFF, sizeof m->rs);
+        for (int s = 0; s < 8; s++) m->tss[s] = ~0ull, m->ss[s] = ~0u;
+        memset(m->vsc, 0xFF, sizeof m->vsc), memset(m->psc, 0xFF, sizeof m->psc);
+        m->vsci = m->vscb = m->psci = m->pscb = 0xFFFF;
+        m->transforms = 0x7FF, m->tex = m->lights = 0xFF, m->misc = 0xFFFF;
+        return;
+    }
+    if (type == 2) {
+        for (size_t i = 0; i < sizeof pixel_rs; i++) SETBIT(m->rs, pixel_rs[i]);
+        for (int s = 0; s < 8; s++) {
+            for (size_t i = 0; i < sizeof pixel_tss; i++) m->tss[s] |= 1ull << pixel_tss[i];
+            m->ss[s] = 0x1FFE;                 /* D3DSAMP_ADDRESSU .. ELEMENTINDEX */
+        }
+        memset(m->psc, 0xFF, sizeof m->psc), m->psci = m->pscb = 0xFFFF, m->misc = SB_PS;
+    } else if (type == 3) {
+        for (size_t i = 0; i < sizeof vertex_rs; i++) SETBIT(m->rs, vertex_rs[i]);
+        for (int s = 0; s < 8; s++) m->tss[s] = 1ull << D3DTSS_TEXCOORDINDEX | 1ull << D3DTSS_TEXTURETRANSFORMFLAGS;
+        memset(m->vsc, 0xFF, sizeof m->vsc), m->vsci = m->vscb = 0xFFFF, m->lights = 0xFF;
+        m->misc = SB_VS | SB_VERTICES;
+    }
+}
+static d3d9_sblock *sb_new(void) {
+    d3d9_sblock *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    b->self = object_new(g_vt_sb, b);
+    if (!b->self) { free(b); return NULL; }
+    b->next = g_blocks, g_blocks = b;
+    return b;
+}
+static void dv_CreateStateBlock(void) {        /* (this, type, &block) */
+    if (!A32(2) || A32(1) < 1 || A32(1) > 3) RET(D3DERR_INVALIDCALL, 3);
+    d3d9_sblock *b = sb_new();
+    MEM32(A32(2)) = b ? b->self : 0;
+    if (!b) RET(D3DERR_OUTOFVIDEOMEMORY, 3);
+    sb_mask_of(&b->m, A32(1));
+    sb_copy(&b->st, &d3d9, &b->m);
+    RET(D3D_OK, 3);
+}
+static void dv_BeginStateBlock(void) {
+    if (g_rec) RET(D3DERR_INVALIDCALL, 1);
+    g_rec = calloc(1, sizeof *g_rec), g_rec_saved = malloc(sizeof *g_rec_saved);
+    if (!g_rec || !g_rec_saved) { free(g_rec), free(g_rec_saved), g_rec = NULL, g_rec_saved = NULL; RET(D3DERR_OUTOFVIDEOMEMORY, 1); }
+    *g_rec_saved = d3d9;
+    RET(D3D_OK, 1);
+}
+static void dv_EndStateBlock(void) {           /* (this, &block) */
+    if (!g_rec || !A32(1)) RET(D3DERR_INVALIDCALL, 2);
+    d3d9_sblock *r = g_rec;
+    g_rec = NULL;
+    d3d9_sblock *b = sb_new();
+    if (b) b->m = r->m, sb_copy(&b->st, &d3d9, &b->m);
+    sb_copy(&d3d9, g_rec_saved, &r->m);        /* the device as it was */
+    free(r), free(g_rec_saved), g_rec_saved = NULL;
+    MEM32(A32(1)) = b ? b->self : 0;
+    RET(b ? D3D_OK : D3DERR_OUTOFVIDEOMEMORY, 2);
+}
+static void sb_Capture(void) { d3d9_sblock *b = HOSTP(A32(0)); sb_copy(&b->st, &d3d9, &b->m); RET(D3D_OK, 1); }
+static void sb_Apply(void) { d3d9_sblock *b = HOSTP(A32(0)); sb_copy(&d3d9, &b->st, &b->m); RET(D3D_OK, 1); }
+static void sb_Release(void) {
+    uint32_t n = COUNT(A32(0)) ? --COUNT(A32(0)) : 0;
+    if (!n) {
+        d3d9_sblock *b = HOSTP(A32(0));
+        for (d3d9_sblock **p = &g_blocks; *p; p = &(*p)->next) if (*p == b) { *p = b->next; break; }
+        hle_heap_free(hle_ptr(b->self));
+        free(b);
+    }
+    RET(n, 1);
+}
+
 static void identity(float *m) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1.0f; }
 static void state_defaults(int depth) {
     uint32_t *rs = d3d9.rs;
@@ -664,7 +842,7 @@ static void state_defaults(int depth) {
     memset(d3d9.light, 0, sizeof d3d9.light);
     memset(d3d9.vsc, 0, sizeof d3d9.vsc);
     memset(d3d9.tex, 0, sizeof d3d9.tex);
-    d3d9.fvf = 0, d3d9.vs = NULL, d3d9.decl = NULL, d3d9.vb = d3d9.ib = NULL;
+    d3d9.fvf = 0, d3d9.vs = NULL, d3d9.ps = NULL, d3d9.decl = NULL, d3d9.vb = d3d9.ib = NULL;
 }
 static void target_set(d3d9_surface *s) {      /* the viewport follows what is drawn into */
     d3d9.rt = s;
@@ -942,7 +1120,12 @@ static float *transform_of(uint32_t which) {
     if (which >= D3DTS_TEXTURE0 && which < D3DTS_TEXTURE0 + 8) return d3d9.texm[which - D3DTS_TEXTURE0];
     return which == D3DTS_WORLD ? d3d9.world : which == D3DTS_VIEW ? d3d9.view : which == D3DTS_PROJECTION ? d3d9.proj : NULL;
 }
+static void rec_transform(uint32_t which) {
+    REC(m_->transforms |= (uint16_t)(which == D3DTS_WORLD ? 1 : which == D3DTS_VIEW ? 2 : which == D3DTS_PROJECTION ? 4 :
+                                     which >= D3DTS_TEXTURE0 && which < D3DTS_TEXTURE0 + 8 ? 8 << (which - D3DTS_TEXTURE0) : 0));
+}
 static void dv_SetTransform(void) {            /* (this, which, &matrix) */
+    rec_transform(A32(1));
     float *m = transform_of(A32(1));
     if (m && A32(2)) memcpy(m, hle_ptr(A32(2)), 64);
     else if (!m) once("a transform other than world, view and projection");
@@ -955,6 +1138,7 @@ static void dv_GetTransform(void) {
     RET(D3D_OK, 3);
 }
 static void dv_MultiplyTransform(void) {       /* (this, which, &matrix): the given one goes first */
+    rec_transform(A32(1));
     float *m = transform_of(A32(1)), a[16], r[16];
     if (m && A32(2)) {
         memcpy(a, hle_ptr(A32(2)), 64);
@@ -966,6 +1150,7 @@ static void dv_MultiplyTransform(void) {       /* (this, which, &matrix): the gi
     RET(D3D_OK, 3);
 }
 static void dv_SetViewport(void) {
+    REC(m_->misc |= SB_VIEWPORT);
     if (A32(1)) memcpy(&d3d9.vp, hle_ptr(A32(1)), 24);
     if (hle_d3d9_log)
         fprintf(stderr, "[d3d9] viewport: %ux%u at %u,%u, depth %g to %g (under sub_%08X)\n", d3d9.vp.w, d3d9.vp.h, d3d9.vp.x, d3d9.vp.y,
@@ -973,10 +1158,11 @@ static void dv_SetViewport(void) {
     RET(D3D_OK, 2);
 }
 static void dv_GetViewport(void) { if (A32(1)) memcpy(hle_ptr(A32(1)), &d3d9.vp, 24); RET(D3D_OK, 2); }
-static void dv_SetMaterial(void) { if (A32(1)) memcpy(d3d9.material, hle_ptr(A32(1)), 68); RET(D3D_OK, 2); }
+static void dv_SetMaterial(void) { REC(m_->misc |= SB_MATERIAL); if (A32(1)) memcpy(d3d9.material, hle_ptr(A32(1)), 68); RET(D3D_OK, 2); }
 static void dv_GetMaterial(void) { if (A32(1)) memcpy(hle_ptr(A32(1)), d3d9.material, 68); RET(D3D_OK, 2); }
 static void dv_SetLight(void) {                /* (this, number, &light) */
     if (A32(1) >= 8) { once("more than eight lights"); RET(D3D_OK, 3); }
+    REC(m_->lights |= (uint8_t)(1u << A32(1)));
     if (A32(2)) memcpy(&d3d9.light[A32(1)], hle_ptr(A32(2)), 104);
     RET(D3D_OK, 3);
 }
@@ -985,10 +1171,16 @@ static void dv_GetLight(void) {
     memcpy(hle_ptr(A32(2)), &d3d9.light[A32(1)], 104);
     RET(D3D_OK, 3);
 }
-static void dv_LightEnable(void) { if (A32(1) < 8) d3d9.light[A32(1)].enabled = A32(2) != 0; RET(D3D_OK, 3); }
+static void dv_LightEnable(void) {
+    if (A32(1) < 8) { REC(m_->lights |= (uint8_t)(1u << A32(1))); d3d9.light[A32(1)].enabled = A32(2) != 0; }
+    RET(D3D_OK, 3);
+}
 static void dv_GetLightEnable(void) { if (A32(1) < 8 && A32(2)) MEM32(A32(2)) = (uint32_t)d3d9.light[A32(1)].enabled; RET(D3D_OK, 3); }
 static void dv_SetClipPlane(void) { once("clip planes"); RET(D3D_OK, 3); }
-static void dv_SetRenderState(void) { if (A32(1) < D3DRS_COUNT) d3d9.rs[A32(1)] = A32(2); RET(D3D_OK, 3); }
+static void dv_SetRenderState(void) {
+    if (A32(1) < D3DRS_COUNT) { REC(SETBIT(m_->rs, A32(1))); d3d9.rs[A32(1)] = A32(2); }
+    RET(D3D_OK, 3);
+}
 static void dv_GetRenderState(void) {
     if (A32(1) >= D3DRS_COUNT || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
     MEM32(A32(2)) = d3d9.rs[A32(1)];
@@ -1001,21 +1193,30 @@ static void dv_GetTexture(void) {              /* (this, stage, &texture) */
     if (t) COUNT(t->self)++;
     RET(D3D_OK, 3);
 }
-static void dv_SetTexture(void) { if (A32(1) < 8) d3d9.tex[A32(1)] = d3d9_texture_of(A32(2)); RET(D3D_OK, 3); }
+static void dv_SetTexture(void) {
+    if (A32(1) < 8) { REC(m_->tex |= (uint8_t)(1u << A32(1))); d3d9.tex[A32(1)] = d3d9_texture_of(A32(2)); }
+    RET(D3D_OK, 3);
+}
 static void dv_GetTextureStageState(void) {    /* (this, stage, which, &value) */
     if (A32(1) >= 8 || A32(2) >= D3DTSS_COUNT || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
     MEM32(A32(3)) = d3d9.tss[A32(1)][A32(2)];
     RET(D3D_OK, 4);
 }
-static void dv_SetTextureStageState(void) { if (A32(1) < 8 && A32(2) < D3DTSS_COUNT) d3d9.tss[A32(1)][A32(2)] = A32(3); RET(D3D_OK, 4); }
+static void dv_SetTextureStageState(void) {
+    if (A32(1) < 8 && A32(2) < D3DTSS_COUNT) { REC(m_->tss[A32(1)] |= 1ull << A32(2)); d3d9.tss[A32(1)][A32(2)] = A32(3); }
+    RET(D3D_OK, 4);
+}
 static void dv_GetSamplerState(void) {
     if (A32(1) >= 8 || A32(2) >= D3DSAMP_COUNT || !A32(3)) RET(D3DERR_INVALIDCALL, 4);
     MEM32(A32(3)) = d3d9.ss[A32(1)][A32(2)];
     RET(D3D_OK, 4);
 }
-static void dv_SetSamplerState(void) { if (A32(1) < 8 && A32(2) < D3DSAMP_COUNT) d3d9.ss[A32(1)][A32(2)] = A32(3); RET(D3D_OK, 4); }
+static void dv_SetSamplerState(void) {
+    if (A32(1) < 8 && A32(2) < D3DSAMP_COUNT) { REC(m_->ss[A32(1)] |= 1u << A32(2)); d3d9.ss[A32(1)][A32(2)] = A32(3); }
+    RET(D3D_OK, 4);
+}
 static void dv_ValidateDevice(void) { if (A32(1)) MEM32(A32(1)) = 1; RET(D3D_OK, 2); }
-static void dv_SetScissorRect(void) { if (A32(1)) for (int i = 0; i < 4; i++) d3d9.scissor[i] = (int)MEM32(A32(1) + 4u * (uint32_t)i); RET(D3D_OK, 2); }
+static void dv_SetScissorRect(void) { REC(m_->misc |= SB_SCISSOR); if (A32(1)) for (int i = 0; i < 4; i++) d3d9.scissor[i] = (int)MEM32(A32(1) + 4u * (uint32_t)i); RET(D3D_OK, 2); }
 static void dv_GetScissorRect(void) { if (A32(1)) for (int i = 0; i < 4; i++) MEM32(A32(1) + 4u * (uint32_t)i) = (uint32_t)d3d9.scissor[i]; RET(D3D_OK, 2); }
 static void dv_SetSoftwareVertexProcessing(void) { RET(D3D_OK, 2); }
 static void dv_GetSoftwareVertexProcessing(void) { RET(0, 1); }
@@ -1069,6 +1270,7 @@ static void dv_CreateVertexDeclaration(void) { /* (this, elements, &declaration)
     RET(D3D_OK, 3);
 }
 static void dv_SetVertexDeclaration(void) {
+    REC(m_->misc |= SB_VERTICES);
     d3d9.decl = A32(1) && MEM32(A32(1)) == g_vt_decl ? HOSTP(A32(1)) : NULL;
     if (d3d9.decl) d3d9.fvf = 0;
     RET(D3D_OK, 2);
@@ -1079,7 +1281,7 @@ static void dv_GetVertexDeclaration(void) {
     if (d3d9.decl) COUNT(d3d9.decl->self)++;
     RET(D3D_OK, 2);
 }
-static void dv_SetFVF(void) { d3d9.fvf = A32(1); if (d3d9.fvf) d3d9.decl = NULL; RET(D3D_OK, 2); }
+static void dv_SetFVF(void) { REC(m_->misc |= SB_VERTICES); d3d9.fvf = A32(1); if (d3d9.fvf) d3d9.decl = NULL; RET(D3D_OK, 2); }
 static void dv_GetFVF(void) { if (A32(1)) MEM32(A32(1)) = d3d9.fvf; RET(D3D_OK, 2); }
 /* A shader object for tokens of the stage asked for (0xFFFE vertex, 0xFFFF
  * pixel), translated now (d3d9_sm.c). One that cannot be translated is made
@@ -1107,7 +1309,7 @@ static void dv_CreateVertexShader(void) {      /* (this, tokens, &shader) */
     MEM32(A32(2)) = s;
     RET(D3D_OK, 3);
 }
-static void dv_SetVertexShader(void) { d3d9.vs = A32(1) && MEM32(A32(1)) == g_vt_vs ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
+static void dv_SetVertexShader(void) { REC(m_->misc |= SB_VS); d3d9.vs = A32(1) && MEM32(A32(1)) == g_vt_vs ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
 static void dv_GetVertexShader(void) {
     if (!A32(1)) RET(D3DERR_INVALIDCALL, 2);
     MEM32(A32(1)) = d3d9.vs ? d3d9.vs->self : 0;
@@ -1116,6 +1318,7 @@ static void dv_GetVertexShader(void) {
 }
 static void dv_SetVertexShaderConstantF(void) { /* (this, first register, floats, registers) */
     if (A32(1) + A32(3) > 256 || !A32(2)) RET(D3DERR_INVALIDCALL, 4);
+    REC(rec_range(m_->vsc, A32(1), A32(3), 256));
     memcpy(d3d9.vsc[A32(1)], hle_ptr(A32(2)), 16u * (size_t)A32(3));
     d3d9.vsc_serial++;
     RET(D3D_OK, 4);
@@ -1127,6 +1330,7 @@ static void dv_GetVertexShaderConstantF(void) {
 }
 static void dv_SetStreamSource(void) {         /* (this, stream, buffer, offset, stride) */
     if (A32(1)) { once("a vertex stream other than the first"); RET(D3D_OK, 5); }
+    REC(m_->misc |= SB_STREAM);
     d3d9.vb = A32(2) && MEM32(A32(2)) == g_vt_vb ? HOSTP(A32(2)) : NULL;
     d3d9.vb_offset = A32(3), d3d9.vb_stride = A32(4);
     RET(D3D_OK, 5);
@@ -1137,7 +1341,7 @@ static void dv_GetStreamSource(void) {         /* (this, stream, &buffer, &offse
     if (A32(4)) MEM32(A32(4)) = A32(1) ? 0 : d3d9.vb_stride;
     RET(D3D_OK, 5);
 }
-static void dv_SetIndices(void) { d3d9.ib = A32(1) && MEM32(A32(1)) == g_vt_ib ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
+static void dv_SetIndices(void) { REC(m_->misc |= SB_INDICES); d3d9.ib = A32(1) && MEM32(A32(1)) == g_vt_ib ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
 static void dv_GetIndices(void) {
     if (!A32(1)) RET(D3DERR_INVALIDCALL, 2);
     MEM32(A32(1)) = d3d9.ib ? d3d9.ib->self : 0;
@@ -1151,7 +1355,7 @@ static void dv_CreatePixelShader(void) {       /* (this, tokens, &shader) */
     MEM32(A32(2)) = s;
     RET(D3D_OK, 3);
 }
-static void dv_SetPixelShader(void) { d3d9.ps = A32(1) && MEM32(A32(1)) == g_vt_ps ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
+static void dv_SetPixelShader(void) { REC(m_->misc |= SB_PS); d3d9.ps = A32(1) && MEM32(A32(1)) == g_vt_ps ? HOSTP(A32(1)) : NULL; RET(D3D_OK, 2); }
 static void dv_GetPixelShader(void) {
     if (!A32(1)) RET(D3DERR_INVALIDCALL, 2);
     MEM32(A32(1)) = d3d9.ps ? d3d9.ps->self : 0;
@@ -1181,17 +1385,91 @@ static void consts_b(uint8_t *to, int set, unsigned *serial) {         /* BOOLs 
     if (set) (*serial)++;
     RET(D3D_OK, 4);
 }
-static void dv_SetVertexShaderConstantI(void) { consts_i(d3d9.vsci, 1, &d3d9.vsc_serial); }
+static void dv_SetVertexShaderConstantI(void) { REC(rec_range16(&m_->vsci, A32(1), A32(3))); consts_i(d3d9.vsci, 1, &d3d9.vsc_serial); }
 static void dv_GetVertexShaderConstantI(void) { consts_i(d3d9.vsci, 0, &d3d9.vsc_serial); }
-static void dv_SetVertexShaderConstantB(void) { consts_b(d3d9.vscb, 1, &d3d9.vsc_serial); }
+static void dv_SetVertexShaderConstantB(void) { REC(rec_range16(&m_->vscb, A32(1), A32(3))); consts_b(d3d9.vscb, 1, &d3d9.vsc_serial); }
 static void dv_GetVertexShaderConstantB(void) { consts_b(d3d9.vscb, 0, &d3d9.vsc_serial); }
-static void dv_SetPixelShaderConstantF(void) { consts_f(d3d9.psc, 224, 1, &d3d9.psc_serial); }
+static void dv_SetPixelShaderConstantF(void) { REC(rec_range(m_->psc, A32(1), A32(3), 224)); consts_f(d3d9.psc, 224, 1, &d3d9.psc_serial); }
 static void dv_GetPixelShaderConstantF(void) { consts_f(d3d9.psc, 224, 0, &d3d9.psc_serial); }
-static void dv_SetPixelShaderConstantI(void) { consts_i(d3d9.psci, 1, &d3d9.psc_serial); }
+static void dv_SetPixelShaderConstantI(void) { REC(rec_range16(&m_->psci, A32(1), A32(3))); consts_i(d3d9.psci, 1, &d3d9.psc_serial); }
 static void dv_GetPixelShaderConstantI(void) { consts_i(d3d9.psci, 0, &d3d9.psc_serial); }
-static void dv_SetPixelShaderConstantB(void) { consts_b(d3d9.pscb, 1, &d3d9.psc_serial); }
+static void dv_SetPixelShaderConstantB(void) { REC(rec_range16(&m_->pscb, A32(1), A32(3))); consts_b(d3d9.pscb, 1, &d3d9.psc_serial); }
 static void dv_GetPixelShaderConstantB(void) { consts_b(d3d9.pscb, 0, &d3d9.psc_serial); }
-static void dv_CreateQuery(void) { if (A32(2)) MEM32(A32(2)) = 0; RET(D3DERR_NOTAVAILABLE, 3); }
+/* ---- queries ------------------------------------------------------------------------------ */
+/* An event is done as soon as it is issued (the backend paces its own frames);
+ * a timestamp is the host's clock in nanoseconds, never disjoint; an
+ * occlusion query is the backend's (one without them says every pixel of
+ * the viewport passed). */
+enum { D3DQUERYTYPE_EVENT = 8, D3DQUERYTYPE_OCCLUSION = 9, D3DQUERYTYPE_TIMESTAMP = 10, D3DQUERYTYPE_TIMESTAMPDISJOINT = 11,
+       D3DQUERYTYPE_TIMESTAMPFREQ = 12 };
+enum { D3DISSUE_END = 1, D3DISSUE_BEGIN = 2, D3DGETDATA_FLUSH = 1 };
+typedef struct { uint32_t self, type; int issued; uint32_t hw; uint64_t stamp; } d3d9_query;
+static uint32_t g_vt_query;
+static int query_size(uint32_t type) {
+    switch (type) {
+    case D3DQUERYTYPE_EVENT: case D3DQUERYTYPE_OCCLUSION: case D3DQUERYTYPE_TIMESTAMPDISJOINT: return 4;
+    case D3DQUERYTYPE_TIMESTAMP: case D3DQUERYTYPE_TIMESTAMPFREQ: return 8;
+    }
+    return 0;
+}
+static void dv_CreateQuery(void) {             /* (this, type, &query): no &query asks only whether the type is there */
+    uint32_t type = A32(1);
+    if (!query_size(type)) { if (A32(2)) MEM32(A32(2)) = 0; RET(D3DERR_NOTAVAILABLE, 3); }
+    if (!A32(2)) RET(D3D_OK, 3);
+    d3d9_query *q = calloc(1, sizeof *q);
+    if (q) q->type = type, q->self = object_new(g_vt_query, q);
+    if (!q || !q->self) { free(q); MEM32(A32(2)) = 0; RET(D3DERR_OUTOFVIDEOMEMORY, 3); }
+    if (type == D3DQUERYTYPE_OCCLUSION) q->hw = d3d9_draw_query_new();
+    MEM32(A32(2)) = q->self;
+    RET(D3D_OK, 3);
+}
+static void q_Release(void) {
+    uint32_t n = COUNT(A32(0)) ? --COUNT(A32(0)) : 0;
+    if (!n) {
+        d3d9_query *q = HOSTP(A32(0));
+        d3d9_draw_query_free(q->hw);
+        hle_heap_free(hle_ptr(q->self));
+        free(q);
+    }
+    RET(n, 1);
+}
+static void q_GetType(void) { RET(((d3d9_query *)HOSTP(A32(0)))->type, 1); }
+static void q_GetDataSize(void) { RET((uint32_t)query_size(((d3d9_query *)HOSTP(A32(0)))->type), 1); }
+static void q_Issue(void) {                    /* (this, flags) */
+    d3d9_query *q = HOSTP(A32(0));
+    uint32_t f = A32(1);
+    if (q->type == D3DQUERYTYPE_OCCLUSION) {
+        if (f & D3DISSUE_BEGIN) d3d9_draw_query_begin(q->hw), q->issued = 0;
+        if (f & D3DISSUE_END) d3d9_draw_query_end(q->hw), q->issued = 1;
+    } else if (f & D3DISSUE_END) {
+        q->issued = 1;
+        if (q->type == D3DQUERYTYPE_TIMESTAMP) q->stamp = hle_now_ns();
+    }
+    RET(D3D_OK, 2);
+}
+static void q_GetData(void) {                  /* (this, data, size, flags): S_OK 0 when in, S_FALSE 1 when not yet */
+    d3d9_query *q = HOSTP(A32(0));
+    uint32_t data = A32(1), size = A32(2);
+    uint64_t v = 0;
+    switch (q->type) {
+    case D3DQUERYTYPE_EVENT: v = 1; break;
+    case D3DQUERYTYPE_TIMESTAMP: v = q->stamp; break;
+    case D3DQUERYTYPE_TIMESTAMPDISJOINT: v = 0; break;
+    case D3DQUERYTYPE_TIMESTAMPFREQ: v = 1000000000u; break;
+    case D3DQUERYTYPE_OCCLUSION: {
+        uint32_t px = 0;
+        if (q->issued && !d3d9_draw_query_result(q->hw, &px, (A32(3) & D3DGETDATA_FLUSH) != 0)) RET(1, 4);
+        v = px;
+        break;
+    }
+    }
+    if (data && size) {
+        uint32_t n = (uint32_t)query_size(q->type);
+        if (size < n) n = size;
+        memcpy(hle_ptr(data), &v, n);          /* little-endian: the low word first */
+    }
+    RET(D3D_OK, 4);
+}
 
 /* ---- IDirect3D9 ------------------------------------------------------------------------ */
 static const struct { int w, h; } g_modes[] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1366, 768 },
@@ -1314,8 +1592,8 @@ static void make_vtables(void) {
         { "SetMaterial", dv_SetMaterial }, { "GetMaterial", dv_GetMaterial }, { "SetLight", dv_SetLight },
         { "GetLight", dv_GetLight }, { "LightEnable", dv_LightEnable }, { "GetLightEnable", dv_GetLightEnable },
         { "SetClipPlane", dv_SetClipPlane }, { "GetClipPlane", NULL }, { "SetRenderState", dv_SetRenderState },
-        { "GetRenderState", dv_GetRenderState }, { "CreateStateBlock", NULL }, { "BeginStateBlock", NULL },
-        { "EndStateBlock", NULL }, { "SetClipStatus", NULL }, { "GetClipStatus", NULL }, { "GetTexture", dv_GetTexture },
+        { "GetRenderState", dv_GetRenderState }, { "CreateStateBlock", dv_CreateStateBlock }, { "BeginStateBlock", dv_BeginStateBlock },
+        { "EndStateBlock", dv_EndStateBlock }, { "SetClipStatus", NULL }, { "GetClipStatus", NULL }, { "GetTexture", dv_GetTexture },
         { "SetTexture", dv_SetTexture }, { "GetTextureStageState", dv_GetTextureStageState },
         { "SetTextureStageState", dv_SetTextureStageState }, { "GetSamplerState", dv_GetSamplerState },
         { "SetSamplerState", dv_SetSamplerState }, { "ValidateDevice", dv_ValidateDevice }, { "SetPaletteEntries", NULL },
@@ -1373,12 +1651,18 @@ static void make_vtables(void) {
     static const method bf[] = { RES_HEAD(b_Release, b_GetType), { "Lock", b_Lock }, { "Unlock", b_Unlock }, { "GetDesc", b_GetDesc } };
     static const method vs[] = { { "QueryInterface", t_QueryInterface }, { "AddRef", t_AddRef }, { "Release", vs_Release },
                                  { "GetDevice", any_GetDevice }, { "GetFunction", vs_GetFunction } };
+    static const method qy[] = { { "QueryInterface", t_QueryInterface }, { "AddRef", t_AddRef }, { "Release", q_Release },
+                                 { "GetDevice", any_GetDevice }, { "GetType", q_GetType }, { "GetDataSize", q_GetDataSize },
+                                 { "Issue", q_Issue }, { "GetData", q_GetData } };
+    static const method sbk[] = { { "QueryInterface", t_QueryInterface }, { "AddRef", t_AddRef }, { "Release", sb_Release },
+                                  { "GetDevice", any_GetDevice }, { "Capture", sb_Capture }, { "Apply", sb_Apply } };
     static const method dc[] = { { "QueryInterface", t_QueryInterface }, { "AddRef", t_AddRef }, { "Release", decl_Release },
                                  { "GetDevice", any_GetDevice }, { "GetDeclaration", decl_GetDeclaration } };
     g_vt_d3d = VT("IDirect3D9", d3), g_vt_dev = VT("IDirect3DDevice9", dv), g_vt_tex = VT("IDirect3DTexture9", tx);
     g_vt_surf = VT("IDirect3DSurface9", sf), g_vt_vb = VT("IDirect3DVertexBuffer9", bf), g_vt_ib = VT("IDirect3DIndexBuffer9", bf);
     g_vt_vs = VT("IDirect3DVertexShader9", vs), g_vt_decl = VT("IDirect3DVertexDeclaration9", dc);
     g_vt_ps = VT("IDirect3DPixelShader9", vs);
+    g_vt_sb = VT("IDirect3DStateBlock9", sbk), g_vt_query = VT("IDirect3DQuery9", qy);
     g_vt_cube = VT("IDirect3DCubeTexture9", cb), g_vt_voltex = VT("IDirect3DVolumeTexture9", vx), g_vt_vol = VT("IDirect3DVolume9", vo);
     g_d3d = hle_com_new(g_vt_d3d, 16), g_dev = hle_com_new(g_vt_dev, 16);
 }

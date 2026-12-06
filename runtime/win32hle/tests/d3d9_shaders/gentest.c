@@ -67,11 +67,16 @@ static void f_clear(unsigned f, const float c[4], float z, unsigned s, int x, in
 static void f_blit(gfx_texture a, const int *b, gfx_texture c, const int *d, int l) { (void)a, (void)b, (void)c, (void)d, (void)l; }
 static void f_present(gfx_texture t, int w, int h, int v) { (void)t, (void)w, (void)h, (void)v; }
 static void f_leave(int w) { (void)w; }
+static gfx_query f_qnew(void) { return 1; }
+static void f_qbegin(gfx_query q) { (void)q; }
+static void f_qend(gfx_query q) { (void)q; }
+static int f_qresult(gfx_query q, uint64_t *n, int f) { (void)q, (void)f; *n = 0; return 1; }
+static void f_qdel(gfx_query q) { (void)q; }
 static const char *f_err(void) { return ""; }
 const gfx_backend gfx_gles = {
     f_open, f_caps, f_window, f_size, f_tex, f_upload, f_read, f_destroy, f_buf, f_bufup, f_bufdel, f_stream,
     f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_stencil_ref, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
-    f_present, f_leave, f_err,
+    f_present, f_qnew, f_qbegin, f_qend, f_qresult, f_qdel, f_leave, f_err,
 };
 
 static d3d9_vshader *shader(const char *path, int id) {

@@ -113,6 +113,15 @@ static void retire(GLuint tex, GLuint rb, GLuint fbo, GLuint buf, GLuint prog, G
     g_nretired++;
 }
 
+/* ---- occlusion queries: GL ES 3.0 says only whether any sample passed ---- */
+typedef struct { int used; GLuint name; int counting, ended; } qry_t;
+#define MAX_QRY 1024
+static qry_t g_qry[MAX_QRY];
+static int g_nqry;
+static gfx_query g_counting;                   /* the query counting now, or 0 */
+static GLuint g_retired_q[256];
+static int g_nretired_q;
+
 /* ---- framebuffers: up to four colour targets with a depth target or none ---- */
 typedef struct { gfx_texture color[GFX_MAX_TARGETS]; int n; gfx_texture depth; GLuint fbo; int dead; } fb_t;
 static fb_t g_fb[128];
@@ -237,6 +246,7 @@ static int enter(void) {
         if (g_retired[i].shd) glDeleteShader(g_retired[i].shd);
     }
     g_nretired = 0;
+    if (g_nretired_q) glDeleteQueries(g_nretired_q, g_retired_q), g_nretired_q = 0;
     return 1;
 }
 
@@ -308,6 +318,7 @@ static void gl_caps(gfx_caps *c) {
     c->rgba4 = 1;
     c->max_targets = g_max_targets;
     c->write_mask_each = 0;                    /* glColorMaski is OpenGL ES 3.2 */
+    c->queries = 1, c->query_exact = 0;        /* GL_ANY_SAMPLES_PASSED_CONSERVATIVE: whether, not how many */
 }
 static void *gl_window(void) { return g_win; }
 static void gl_drawable_size(int *w, int *h) {
@@ -934,6 +945,50 @@ static void gl_present(gfx_texture h, int w, int hgt, int vsync) {
     SDL_GL_SwapWindow(g_win);
 }
 
+static gfx_query gl_query_create(void) {
+    int i = new_slot(g_qry, sizeof g_qry[0], &g_nqry, MAX_QRY);
+    if (i < 0) return 0;
+    memset(&g_qry[i], 0, sizeof g_qry[i]);
+    g_qry[i].used = 1;
+    return (gfx_query)(i + 1);
+}
+static void gl_query_end(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q || !q->counting || !enter()) return;
+    glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
+    q->counting = 0, q->ended = 1;
+    if (g_counting == h) g_counting = 0;
+}
+static void gl_query_begin(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q || !enter()) return;
+    if (g_counting) gl_query_end(g_counting);  /* GL counts one at a time */
+    if (!q->name) glGenQueries(1, &q->name);
+    glBeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, q->name);
+    q->counting = 1, q->ended = 0, g_counting = h;
+}
+static int gl_query_result(gfx_query h, uint64_t *samples, int flush) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    *samples = 0;
+    if (!q || !q->ended || !enter()) return 1; /* never counted: nothing passed */
+    GLuint ready = 0, r = 0;
+    glGetQueryObjectuiv(q->name, GL_QUERY_RESULT_AVAILABLE, &ready);
+    if (!ready && !flush) return 0;
+    glGetQueryObjectuiv(q->name, GL_QUERY_RESULT, &r);     /* waits, when flushing */
+    *samples = r != 0;
+    return 1;
+}
+static void gl_query_destroy(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q) return;
+    if (q->counting) gl_query_end(h);
+    if (q->name) {
+        if (g_nretired_q < 256) g_retired_q[g_nretired_q++] = q->name;
+        else fprintf(stderr, "[gles] too many queries waiting to be deleted: one leaks\n");
+    }
+    memset(q, 0, sizeof *q);
+}
+
 const gfx_backend gfx_gles = {
     gl_open, gl_caps, gl_window, gl_drawable_size,
     gl_texture_create, gl_texture_upload, gl_texture_read, gl_texture_destroy,
@@ -942,5 +997,6 @@ const gfx_backend gfx_gles = {
     gl_set_targets, gl_set_stencil_ref, gl_set_viewport, gl_set_scissor, gl_set_blend_color, gl_set_pipeline, gl_set_constants,
     gl_set_texture,
     gl_draw, gl_clear, gl_blit, gl_present,
+    gl_query_create, gl_query_begin, gl_query_end, gl_query_result, gl_query_destroy,
     gl_leave, gl_last_error,
 };

@@ -57,6 +57,13 @@ things are for, not a wrapper over one API's calls.
   sends a program a block it does not already have.
 - **Textures and samplers** per slot, **draws**, **clears**, **blits** (a
   scaled copy), **read-backs**, **present**.
+- **Occlusion queries**: the samples that pass in the draws between begin
+  and end, one counting at a time; read when in, or flushed and waited for.
+  `caps.query_exact` says whether a count is samples (Vulkan with
+  `occlusionQueryPrecise`) or only zero or not (OpenGL ES 3.0's
+  `ANY_SAMPLES_PASSED_CONSERVATIVE`; the Direct3D 9 front end then says the
+  viewport's pixels passed). Vulkan counts a query that runs across a change
+  of targets in segments, one per render pass instance, summed when read.
 
 Handles are small integers owned by the backend, 0 meaning none. One device per
 process. Calls come from any guest thread, one at a time (the machine lock): a

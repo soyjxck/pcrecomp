@@ -58,6 +58,7 @@ static VkPipelineLayout g_pipe_layout;
 static VkCommandPool g_cmd_pool;
 static VkFormat g_depth24;                     /* D24S8, or what the device has instead */
 static int g_rgba4, g_aniso, g_independent_blend, g_max_targets = 1;
+static int g_queries, g_query_precise;         /* occlusion queries (host query reset), and exact counts */
 static int g_open;
 
 /* ---- the swapchain ---- */
@@ -273,8 +274,35 @@ static VkCommandBuffer cmd(void) {
     }
     return f->cmd;
 }
+/* ---- occlusion queries ----
+ * A Vulkan query lives within one render pass instance; a Direct3D one may
+ * run across a change of targets. So a query counts in segments: one slot
+ * of the pool for each pass it is counting in, summed when read. Slots are
+ * taken in turn from a ring (reset from the host as they are taken). */
+#define QSLOTS 4096
+#define QSEGS 8
+typedef struct { int used, counting, open, ended, nseg; uint32_t seg[QSEGS]; uint64_t submit; } qry_t;
+#define MAX_QRY 1024
+static qry_t g_qry[MAX_QRY];
+static int g_nqry;
+static VkQueryPool g_qpool;
+static uint32_t g_qnext;
+static gfx_query g_counting;
+static uint64_t g_submits;                     /* command buffers submitted so far */
+static void query_open(void) {                 /* in a pass: the counting query's next segment begins */
+    qry_t *q = g_counting ? &g_qry[g_counting - 1] : NULL;
+    if (!q || q->open || q->nseg >= QSEGS) return;
+    uint32_t s = g_qnext++ % QSLOTS;
+    vkResetQueryPool(g_dev, g_qpool, s, 1);
+    vkCmdBeginQuery(F->cmd, g_qpool, s, g_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    q->seg[q->nseg++] = s, q->open = 1;
+}
+static void query_close(void) {                /* the pass ends: so does the counting query's segment */
+    qry_t *q = g_counting ? &g_qry[g_counting - 1] : NULL;
+    if (q && q->open) vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
+}
 static void end_pass(void) {
-    if (g_cur.in_pass) vkCmdEndRendering(F->cmd), g_cur.in_pass = 0;
+    if (g_cur.in_pass) query_close(), vkCmdEndRendering(F->cmd), g_cur.in_pass = 0;
 }
 /* A layout change, with the broad stages a game of this age never notices. */
 static void to_layout(tex_t *t, VkImageLayout to) {
@@ -341,7 +369,7 @@ static void submit(int present_wait) {
         si.signalSemaphoreCount = 1, si.pSignalSemaphores = &f->rendered;
     }
     vkQueueSubmit(g_queue, 1, &si, f->fence);
-    f->recording = 0, f->submitted = 1;
+    f->recording = 0, f->submitted = 1, g_submits++;
 }
 static void submit_and_wait(void) {
     submit(0);
@@ -409,13 +437,19 @@ static int vk_open(const gfx_open_desc *d) {
     if (g_win && !SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surface)) { snprintf(g_error, sizeof g_error, "no surface: %s", SDL_GetError()); goto fail; }
     if (pick_device() != 0) goto fail;
 
-    VkPhysicalDeviceFeatures have;
-    vkGetPhysicalDeviceFeatures(g_phys, &have);
+    VkPhysicalDeviceVulkan12Features have12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceFeatures2 have2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have12 };
+    vkGetPhysicalDeviceFeatures2(g_phys, &have2);
+    VkPhysicalDeviceFeatures have = have2.features;
     g_aniso = have.samplerAnisotropy;
     g_independent_blend = have.independentBlend;
-    VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    g_queries = have12.hostQueryReset, g_query_precise = g_queries && have.occlusionQueryPrecise;
+    VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    f12.hostQueryReset = have12.hostQueryReset;
+    VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &f12 };
     f13.dynamicRendering = VK_TRUE;
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13 };
+    f2.features.occlusionQueryPrecise = have.occlusionQueryPrecise;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     f2.features.fillModeNonSolid = have.fillModeNonSolid;
     f2.features.independentBlend = have.independentBlend;     /* a write mask for each target */
@@ -461,6 +495,10 @@ static int vk_open(const gfx_open_desc *d) {
         }
     }
     glslang_initialize_process();
+    if (g_queries) {
+        VkQueryPoolCreateInfo qp = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, QSLOTS, 0 };
+        if (vkCreateQueryPool(g_dev, &qp, NULL, &g_qpool) != VK_SUCCESS) g_queries = 0;
+    }
     for (int k = 0; k < 3; k++) {
         static const uint8_t black[4] = { 0, 0, 0, 255 };
         gfx_texture_desc dd = { 1, 1, 1, GFX_FMT_RGBA8, GFX_USE_SAMPLED, k, 1 };
@@ -531,6 +569,7 @@ static void vk_caps(gfx_caps *c) {
     c->rgba4 = g_rgba4;
     c->max_targets = g_max_targets;
     c->write_mask_each = g_independent_blend;
+    c->queries = g_queries, c->query_exact = g_query_precise;
 }
 static void *vk_window(void) { return g_win; }
 static void vk_drawable_size(int *w, int *h) {
@@ -895,6 +934,7 @@ static void begin_pass(void) {
     ri.pDepthAttachment = z ? &za : NULL;
     ri.pStencilAttachment = z && (z->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &za : NULL;
     vkCmdBeginRendering(cmd(), &ri);
+    query_open();
     g_cur.in_pass = 1, g_cur.ncolor = g_want.ncolor, g_cur.depth = g_want.depth;
     memcpy(g_cur.color, g_want.color, sizeof g_cur.color);
     g_cur.pipe = VK_NULL_HANDLE;
@@ -1062,6 +1102,53 @@ static void vk_present(gfx_texture h, int w, int hh, int vsync) {
     g_fi = (g_fi + 1) % FRAMES;
 }
 
+static gfx_query vk_query_create(void) {
+    if (!g_queries) return 0;
+    int i = new_slot(g_qry, sizeof g_qry[0], &g_nqry, MAX_QRY);
+    if (i < 0) return 0;
+    memset(&g_qry[i], 0, sizeof g_qry[i]);
+    g_qry[i].used = 1;
+    return (gfx_query)(i + 1);
+}
+static void vk_query_end(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q || !q->counting) return;
+    if (q->open) vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
+    q->counting = 0, q->ended = 1, q->submit = g_submits + 1;      /* in the command buffer submitted next */
+    if (g_counting == h) g_counting = 0;
+}
+static void vk_query_begin(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q) return;
+    if (g_counting) vk_query_end(g_counting);  /* one counts at a time */
+    cmd();
+    q->counting = 1, q->ended = 0, q->open = 0, q->nseg = 0, g_counting = h;
+    if (g_cur.in_pass) query_open();           /* else when the next pass begins */
+}
+static int vk_query_result(gfx_query h, uint64_t *samples, int flush) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    *samples = 0;
+    if (!q || !q->ended) return 1;             /* never counted: nothing passed */
+    if (q->submit > g_submits) {               /* still being recorded */
+        if (!flush) return 0;
+        submit_and_wait();
+    }
+    for (int i = 0; i < q->nseg; i++) {
+        uint64_t n = 0;
+        VkResult r = vkGetQueryPoolResults(g_dev, g_qpool, q->seg[i], 1, sizeof n, &n, sizeof n,
+                                           VK_QUERY_RESULT_64_BIT | (flush ? VK_QUERY_RESULT_WAIT_BIT : 0));
+        if (r == VK_NOT_READY) return 0;
+        if (r == VK_SUCCESS) *samples += n;
+    }
+    return 1;
+}
+static void vk_query_destroy(gfx_query h) {
+    qry_t *q = SLOT(g_qry, g_nqry, h);
+    if (!q) return;
+    if (q->counting) vk_query_end(h);
+    memset(q, 0, sizeof *q);                   /* its slots come round again in the ring */
+}
+
 const gfx_backend gfx_vulkan = {
     vk_open, vk_caps, vk_window, vk_drawable_size,
     vk_texture_create, vk_texture_upload, vk_texture_read, vk_texture_destroy,
@@ -1070,6 +1157,7 @@ const gfx_backend gfx_vulkan = {
     vk_set_targets, vk_set_stencil_ref, vk_set_viewport, vk_set_scissor, vk_set_blend_color, vk_set_pipeline, vk_set_constants,
     vk_set_texture,
     vk_draw, vk_clear, vk_blit, vk_present,
+    vk_query_create, vk_query_begin, vk_query_end, vk_query_result, vk_query_destroy,
     vk_leave, vk_last_error,
 };
 #endif /* GFX_WITH_VULKAN */

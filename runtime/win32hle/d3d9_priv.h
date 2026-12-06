@@ -237,6 +237,14 @@ void d3d9_draw_forget_texture(d3d9_texture *t);
 void d3d9_draw_forget_buffer(d3d9_buffer *b);
 int  d3d9_draw_max_texture(void);
 const gfx_caps *d3d9_draw_caps(void);                 /* NULL before the device is made */
+/* Occlusion queries (the backend's): 0 if the backend has none. The result,
+ * pixels that passed, is 1 when in (flush: wait for it). A backend that only
+ * knows whether any passed says the viewport's pixels when some did. */
+uint32_t d3d9_draw_query_new(void);
+void     d3d9_draw_query_begin(uint32_t q);
+void     d3d9_draw_query_end(uint32_t q);
+int      d3d9_draw_query_result(uint32_t q, uint32_t *pixels, int flush);
+void     d3d9_draw_query_free(uint32_t q);
 const gfx_backend *d3d9_draw_backend(void);           /* NULL before the device is made */
 
 /* ---- the window (d3d9_window.c) ---- */

@@ -37,6 +37,7 @@ typedef uint32_t gfx_texture;
 typedef uint32_t gfx_buffer;
 typedef uint32_t gfx_shader;
 typedef uint32_t gfx_pipeline;
+typedef uint32_t gfx_query;
 
 /* ---- formats ---- */
 typedef enum {
@@ -166,6 +167,8 @@ typedef struct {
     int rgba4;                              /* GFX_FMT_RGBA4 is kept as such (else as RGBA8) */
     int max_targets;                        /* colour targets a draw may write, up to GFX_MAX_TARGETS */
     int write_mask_each;                    /* each target keeps its own write mask (else the first one's is all's) */
+    int queries;                            /* occlusion queries work (else query_create gives 0) */
+    int query_exact;                        /* they count samples (else any nonzero count only means some passed) */
 } gfx_caps;
 
 typedef struct gfx_backend {
@@ -207,6 +210,16 @@ typedef struct gfx_backend {
     void (*blit)(gfx_texture from, const int *fr, gfx_texture to, const int *tr, int linear);
     /* Show a target in the window, as large as fits, its shape kept. */
     void (*present)(gfx_texture t, int w, int h, int vsync);
+
+    /* Occlusion queries: the samples that pass the depth and stencil tests in
+     * the draws between begin and end. One is counting at a time (begin ends
+     * another's count). The result: 1 with the count once it is in, 0 while it
+     * is not (flush: send the work now and wait for it). */
+    gfx_query (*query_create)(void);
+    void (*query_begin)(gfx_query q);
+    void (*query_end)(gfx_query q);
+    int  (*query_result)(gfx_query q, uint64_t *samples, int flush);
+    void (*query_destroy)(gfx_query q);
 
     /* Threads: this one stops drawing for now (waiting: it is about to block). */
     void (*leave)(int waiting);
