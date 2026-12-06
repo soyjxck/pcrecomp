@@ -10,7 +10,8 @@
 #               matrices, projection, TEMP, LERP, DOT3, ...), in GLSL ES 3.00 and GLSL 4.50
 #               (to SPIR-V): every program must validate and its two stages link. Then the
 #               stream test: several vertex streams and instancing, what the backend is given
-#               checked against what Direct3D 9 means.
+#               checked against what Direct3D 9 means; and the format test: DXT1 kept or decoded,
+#               a half-float texture's swizzle and packed rows, a half-float target.
 #
 # The fixtures are made on Windows with the Windows SDK's fxc, e.g.
 #   fxc /nologo /T ps_3_0 /E main /Fo ps3_flow.ps_3_0.cso ps3_flow.hlsl   (and /Od for the .od ones)
@@ -22,8 +23,8 @@ rm -rf "$OUT"; mkdir -p "$OUT/sm" "$OUT/gen"
 CF="-std=gnu11 -O1 -Wall -Wno-unused-function -DHLE_WITH_D3D9 -DRECOMP_LOCAL_REGS -I$RT/win32hle -I$RT/gfx -I$RT/recomp32"
 fail=0
 gcc $CF -o "$OUT/smtest" "$HERE/smtest.c" "$RT/win32hle/d3d9_sm.c" -lm || exit 1
-gcc $CF -o "$OUT/gentest" "$HERE/gentest.c" "$RT/win32hle/d3d9_draw.c" "$RT/win32hle/d3d9_sm.c" -lm 2>/dev/null ||
-    gcc $CF -o "$OUT/gentest" "$HERE/gentest.c" "$RT/win32hle/d3d9_draw.c" "$RT/win32hle/d3d9_sm.c" -lm || exit 1
+GEN_SRC="$HERE/gentest.c $RT/win32hle/d3d9_draw.c $RT/win32hle/d3d9_sm.c $RT/win32hle/d3d9_pixels.c"
+gcc $CF -o "$OUT/gentest" $GEN_SRC -lm 2>/dev/null || gcc $CF -o "$OUT/gentest" $GEN_SRC -lm || exit 1
 "$OUT/smtest" "$OUT/sm" "$HERE"/*.cso > "$OUT/smtest.log" || { cat "$OUT/smtest.log"; fail=1; }
 for f in "$OUT"/sm/*.vert "$OUT"/sm/*.frag; do
     glslangValidator "$f" > "$OUT/v.log" 2>&1 || { echo "INVALID $(basename "$f")"; grep ERROR "$OUT/v.log" | head -5; fail=1; }

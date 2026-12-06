@@ -30,7 +30,13 @@ enum {                          /* D3DFORMAT */
     D3DFMT_X1R5G5B5 = 24, D3DFMT_A1R5G5B5 = 25, D3DFMT_A4R4G4B4 = 26, D3DFMT_A8 = 28, D3DFMT_X4R4G4B4 = 30,
     D3DFMT_A8B8G8R8 = 32, D3DFMT_X8B8G8R8 = 33, D3DFMT_L8 = 50, D3DFMT_A8L8 = 51, D3DFMT_D16_LOCKABLE = 70,
     D3DFMT_D32 = 71, D3DFMT_D24S8 = 75, D3DFMT_D24X8 = 77, D3DFMT_D16 = 80, D3DFMT_VERTEXDATA = 100,
-    D3DFMT_INDEX16 = 101, D3DFMT_INDEX32 = 102
+    D3DFMT_INDEX16 = 101, D3DFMT_INDEX32 = 102,
+    D3DFMT_A2B10G10R10 = 31, D3DFMT_G16R16 = 34, D3DFMT_A2R10G10B10 = 35, D3DFMT_A16B16G16R16 = 36, D3DFMT_L16 = 81,
+    D3DFMT_D32F_LOCKABLE = 82, D3DFMT_R16F = 111, D3DFMT_G16R16F = 112, D3DFMT_A16B16G16R16F = 113, D3DFMT_R32F = 114,
+    D3DFMT_G32R32F = 115, D3DFMT_A32B32G32R32F = 116,
+    /* four-character codes: block compressed, 4x4 pixels a block */
+    D3DFMT_DXT1 = 0x31545844, D3DFMT_DXT2 = 0x32545844, D3DFMT_DXT3 = 0x33545844, D3DFMT_DXT4 = 0x34545844,
+    D3DFMT_DXT5 = 0x35545844, D3DFMT_ATI1 = 0x31495441, D3DFMT_ATI2 = 0x32495441
 };
 enum { D3DPOOL_DEFAULT = 0, D3DPOOL_MANAGED = 1, D3DPOOL_SYSTEMMEM = 2, D3DPOOL_SCRATCH = 3 };
 enum { D3DUSAGE_RENDERTARGET = 1, D3DUSAGE_DEPTHSTENCIL = 2, D3DUSAGE_WRITEONLY = 8, D3DUSAGE_DYNAMIC = 0x200,
@@ -105,7 +111,8 @@ typedef struct d3d9_surface {
     int level, face;            /* face: a cube's (D3DCUBEMAP_FACES), else 0 */
     int depth;                  /* a volume's slices, each h rows of pitch bytes; 1 for a surface */
     uint32_t bits;              /* the pixels in guest memory, top row first; 0 until someone wants them */
-    int pitch;
+    int pitch;                  /* bytes from a row to the next (a row of blocks, for a compressed format) */
+    int rows;                   /* rows of pixels, or of blocks */
     int dirty;                  /* the guest's pixels are newer than GL's */
     int dirty_rect[4];          /* where: left, top, right, bottom of what was written since (d3d9_surface_touched) */
     int locked, lock_write;
@@ -198,6 +205,10 @@ extern d3d9_state d3d9;
 
 /* ---- pixels (d3d9.c) ---- */
 int  d3d9_fmt_bytes(int fmt);                                            /* a pixel's bytes; 0 if the format is not kept */
+int  d3d9_fmt_block(int fmt);                                            /* a compressed format's 4x4 block's bytes, else 0 */
+int  d3d9_fmt_known(int fmt);                                            /* kept: pixels or blocks */
+/* A rectangle of a surface (or one slice of a volume at bits) as BGRA bytes, whatever its format: decoded. */
+void d3d9_surface_decode(const d3d9_surface *s, uint32_t bits, int x, int y, int w, int h, uint8_t *bgra);
 int  d3d9_fmt_alpha(int fmt);
 void d3d9_to_bgra(int fmt, const void *src, uint8_t *bgra, int n);       /* n pixels to B, G, R, A bytes */
 void d3d9_from_bgra(int fmt, const uint8_t *bgra, void *dst, int n);
@@ -240,6 +251,7 @@ void d3d9_draw_forget_texture(d3d9_texture *t);
 void d3d9_draw_forget_buffer(d3d9_buffer *b);
 int  d3d9_draw_max_texture(void);
 const gfx_caps *d3d9_draw_caps(void);                 /* NULL before the device is made */
+int  d3d9_draw_format_ok(int fmt, int target);        /* a texture (or a target) of this format can be drawn with (into) */
 /* Occlusion queries (the backend's): 0 if the backend has none. The result,
  * pixels that passed, is 1 when in (flush: wait for it). A backend that only
  * knows whether any passed says the viewport's pixels when some did. */

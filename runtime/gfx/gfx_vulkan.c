@@ -59,6 +59,7 @@ static VkCommandPool g_cmd_pool;
 static VkFormat g_depth24;                     /* D24S8, or what the device has instead */
 static int g_rgba4, g_aniso, g_independent_blend, g_max_targets = 1;
 static int g_queries, g_query_precise;         /* occlusion queries (host query reset), and exact counts */
+static uint32_t g_sampled, g_targets;          /* the formats the device samples and draws into, a bit each */
 static int g_open;
 
 /* ---- the swapchain ---- */
@@ -416,6 +417,7 @@ static int format_has(VkFormat f, VkFormatFeatureFlags want) {
     return (p.optimalTilingFeatures & want) == want;
 }
 static int make_swapchain(int vsync);
+static VkFormat vk_format(gfx_format f);
 static gfx_texture vk_texture_create(const gfx_texture_desc *d);
 static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int hh, const void *px, int row_bytes);
 static int vk_open(const gfx_open_desc *d) {
@@ -450,6 +452,7 @@ static int vk_open(const gfx_open_desc *d) {
     f13.dynamicRendering = VK_TRUE;
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13 };
     f2.features.occlusionQueryPrecise = have.occlusionQueryPrecise;
+    f2.features.textureCompressionBC = have.textureCompressionBC;      /* DXT and its kin, kept as they come */
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     f2.features.fillModeNonSolid = have.fillModeNonSolid;
     f2.features.independentBlend = have.independentBlend;     /* a write mask for each target */
@@ -465,6 +468,19 @@ static int vk_open(const gfx_open_desc *d) {
     g_depth24 = format_has(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) ? VK_FORMAT_D24_UNORM_S8_UINT
                                                                                                        : VK_FORMAT_D32_SFLOAT_S8_UINT;
     g_rgba4 = format_has(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    /* what each format does here (the compressed ones need the feature on as well) */
+    for (int f = GFX_FMT_RGBA8; f < GFX_FMT_COUNT; f++) {
+        VkFormat vf = vk_format((gfx_format)f);
+        if (vf == VK_FORMAT_UNDEFINED || (f >= GFX_FMT_BC1 && f <= GFX_FMT_BC5 && !have.textureCompressionBC)) continue;
+        if (gfx_format_is_depth((gfx_format)f)) {
+            if (format_has(vf, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) g_targets |= 1u << f;
+            continue;
+        }
+        if (format_has(vf, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+            g_sampled |= 1u << f;
+        if (format_has(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            g_targets |= 1u << f;
+    }
     g_max_targets = (int)(g_props.limits.maxColorAttachments < GFX_MAX_TARGETS ? g_props.limits.maxColorAttachments : GFX_MAX_TARGETS);
 
     /* the one resource layout */
@@ -570,6 +586,7 @@ static void vk_caps(gfx_caps *c) {
     c->max_targets = g_max_targets;
     c->write_mask_each = g_independent_blend;
     c->queries = g_queries, c->query_exact = g_query_precise;
+    c->sampled = g_sampled, c->target = g_targets;
 }
 static void *vk_window(void) { return g_win; }
 static void vk_drawable_size(int *w, int *h) {
@@ -586,6 +603,25 @@ static VkFormat vk_format(gfx_format f) {
     case GFX_FMT_RGBA4: return g_rgba4 ? VK_FORMAT_R4G4B4A4_UNORM_PACK16 : VK_FORMAT_R8G8B8A8_UNORM;
     case GFX_FMT_D16: return VK_FORMAT_D16_UNORM;
     case GFX_FMT_D24S8: return g_depth24;
+    case GFX_FMT_BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case GFX_FMT_BC2: return VK_FORMAT_BC2_UNORM_BLOCK;
+    case GFX_FMT_BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
+    case GFX_FMT_BC4: return VK_FORMAT_BC4_UNORM_BLOCK;
+    case GFX_FMT_BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case GFX_FMT_RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case GFX_FMT_RG16F: return VK_FORMAT_R16G16_SFLOAT;
+    case GFX_FMT_R16F: return VK_FORMAT_R16_SFLOAT;
+    case GFX_FMT_RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case GFX_FMT_RG32F: return VK_FORMAT_R32G32_SFLOAT;
+    case GFX_FMT_R32F: return VK_FORMAT_R32_SFLOAT;
+    case GFX_FMT_RGB10A2: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;     /* R in the low bits */
+    case GFX_FMT_RGBA16: return VK_FORMAT_R16G16B16A16_UNORM;
+    case GFX_FMT_RG16: return VK_FORMAT_R16G16_UNORM;
+    case GFX_FMT_R16: return VK_FORMAT_R16_UNORM;
+    case GFX_FMT_R8: return VK_FORMAT_R8_UNORM;
+    case GFX_FMT_RG8: return VK_FORMAT_R8G8_UNORM;
+    case GFX_FMT_D32F: return VK_FORMAT_D32_SFLOAT;
+    case GFX_FMT_D32FS8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
     default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -599,7 +635,7 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
     t->type = !depth && (d->type == GFX_TEX_CUBE || d->type == GFX_TEX_3D) ? d->type : GFX_TEX_2D;
     t->layers = t->type == GFX_TEX_CUBE ? 6 : 1, t->depth = t->type == GFX_TEX_3D && d->depth > 0 ? d->depth : 1;
     t->fmt = vk_format(d->fmt);
-    t->aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (d->fmt == GFX_FMT_D16 ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
+    t->aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (gfx_format_has_stencil(d->fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0) : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ii.flags = t->type == GFX_TEX_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
     ii.imageType = t->type == GFX_TEX_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, ii.format = t->fmt;
@@ -622,6 +658,13 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
     vi.image = t->img, vi.format = t->fmt;
     vi.viewType = t->type == GFX_TEX_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE : t->type == GFX_TEX_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     vi.subresourceRange = (VkImageSubresourceRange){ t->aspect, 0, (uint32_t)t->levels, 0, (uint32_t)t->layers };
+    if (!depth && !(d->use & GFX_USE_TARGET)) {          /* the swizzle a sampled texture reads through */
+        static const VkComponentSwizzle sw[7] = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                                  VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO,
+                                                  VK_COMPONENT_SWIZZLE_ONE };
+        vi.components.r = sw[d->swizzle[0] < 7 ? d->swizzle[0] : 0], vi.components.g = sw[d->swizzle[1] < 7 ? d->swizzle[1] : 0];
+        vi.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], vi.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
+    }
     vkCreateImageView(g_dev, &vi, NULL, &t->view);
     t->used = 1, t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if ((d->use & (GFX_USE_TARGET | GFX_USE_DEPTH)) && t->type == GFX_TEX_2D) {   /* a target starts opaque black, a depth buffer cleared */
@@ -640,8 +683,9 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
 static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int hh, const void *px, int row_bytes) {
     tex_t *t = T(h);
     if (!t || !px || level < 0 || level >= t->levels || layer < 0 || layer >= (t->type == GFX_TEX_3D ? t->depth : t->layers)) return;
-    int four = t->fmt == VK_FORMAT_R4G4B4A4_UNORM_PACK16;
-    int bpp = t->gfmt == GFX_FMT_RGBA4 ? 2 : 4;
+    int four = t->fmt == VK_FORMAT_R4G4B4A4_UNORM_PACK16, block;
+    int bpp = gfx_format_bytes(t->gfmt, &block);
+    if (!bpp) return;
     VkDeviceSize n = (VkDeviceSize)row_bytes * (VkDeviceSize)hh;
     VkDeviceSize at;
     if (t->gfmt == GFX_FMT_RGBA4 && !four) {           /* kept at eight bits: widened on the way */
@@ -655,17 +699,20 @@ static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y,
                 p[0] = (uint8_t)((v >> 12) * 17), p[1] = (uint8_t)((v >> 8 & 15) * 17), p[2] = (uint8_t)((v >> 4 & 15) * 17), p[3] = (uint8_t)((v & 15) * 17);
             }
         bpp = 4, row_bytes = w * 4;
-    } else at = ring_put(R_UPLOAD, px, n, 4);
+    } else {
+        if (block > 1) n = (VkDeviceSize)row_bytes * (VkDeviceSize)((hh + block - 1) / block);    /* rows of blocks */
+        at = ring_put(R_UPLOAD, px, n, 16);
+    }
     to_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     /* a cube's face is its layer, a volume's slice its depth */
     int face = t->type == GFX_TEX_CUBE ? layer : 0, z = t->type == GFX_TEX_3D ? layer : 0;
-    VkBufferImageCopy c = { at, (uint32_t)(row_bytes / bpp), 0, { t->aspect, (uint32_t)level, (uint32_t)face, 1 }, { x, y, z },
+    VkBufferImageCopy c = { at, (uint32_t)(row_bytes / bpp * block), 0, { t->aspect, (uint32_t)level, (uint32_t)face, 1 }, { x, y, z },
                             { (uint32_t)w, (uint32_t)hh, 1 } };
     vkCmdCopyBufferToImage(cmd(), RING(R_UPLOAD)->buf, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 }
 static int vk_texture_read(gfx_texture h, int x, int y, int w, int hh, uint8_t *rgba) {
     tex_t *t = T(h);
-    if (!t || (t->use & GFX_USE_DEPTH) || t->type != GFX_TEX_2D) return -1;
+    if (!t || (t->use & GFX_USE_DEPTH) || t->type != GFX_TEX_2D || t->gfmt != GFX_FMT_RGBA8) return -1;
     VkDeviceSize n = (VkDeviceSize)w * (VkDeviceSize)hh * 4;
     VkBuffer b;
     VkDeviceMemory m;
@@ -837,7 +884,7 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     ds.depthCompareOp = (VkCompareOp)(d->depth_func <= GFX_CMP_ALWAYS ? d->depth_func : GFX_CMP_ALWAYS);   /* the same order as Vulkan's */
     /* The stencil test: its operations and comparisons are in Vulkan's order;
      * front is the guest's clockwise, as frontFace says. The reference is dynamic. */
-    ds.stencilTestEnable = d->stencil && d->depth_fmt == GFX_FMT_D24S8;
+    ds.stencilTestEnable = d->stencil && gfx_format_has_stencil((gfx_format)d->depth_fmt);
     const gfx_stencil_face *sf[2] = { &d->front, &d->back };
     VkStencilOpState *so[2] = { &ds.front, &ds.back };
     for (int s = 0; s < 2; s++) {
@@ -867,7 +914,7 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
     VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 5, dyn };
     VkFormat df = d->depth_fmt ? vk_format((gfx_format)d->depth_fmt) : VK_FORMAT_UNDEFINED;
     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, (uint32_t)nt, cf, df,
-                                         df == VK_FORMAT_D16_UNORM || df == VK_FORMAT_UNDEFINED ? VK_FORMAT_UNDEFINED : df };
+                                         gfx_format_has_stencil((gfx_format)d->depth_fmt) ? df : VK_FORMAT_UNDEFINED };
     VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri, 0, 2, st, &vi, &ia, NULL, &vp, &rs, &ms, &ds, &cbs, &dy,
                                         g_pipe_layout, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1 };
     int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);

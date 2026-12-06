@@ -21,24 +21,30 @@ void hle_yield(void) {}
 void d3d9_window_open(void) {}
 void d3d9_window_due(void) {}
 void d3d9_window_pump(void) {}
-int d3d9_fmt_bytes(int fmt) { return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8 ? 4 : 2; }
-int d3d9_fmt_alpha(int fmt) { return fmt != D3DFMT_X8R8G8B8; }
-void d3d9_to_bgra(int fmt, const void *src, uint8_t *bgra, int n) { (void)fmt, (void)src, (void)bgra, (void)n; }
 void d3d9_surface_touched(d3d9_surface *s, int x, int y, int w, int h) { (void)s, (void)x, (void)y, (void)w, (void)h; }
 
 /* ---- the backend that keeps the text ---- */
 static int g_lang, g_nshader;
+static uint32_t g_sampled = ~0u, g_targets = ~0u;      /* the formats the stub says it samples and draws into */
+static gfx_texture_desc g_tex_desc[256];
+static int g_ntex;
+static struct { gfx_texture t; int level, layer, w, h, row_bytes; uint8_t first[32]; } g_last_up;
 static const char *g_dir;
 static int f_open(const gfx_open_desc *d) { (void)d; return 0; }
 static void f_caps(gfx_caps *c) {
     memset(c, 0, sizeof *c);
     c->name = "text", c->lang = g_lang ? GFX_LANG_GLSL_VK450 : GFX_LANG_GLSL_ES300;
     c->flip_y = 1, c->z_minus1 = !g_lang, c->max_texture = 4096, c->rgba4 = 1, c->max_targets = 4, c->write_mask_each = g_lang;
+    c->sampled = g_sampled, c->target = g_targets;
 }
 static void *f_window(void) { return NULL; }
 static void f_size(int *w, int *h) { *w = *h = 0; }
-static gfx_texture f_tex(const gfx_texture_desc *d) { (void)d; return 1; }
-static void f_upload(gfx_texture t, int l, int z, int x, int y, int w, int h, const void *p, int r) { (void)t, (void)l, (void)z, (void)x, (void)y, (void)w, (void)h, (void)p, (void)r; }
+static gfx_texture f_tex(const gfx_texture_desc *d) { g_tex_desc[++g_ntex & 255] = *d; return (gfx_texture)g_ntex; }
+static void f_upload(gfx_texture t, int l, int z, int x, int y, int w, int h, const void *p, int r) {
+    (void)x, (void)y;
+    g_last_up.t = t, g_last_up.level = l, g_last_up.layer = z, g_last_up.w = w, g_last_up.h = h, g_last_up.row_bytes = r;
+    if (p) memcpy(g_last_up.first, p, sizeof g_last_up.first);
+}
 static int f_read(gfx_texture t, int x, int y, int w, int h, uint8_t *o) { (void)t, (void)x, (void)y, (void)w, (void)h, (void)o; return -1; }
 static void f_destroy(gfx_texture t) { (void)t; }
 static gfx_buffer f_buf(gfx_buffer_kind k, size_t s, const void *d) { (void)k, (void)s, (void)d; return 7; }
@@ -188,6 +194,94 @@ static int streams_test(void) {
     return bad;
 }
 
+/* Formats: DXT1 kept as it is where the backend samples BC1 and decoded
+ * where it does not; R16F with the swizzle that gives Direct3D 9's 1 for
+ * the channels it lacks and its rows packed; a half-float target. */
+static int formats_test(void) {
+    static uint8_t arena[1 << 16];
+    g_mem_base = (ptrdiff_t)arena;
+    bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        g_sampled = pass ? ~(1u << GFX_FMT_BC1) : ~0u;
+        memset(&d3d9, 0, sizeof d3d9);
+        static d3d9_surface rt;
+        rt.w = 64, rt.h = 64, rt.fmt = D3DFMT_X8R8G8B8, rt.kind = D3D9_SURF_BACK;
+        d3d9.rt = d3d9.back = &rt;
+        d3d9.vp.w = 64, d3d9.vp.h = 64, d3d9.vp.maxz = 1.0f;
+        d3d9.rs[D3DRS_COLORWRITEENABLE] = 15;
+        d3d9.tss[0][D3DTSS_COLOROP] = D3DTOP_SELECTARG1, d3d9.tss[0][D3DTSS_COLORARG1] = D3DTA_TEXTURE;
+        d3d9.tss[0][D3DTSS_ALPHAOP] = D3DTOP_SELECTARG1, d3d9.tss[0][D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+        d3d9.tss[1][D3DTSS_COLOROP] = D3DTOP_DISABLE;
+        for (int i = 0; i < 16; i++) d3d9.proj[i] = d3d9.view[i] = d3d9.world[i] = i % 5 == 0 ? 1.0f : 0.0f;
+        for (int s = 0; s < 16; s++) d3d9.stream[s].freq = 1;
+        if (d3d9_draw_open(64, 64, 1) != 0) return 1;
+        /* an 8x8 DXT1 texture: four blocks, red ones (colour 0, index 0) and blue ones (index 1) */
+        static d3d9_surface lv;
+        static d3d9_texture tx;
+        memset(&tx, 0, sizeof tx), memset(&lv, 0, sizeof lv);
+        tx.type = D3D9_TEX_2D, tx.w = tx.h = 8, tx.depth = 1, tx.levels = 1, tx.faces = 1, tx.fmt = D3DFMT_DXT1, tx.level[0] = &lv;
+        lv.kind = D3D9_SURF_LEVEL, lv.w = lv.h = 8, lv.depth = 1, lv.fmt = D3DFMT_DXT1, lv.tex = &tx, lv.pitch = 16, lv.rows = 2, lv.bits = 0x1000;
+        uint8_t *blocks = arena + 0x1000;
+        for (int b = 0; b < 4; b++) {
+            uint8_t *k = blocks + 8 * b;
+            k[0] = 0x00, k[1] = 0xF8, k[2] = 0x1F, k[3] = 0x00;     /* colour 0 red (F800), colour 1 blue (001F) */
+            memset(k + 4, b & 1 ? 0x55 : 0x00, 4);                  /* every index 0, or every index 1 */
+        }
+        d3d9.tex[0] = &tx;
+        d3d9.fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | (1 << D3DFVF_TEXCOUNT_SHIFT);
+        static uint8_t verts[64 * 64];
+        d3d9_draw dr = { D3DPT_TRIANGLELIST, 1, 0, verts, 28, NULL, 2, 0, 0, 0, 3 };
+        int before = g_ntex;
+        d3d9_draw_prims(&dr);
+        if (g_ntex == before) { printf("format test: no texture was made\n"); bad = 1; continue; }
+        gfx_texture_desc *td = &g_tex_desc[g_ntex & 255];
+        if (!pass) {
+            expect("DXT1 kept as BC1", td->fmt, GFX_FMT_BC1);
+            expect("a row of two blocks", g_last_up.row_bytes, 16);
+            expect("its bytes as they are", memcmp(g_last_up.first, blocks, 32), 0);
+        } else {
+            expect("DXT1 decoded where BC1 is not sampled", td->fmt, GFX_FMT_RGBA8);
+            expect("a row of eight pixels", g_last_up.row_bytes, 32);
+            expect("the first pixel red", g_last_up.first[0] == 255 && g_last_up.first[1] == 0 && g_last_up.first[2] == 0 && g_last_up.first[3] == 255, 1);
+            expect("the fifth pixel blue (the second block)", g_last_up.first[16] == 0 && g_last_up.first[18] == 255, 1);
+        }
+    }
+    /* R16F, three pixels wide: Direct3D's rows are 8 bytes (to a 4-byte boundary), the backend's 6 */
+    {
+        static d3d9_surface lv;
+        static d3d9_texture tx;
+        memset(&tx, 0, sizeof tx), memset(&lv, 0, sizeof lv);
+        tx.type = D3D9_TEX_2D, tx.w = 3, tx.h = 2, tx.depth = 1, tx.levels = 1, tx.faces = 1, tx.fmt = D3DFMT_R16F, tx.level[0] = &lv;
+        lv.kind = D3D9_SURF_LEVEL, lv.w = 3, lv.h = 2, lv.depth = 1, lv.fmt = D3DFMT_R16F, lv.tex = &tx, lv.pitch = 8, lv.rows = 2, lv.bits = 0x2000;
+        uint16_t *px = (uint16_t *)(void *)(arena + 0x2000);
+        px[0] = 0x3C00, px[1] = 0x4000, px[2] = 0x4200, px[3] = 0xDEAD, px[4] = 0x3800;      /* 1, 2, 3, (padding), 0.5 */
+        d3d9.tex[0] = &tx;
+        d3d9_draw dr = { D3DPT_TRIANGLELIST, 1, 0, (const uint8_t *)arena, 28, NULL, 2, 0, 0, 0, 3 };
+        d3d9_draw_prims(&dr);
+        gfx_texture_desc *td = &g_tex_desc[g_ntex & 255];
+        expect("R16F kept as R16F", td->fmt, GFX_FMT_R16F);
+        expect("its green reads 1", td->swizzle[1], GFX_SWZ_ONE);
+        expect("its rows packed", g_last_up.row_bytes, 6);
+        uint16_t second_row_first;
+        memcpy(&second_row_first, g_last_up.first + 6, 2);
+        expect("the second row right after the first", second_row_first, 0x3800);
+    }
+    /* a half-float target: the pipeline draws into its format */
+    {
+        static d3d9_surface hdr;
+        memset(&hdr, 0, sizeof hdr);
+        hdr.w = 64, hdr.h = 64, hdr.fmt = D3DFMT_A16B16G16R16F, hdr.kind = D3D9_SURF_TARGET;
+        d3d9.rt = &hdr;
+        d3d9.tex[0] = NULL;
+        d3d9_draw dr = { D3DPT_TRIANGLELIST, 1, 0, (const uint8_t *)arena, 28, NULL, 2, 0, 0, 0, 3 };
+        d3d9_draw_prims(&dr);
+        expect("the target's format in the pipeline", g_last_pd.color_fmt[0], GFX_FMT_RGBA16F);
+        d3d9.rt = d3d9.back;
+    }
+    printf("format test: %s\n", bad ? "FAILED" : "ok");
+    return bad;
+}
+
 int main(int argc, char **argv) {
     g_dir = argc > 1 ? argv[1] : ".";
     const char *cso = argc > 2 ? argv[2] : ".";
@@ -313,5 +407,5 @@ int main(int argc, char **argv) {
         d3d9.vs = NULL, d3d9.ps = NULL, d3d9.rs[D3DRS_CLIPPLANEENABLE] = 0;
     }
     printf("%d shaders written to %s\n", g_nshader, g_dir);
-    return streams_test();
+    return streams_test() | formats_test();
 }

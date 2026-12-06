@@ -99,10 +99,83 @@ static gfx_texture *hw_of(d3d9_surface *s) {
 static int drawn_into(d3d9_surface *s) { return *hw_of(s) != 0; }
 /* The backend's texture behind a surface that is drawn into, made on first
  * use (opaque black). */
+/* A Direct3D 9 format as the backend keeps it: the format, the swizzle a
+ * sampled texture reads through (a channel Direct3D 9 lacks reads 1), and
+ * how the pixels get there. The formats of the first path (eight bits a
+ * channel or less) keep it: row by row into RGBA8 or RGBA4. */
+enum { UP_OLD, UP_DIRECT, UP_DECODE };
+/* The formats the backend samples and draws into. Before there is one (a
+ * game asks IDirect3D9 about formats before it makes a device), what every
+ * Vulkan device and desktop-class OpenGL ES driver has: the answer then
+ * stands for the device that will be made. */
+static uint32_t caps_sampled(void) { return g_gfx ? g_caps.sampled : ~0u; }
+static uint32_t caps_target(void) { return g_gfx ? g_caps.target : ~0u; }
+typedef struct { gfx_format f; uint8_t swz[4]; int up; } tex_format;
+static tex_format tex_format_of(int fmt) {
+    tex_format r = { GFX_FMT_RGBA8, { 0 }, UP_OLD };
+    gfx_format want = GFX_FMT_NONE;
+    static const uint8_t r111[4] = { GFX_SWZ_R, GFX_SWZ_ONE, GFX_SWZ_ONE, GFX_SWZ_ONE };
+    static const uint8_t rg11[4] = { GFX_SWZ_R, GFX_SWZ_G, GFX_SWZ_ONE, GFX_SWZ_ONE };
+    static const uint8_t rrr1[4] = { GFX_SWZ_R, GFX_SWZ_R, GFX_SWZ_R, GFX_SWZ_ONE };
+    static const uint8_t bgra[4] = { GFX_SWZ_B, GFX_SWZ_G, GFX_SWZ_R, GFX_SWZ_A };
+    const uint8_t *swz = NULL;
+    switch (fmt) {
+    case D3DFMT_DXT1: want = GFX_FMT_BC1; break;
+    case D3DFMT_DXT2: case D3DFMT_DXT3: want = GFX_FMT_BC2; break;
+    case D3DFMT_DXT4: case D3DFMT_DXT5: want = GFX_FMT_BC3; break;
+    case D3DFMT_ATI1: want = GFX_FMT_BC4, swz = rrr1; break;
+    case D3DFMT_ATI2: want = GFX_FMT_BC5, swz = rg11; break;
+    case D3DFMT_A16B16G16R16F: want = GFX_FMT_RGBA16F; break;
+    case D3DFMT_A32B32G32R32F: want = GFX_FMT_RGBA32F; break;
+    case D3DFMT_R16F: want = GFX_FMT_R16F, swz = r111; break;
+    case D3DFMT_G16R16F: want = GFX_FMT_RG16F, swz = rg11; break;
+    case D3DFMT_R32F: want = GFX_FMT_R32F, swz = r111; break;
+    case D3DFMT_G32R32F: want = GFX_FMT_RG32F, swz = rg11; break;
+    case D3DFMT_A2B10G10R10: want = GFX_FMT_RGB10A2; break;
+    case D3DFMT_A2R10G10B10: want = GFX_FMT_RGB10A2, swz = bgra; break;          /* blue in the low bits */
+    case D3DFMT_A16B16G16R16: want = GFX_FMT_RGBA16; break;
+    case D3DFMT_G16R16: want = GFX_FMT_RG16, swz = rg11; break;
+    case D3DFMT_L16: want = GFX_FMT_R16, swz = rrr1; break;
+    default: return r;
+    }
+    if (caps_sampled() >> want & 1) {
+        r.f = want, r.up = UP_DIRECT;
+        if (swz) memcpy(r.swz, swz, 4);
+    } else r.f = GFX_FMT_RGBA8, r.up = UP_DECODE;                            /* decoded into eight bits a channel */
+    return r;
+}
+/* The format a target of a Direct3D 9 format is drawn into: its own when the
+ * backend draws into it, else none (0). */
+static gfx_format target_format(int fmt) {
+    gfx_format f;
+    switch (fmt) {
+    case D3DFMT_X8R8G8B8: case D3DFMT_A8R8G8B8: case D3DFMT_X8B8G8R8: case D3DFMT_A8B8G8R8: case D3DFMT_R5G6B5:
+    case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
+        return GFX_FMT_RGBA8;
+    case D3DFMT_A16B16G16R16F: f = GFX_FMT_RGBA16F; break;
+    case D3DFMT_A32B32G32R32F: f = GFX_FMT_RGBA32F; break;
+    case D3DFMT_R16F: f = GFX_FMT_R16F; break;
+    case D3DFMT_G16R16F: f = GFX_FMT_RG16F; break;
+    case D3DFMT_R32F: f = GFX_FMT_R32F; break;
+    case D3DFMT_G32R32F: f = GFX_FMT_RG32F; break;
+    case D3DFMT_A2B10G10R10: case D3DFMT_A2R10G10B10: f = GFX_FMT_RGB10A2; break;
+    case D3DFMT_A16B16G16R16: f = GFX_FMT_RGBA16; break;
+    case D3DFMT_G16R16: f = GFX_FMT_RG16; break;
+    default: return GFX_FMT_NONE;
+    }
+    return caps_target() >> f & 1 ? f : GFX_FMT_NONE;
+}
+int d3d9_draw_format_ok(int fmt, int target) {
+    if (target) return target_format(fmt) != GFX_FMT_NONE;
+    tex_format tf = tex_format_of(fmt);
+    /* a wide format kept in eight bits a channel would lose what it is for: only compressed ones decode */
+    return tf.up != UP_DECODE || d3d9_fmt_block(fmt);
+}
 static gfx_texture target_of(d3d9_surface *s) {
     gfx_texture *h = hw_of(s);
     if (!*h && g_gfx) {
-        gfx_texture_desc d = { s->w, s->h, 1, GFX_FMT_RGBA8, GFX_USE_TARGET | GFX_USE_SAMPLED };
+        gfx_format f = target_format(s->fmt);
+        gfx_texture_desc d = { s->w, s->h, 1, f ? f : GFX_FMT_RGBA8, GFX_USE_TARGET | GFX_USE_SAMPLED };
         *h = g_gfx->texture_create(&d);
     }
     return *h;
@@ -357,8 +430,53 @@ static gfx_texture faces_ready(d3d9_texture *t, int fresh) {
     t->dirty = 0;
     return t->hw;
 }
+/* A texture of the formats past the first path: each level written since,
+ * whole, as the backend keeps it (as it is, rows packed; or decoded). */
+static gfx_texture texture_ready_wide(d3d9_texture *t, tex_format tf) {
+    int fresh = !t->hw;
+    if (fresh) {
+        gfx_texture_desc d = { t->w, t->h, t->levels, tf.f, GFX_USE_SAMPLED,
+                               t->type == D3D9_TEX_CUBE ? GFX_TEX_CUBE : t->type == D3D9_TEX_VOLUME ? GFX_TEX_3D : GFX_TEX_2D, t->depth,
+                               { tf.swz[0], tf.swz[1], tf.swz[2], tf.swz[3] } };
+        if (!(t->hw = g_gfx->texture_create(&d))) return 0;
+    }
+    int block, bytes = gfx_format_bytes(tf.f, &block);
+    for (int f = 0; f < t->faces; f++)
+        for (int i = 0; i < t->levels; i++) {
+            d3d9_surface *s = D3D9_LEVEL(t, f, i);
+            if (!fresh && !s->dirty) continue;
+            s->dirty = 0;
+            if (!s->bits) continue;                /* never written: as the backend made it */
+            for (int z = 0; z < s->depth; z++) {
+                uint32_t bits = s->bits + (uint32_t)z * (uint32_t)s->pitch * (uint32_t)s->rows;
+                int layer = t->type == D3D9_TEX_CUBE ? f : z;
+                if (tf.up == UP_DECODE) {
+                    uint8_t *px = scratch((size_t)s->w * (size_t)s->h * 4);
+                    if (!px) continue;
+                    d3d9_surface_decode(s, bits, 0, 0, s->w, s->h, px);
+                    swap_rb(px, (size_t)s->w * (size_t)s->h);
+                    g_gfx->texture_upload(t->hw, i, layer, 0, 0, s->w, s->h, px, s->w * 4);
+                    continue;
+                }
+                /* as it is: the guest's rows if they are packed, else packed here */
+                size_t packed = (size_t)((s->w + block - 1) / block) * (size_t)bytes;
+                const uint8_t *src = (const uint8_t *)hle_ptr(bits);
+                if (packed != (size_t)s->pitch) {
+                    uint8_t *px = scratch(packed * (size_t)s->rows);
+                    if (!px) continue;
+                    for (int r = 0; r < s->rows; r++) memcpy(px + (size_t)r * packed, src + (size_t)r * (size_t)s->pitch, packed);
+                    src = px;
+                }
+                g_gfx->texture_upload(t->hw, i, layer, 0, 0, s->w, s->h, src, (int)packed);
+            }
+        }
+    t->dirty = 0;
+    return t->hw;
+}
 static gfx_texture texture_ready(d3d9_texture *t) {
     if (t->usage & D3DUSAGE_RENDERTARGET) return t->type == D3D9_TEX_2D ? target_of(t->level[0]) : 0;
+    tex_format tf = tex_format_of(t->fmt);
+    if (tf.up != UP_OLD) return texture_ready_wide(t, tf);
     int fresh = !t->hw;
     if (fresh) {
         /* Made once, at the size and format it keeps, and filled again in
@@ -439,6 +557,11 @@ int d3d9_draw_read(d3d9_surface *s, int x, int y, int w, int h, uint8_t *bgra) {
 }
 void d3d9_draw_upload(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra) {
     if (!g_gfx) return;
+    if (target_format(s->fmt) != GFX_FMT_RGBA8) {      /* a wide target: its pixels are not eight bits a channel */
+        static int said;
+        if (!said++) fprintf(stderr, "[d3d9] not done: pixels written into a target of format %d\n", s->fmt);
+        return;
+    }
     uint8_t *px = scratch((size_t)w * (size_t)h * 4);
     if (!px) return;
     memcpy(px, bgra, (size_t)w * (size_t)h * 4);
@@ -1488,10 +1611,11 @@ static void draw_one(const d3d9_draw *d) {
         d3d9_surface *s = i ? d3d9.rt_more[i - 1] : d3d9.rt;
         uint32_t cw = rs[cwrs[i]];
         pd.write_mask[i] = (uint8_t)((cw & 7) | ((cw & 8) && s && d3d9_fmt_alpha(s->fmt) ? 8 : 0));
-        pd.color_fmt[i] = GFX_FMT_RGBA8;
+        gfx_format tf = s ? target_format(s->fmt) : GFX_FMT_NONE;
+        pd.color_fmt[i] = (uint8_t)(tf ? tf : GFX_FMT_RGBA8);           /* the target's own (Vulkan checks the two agree) */
     }
     pd.depth_fmt = (uint8_t)(!d3d9.ds ? GFX_FMT_NONE : d3d9.ds->fmt == D3DFMT_D16 || d3d9.ds->fmt == D3DFMT_D16_LOCKABLE ? GFX_FMT_D16 : GFX_FMT_D24S8);
-    if (rs[D3DRS_STENCILENABLE] && pd.depth_fmt == GFX_FMT_D24S8) {
+    if (rs[D3DRS_STENCILENABLE] && gfx_format_has_stencil((gfx_format)pd.depth_fmt)) {
         /* Clockwise faces take the stencil states; with two-sided stencil the
          * counter-clockwise ones take the CCW_ states, else the same. */
         pd.stencil = 1;

@@ -44,7 +44,13 @@ things are for, not a wrapper over one API's calls.
 
 - **Textures**: sampled pictures (2D, cube, 3D), render targets, depth
   buffers. Pictures are stored top row first; an upload names the level and
-  the layer (a cube's face, a 3D texture's slice).
+  the layer (a cube's face, a 3D texture's slice). Formats: eight and four
+  bits a channel, BC1 to BC5 (DXT1 to 5, ATI1/2), half and single floats in
+  one, two or four channels, 10:10:10:2, sixteen-bit normalised, R8, RG8,
+  and depth of 16, 24+8 and 32-bit float (+8); `caps.sampled` and
+  `caps.target` say which a backend samples and draws into. A sampled
+  texture may read through a swizzle (luminance as R, R, R, 1; Direct3D 9's
+  1 for the channels a format lacks).
 - **Buffers**: static vertex and index buffers, and a **stream** for what a
   draw brings with it (`stream()` copies into a ring and says where).
 - **Shaders** and **pipelines**: a pipeline is the shaders, the vertex layout

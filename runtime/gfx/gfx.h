@@ -39,18 +39,54 @@ typedef uint32_t gfx_shader;
 typedef uint32_t gfx_pipeline;
 typedef uint32_t gfx_query;
 
-/* ---- formats ---- */
+/* ---- formats ----
+ * Channels are named in memory order, the first in the lowest bits (as
+ * Vulkan's and DXGI's are). Which a backend can sample and draw into is in
+ * its caps (gfx_caps.sampled, .target: a bit per format). */
 typedef enum {
     GFX_FMT_NONE = 0,
     GFX_FMT_RGBA8,          /* bytes R, G, B, A */
     GFX_FMT_RGBA4,          /* 16 bits, R in the top nibble to A in the bottom */
     GFX_FMT_D16,            /* depth */
     GFX_FMT_D24S8,          /* depth and stencil */
+    GFX_FMT_BC1,            /* 4x4 blocks: DXT1 (8 bytes) */
+    GFX_FMT_BC2,            /* DXT3 (16) */
+    GFX_FMT_BC3,            /* DXT5 (16) */
+    GFX_FMT_BC4,            /* one channel (8) */
+    GFX_FMT_BC5,            /* two channels (16) */
+    GFX_FMT_RGBA16F,        /* half floats */
+    GFX_FMT_RG16F,
+    GFX_FMT_R16F,
+    GFX_FMT_RGBA32F,        /* floats */
+    GFX_FMT_RG32F,
+    GFX_FMT_R32F,
+    GFX_FMT_RGB10A2,        /* 32 bits: R in bits 0..9, G 10..19, B 20..29, A 30..31 */
+    GFX_FMT_RGBA16,         /* 16-bit unsigned normalised */
+    GFX_FMT_RG16,
+    GFX_FMT_R16,
+    GFX_FMT_R8,
+    GFX_FMT_RG8,
+    GFX_FMT_D32F,           /* float depth */
+    GFX_FMT_D32FS8,         /* float depth and stencil */
     GFX_FMT_COUNT
 } gfx_format;
 
+/* A format's block: 4x4 for the compressed ones, else one pixel; its bytes. */
+static inline int gfx_format_bytes(gfx_format f, int *block) {
+    static const unsigned char bytes[GFX_FMT_COUNT] = { 0, 4, 2, 2, 4, 8, 16, 16, 8, 16, 8, 4, 2, 16, 8, 4, 4, 8, 4, 2, 1, 2, 4, 8 };
+    *block = f >= GFX_FMT_BC1 && f <= GFX_FMT_BC5 ? 4 : 1;
+    return (unsigned)f < GFX_FMT_COUNT ? bytes[f] : 0;
+}
+static inline int gfx_format_is_depth(gfx_format f) {
+    return f == GFX_FMT_D16 || f == GFX_FMT_D24S8 || f == GFX_FMT_D32F || f == GFX_FMT_D32FS8;
+}
+static inline int gfx_format_has_stencil(gfx_format f) { return f == GFX_FMT_D24S8 || f == GFX_FMT_D32FS8; }
+
 enum { GFX_USE_SAMPLED = 1, GFX_USE_TARGET = 2, GFX_USE_DEPTH = 4 };
 enum { GFX_TEX_2D = 0, GFX_TEX_CUBE, GFX_TEX_3D };
+/* What a sampled texture's channel reads, when not itself: 1 + the channel
+ * (R 1, G 2, B 3, A 4), or zero (5) or one (6). Zero: itself. */
+enum { GFX_SWZ_SELF = 0, GFX_SWZ_R, GFX_SWZ_G, GFX_SWZ_B, GFX_SWZ_A, GFX_SWZ_ZERO, GFX_SWZ_ONE };
 
 typedef struct {
     int w, h, levels;
@@ -58,6 +94,7 @@ typedef struct {
     unsigned use;           /* GFX_USE_*: a target starts opaque black, a depth buffer cleared */
     int type;               /* GFX_TEX_*: a cube has six faces (layers 0..5), a 3D texture depth slices */
     int depth;              /* GFX_TEX_3D: slices of the first level */
+    uint8_t swizzle[4];     /* GFX_SWZ_*, for sampling: a luminance format as R, R, R, 1, say */
 } gfx_texture_desc;
 
 /* How a texture is read: Direct3D's sampler states, decoded. */
@@ -173,6 +210,7 @@ typedef struct {
     int max_targets;                        /* colour targets a draw may write, up to GFX_MAX_TARGETS */
     int write_mask_each;                    /* each target keeps its own write mask (else the first one's is all's) */
     int queries;                            /* occlusion queries work (else query_create gives 0) */
+    uint32_t sampled, target;               /* the formats it can sample and draw into, a bit each (1 << GFX_FMT_*) */
     int query_exact;                        /* they count samples (else any nonzero count only means some passed) */
 } gfx_caps;
 
@@ -183,9 +221,11 @@ typedef struct gfx_backend {
     void (*drawable_size)(int *w, int *h);              /* the window's pixels */
 
     gfx_texture (*texture_create)(const gfx_texture_desc *d);
-    /* layer: a cube's face (0..5), a 3D texture's slice of that level, else 0 */
+    /* layer: a cube's face (0..5), a 3D texture's slice of that level, else 0. In the
+     * texture's format; a compressed one's x, y, w and h are pixels, on block edges but
+     * at the texture's own edges, and row_bytes a row of blocks' */
     void (*texture_upload)(gfx_texture t, int level, int layer, int x, int y, int w, int h, const void *px, int row_bytes);
-    int  (*texture_read)(gfx_texture t, int x, int y, int w, int h, uint8_t *rgba);   /* a target's pixels */
+    int  (*texture_read)(gfx_texture t, int x, int y, int w, int h, uint8_t *rgba);   /* an RGBA8 target's pixels (-1 else) */
     void (*texture_destroy)(gfx_texture t);
 
     gfx_buffer (*buffer_create)(gfx_buffer_kind k, size_t size, const void *data);

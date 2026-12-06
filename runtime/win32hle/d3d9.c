@@ -62,85 +62,9 @@ static void once(const char *what) {
     fprintf(stderr, "[d3d9] not done: %s\n", what);
 }
 
-/* ---- pixels ---------------------------------------------------------------- */
-int d3d9_fmt_bytes(int fmt) {
-    switch (fmt) {
-    case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8: return 4;
-    case D3DFMT_R8G8B8: return 3;
-    case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5: case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
-    case D3DFMT_A8L8: return 2;
-    case D3DFMT_A8: case D3DFMT_L8: return 1;
-    }
-    return 0;
-}
-int d3d9_fmt_alpha(int fmt) {
-    return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_A8B8G8R8 || fmt == D3DFMT_A1R5G5B5 || fmt == D3DFMT_A4R4G4B4 ||
-           fmt == D3DFMT_A8 || fmt == D3DFMT_A8L8;
-}
 static int is_depth(int fmt) {
     return fmt == D3DFMT_D16 || fmt == D3DFMT_D16_LOCKABLE || fmt == D3DFMT_D24S8 || fmt == D3DFMT_D24X8 ||
            fmt == D3DFMT_D32;
-}
-#define X5(v) (uint8_t)(((v) << 3) | ((v) >> 2))
-#define X6(v) (uint8_t)(((v) << 2) | ((v) >> 4))
-void d3d9_to_bgra(int fmt, const void *src, uint8_t *o, int n) {
-    const uint8_t *b = src;
-    const uint16_t *w = src;
-    switch (fmt) {
-    case D3DFMT_A8R8G8B8: memcpy(o, src, 4u * (size_t)n); break;
-    case D3DFMT_X8R8G8B8: for (int i = 0; i < n; i++, o += 4, b += 4) o[0] = b[0], o[1] = b[1], o[2] = b[2], o[3] = 255; break;
-    case D3DFMT_A8B8G8R8: for (int i = 0; i < n; i++, o += 4, b += 4) o[0] = b[2], o[1] = b[1], o[2] = b[0], o[3] = b[3]; break;
-    case D3DFMT_X8B8G8R8: for (int i = 0; i < n; i++, o += 4, b += 4) o[0] = b[2], o[1] = b[1], o[2] = b[0], o[3] = 255; break;
-    case D3DFMT_R8G8B8:   for (int i = 0; i < n; i++, o += 4, b += 3) o[0] = b[0], o[1] = b[1], o[2] = b[2], o[3] = 255; break;
-    case D3DFMT_R5G6B5:
-        for (int i = 0; i < n; i++, o += 4) { unsigned v = w[i]; o[0] = X5(v & 31), o[1] = X6((v >> 5) & 63), o[2] = X5(v >> 11), o[3] = 255; }
-        break;
-    case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5:
-        for (int i = 0; i < n; i++, o += 4) {
-            unsigned v = w[i];
-            o[0] = X5(v & 31), o[1] = X5((v >> 5) & 31), o[2] = X5((v >> 10) & 31);
-            o[3] = (fmt == D3DFMT_X1R5G5B5 || (v & 0x8000)) ? 255 : 0;
-        }
-        break;
-    case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
-        for (int i = 0; i < n; i++, o += 4) {
-            unsigned v = w[i];
-            o[0] = (uint8_t)((v & 15) * 17), o[1] = (uint8_t)(((v >> 4) & 15) * 17), o[2] = (uint8_t)(((v >> 8) & 15) * 17);
-            o[3] = fmt == D3DFMT_X4R4G4B4 ? 255 : (uint8_t)((v >> 12) * 17);
-        }
-        break;
-    case D3DFMT_A8:   for (int i = 0; i < n; i++, o += 4) o[0] = o[1] = o[2] = 0, o[3] = b[i]; break;
-    case D3DFMT_L8:   for (int i = 0; i < n; i++, o += 4) o[0] = o[1] = o[2] = b[i], o[3] = 255; break;
-    case D3DFMT_A8L8: for (int i = 0; i < n; i++, o += 4) o[0] = o[1] = o[2] = b[2 * i], o[3] = b[2 * i + 1]; break;
-    default: memset(o, 0, 4u * (size_t)n); break;
-    }
-}
-#define N5(v) (unsigned)(((v) * 31 + 127) / 255)
-#define N6(v) (unsigned)(((v) * 63 + 127) / 255)
-#define N4(v) (unsigned)(((v) * 15 + 127) / 255)
-void d3d9_from_bgra(int fmt, const uint8_t *s, void *dst, int n) {
-    uint8_t *b = dst;
-    uint16_t *w = dst;
-    switch (fmt) {
-    case D3DFMT_A8R8G8B8: memcpy(dst, s, 4u * (size_t)n); break;
-    case D3DFMT_X8R8G8B8: for (int i = 0; i < n; i++, s += 4, b += 4) b[0] = s[0], b[1] = s[1], b[2] = s[2], b[3] = 255; break;
-    case D3DFMT_A8B8G8R8: for (int i = 0; i < n; i++, s += 4, b += 4) b[0] = s[2], b[1] = s[1], b[2] = s[0], b[3] = s[3]; break;
-    case D3DFMT_X8B8G8R8: for (int i = 0; i < n; i++, s += 4, b += 4) b[0] = s[2], b[1] = s[1], b[2] = s[0], b[3] = 255; break;
-    case D3DFMT_R8G8B8:   for (int i = 0; i < n; i++, s += 4, b += 3) b[0] = s[0], b[1] = s[1], b[2] = s[2]; break;
-    case D3DFMT_R5G6B5:   for (int i = 0; i < n; i++, s += 4) w[i] = (uint16_t)(N5(s[0]) | (N6(s[1]) << 5) | (N5(s[2]) << 11)); break;
-    case D3DFMT_X1R5G5B5: case D3DFMT_A1R5G5B5:
-        for (int i = 0; i < n; i++, s += 4)
-            w[i] = (uint16_t)(N5(s[0]) | (N5(s[1]) << 5) | (N5(s[2]) << 10) | ((fmt == D3DFMT_X1R5G5B5 || s[3] >= 128) ? 0x8000 : 0));
-        break;
-    case D3DFMT_A4R4G4B4: case D3DFMT_X4R4G4B4:
-        for (int i = 0; i < n; i++, s += 4)
-            w[i] = (uint16_t)(N4(s[0]) | (N4(s[1]) << 4) | (N4(s[2]) << 8) | ((fmt == D3DFMT_X4R4G4B4 ? 15u : N4(s[3])) << 12));
-        break;
-    case D3DFMT_A8:   for (int i = 0; i < n; i++, s += 4) b[i] = s[3]; break;
-    case D3DFMT_L8:   for (int i = 0; i < n; i++, s += 4) b[i] = s[2]; break;
-    case D3DFMT_A8L8: for (int i = 0; i < n; i++, s += 4) b[2 * i] = s[2], b[2 * i + 1] = s[3]; break;
-    default: break;
-    }
 }
 
 /* ---- surfaces and textures ------------------------------------------------------ */
@@ -152,13 +76,15 @@ static d3d9_surface *surface_new(int kind, int w, int h, int fmt, int usage, int
     d3d9_surface *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->kind = kind, s->w = w, s->h = h, s->depth = 1, s->fmt = fmt, s->usage = usage, s->pool = pool;
-    s->pitch = (w * d3d9_fmt_bytes(fmt) + 3) & ~3;         /* rows start on a 4-byte boundary, as Direct3D's do */
+    int block = d3d9_fmt_block(fmt);
+    if (block) s->pitch = (w + 3) / 4 * block, s->rows = (h + 3) / 4;        /* a row of 4x4 blocks */
+    else s->pitch = (w * d3d9_fmt_bytes(fmt) + 3) & ~3, s->rows = h;     /* rows start on a 4-byte boundary, as Direct3D's do */
     s->self = object_new(kind == D3D9_SURF_VOLUME ? g_vt_vol : g_vt_surf, s);
     if (!s->self) { free(s); return NULL; }
     return s;
 }
 uint32_t d3d9_surface_bits(d3d9_surface *s) {
-    if (!s->bits && s->pitch) s->bits = hle_va(hle_heap_alloc((uint32_t)s->pitch * (uint32_t)s->h * (uint32_t)(s->depth > 0 ? s->depth : 1), 1));
+    if (!s->bits && s->pitch) s->bits = hle_va(hle_heap_alloc((uint32_t)s->pitch * (uint32_t)s->rows * (uint32_t)(s->depth > 0 ? s->depth : 1), 1));
     return s->bits;
 }
 static void surface_free(d3d9_surface *s) {
@@ -182,7 +108,7 @@ d3d9_texture *d3d9_texture_of(uint32_t obj) {
 uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, int usage, int fmt, int pool) {
     if (type == D3D9_TEX_CUBE) h = w;
     if (type != D3D9_TEX_VOLUME) depth = 1;
-    if (w <= 0 || h <= 0 || depth <= 0 || !d3d9_fmt_bytes(fmt)) return 0;
+    if (w <= 0 || h <= 0 || depth <= 0 || !d3d9_fmt_known(fmt)) return 0;
     if (type == D3D9_TEX_VOLUME && (usage & D3DUSAGE_RENDERTARGET)) return 0;
     int full = 1, big = w > h ? w : h;
     if (depth > big) big = depth;
@@ -190,6 +116,7 @@ uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, in
     if (levels <= 0 || levels > full) levels = full;
     if (levels > D3D9_MAX_LEVELS) levels = D3D9_MAX_LEVELS;
     if (usage & D3DUSAGE_RENDERTARGET) levels = 1;
+    if ((usage & D3DUSAGE_RENDERTARGET) && !d3d9_draw_format_ok(fmt, 1)) return 0;     /* a target the backend cannot draw into */
     d3d9_texture *t = calloc(1, sizeof *t);
     if (!t) return 0;
     t->type = type, t->w = w, t->h = h, t->depth = depth, t->levels = levels, t->fmt = fmt, t->usage = usage, t->pool = pool;
@@ -245,14 +172,12 @@ uint8_t *d3d9_surface_read(d3d9_surface *s, int x, int y, int w, int h) {
         return px;
     }
     if (!s->bits) return px;
-    int bpp = d3d9_fmt_bytes(s->fmt);
-    for (int r = 0; r < h; r++)
-        d3d9_to_bgra(s->fmt, (uint8_t *)hle_ptr(s->bits) + (size_t)(y + r) * (size_t)s->pitch + (size_t)x * (size_t)bpp,
-                     px + (size_t)r * (size_t)w * 4, w);
+    d3d9_surface_decode(s, s->bits, x, y, w, h, px);
     return px;
 }
 void d3d9_surface_write(d3d9_surface *s, int x, int y, int w, int h, const uint8_t *bgra) {
     if (on_gl(s)) { d3d9_draw_upload(s, x, y, w, h, bgra); return; }
+    if (d3d9_fmt_block(s->fmt)) { once("pixels written into a compressed surface (they are not compressed here)"); return; }
     if (!d3d9_surface_bits(s)) return;
     int bpp = d3d9_fmt_bytes(s->fmt);
     for (int r = 0; r < h; r++)
@@ -288,7 +213,19 @@ void d3d9_surface_touched(d3d9_surface *s, int x, int y, int w, int h) {
  * the long way). 0 if it cannot be done like this. A game that builds its
  * sprites out of sheets asks for this hundreds of times a second. */
 int d3d9_surface_copy(d3d9_surface *to, int tx, int ty, d3d9_surface *from, int fx, int fy, int w, int h) {
-    int f = from->fmt, bpp = d3d9_fmt_bytes(f);
+    int f = from->fmt, bpp = d3d9_fmt_bytes(f), block = d3d9_fmt_block(f);
+    if (block) {                                    /* a compressed format: whole blocks, as they are */
+        if (f != to->fmt || on_gl(from) || on_gl(to) || !from->bits || ((tx | ty | fx | fy) & 3) ||
+            ((w & 3) && fx + w != from->w) || ((h & 3) && fy + h != from->h) || !d3d9_surface_bits(to))
+            return 0;
+        int bw = (w + 3) / 4, bh = (h + 3) / 4;
+        for (int r = 0; r < bh; r++)
+            memmove((uint8_t *)hle_ptr(to->bits) + (size_t)(ty / 4 + r) * (size_t)to->pitch + (size_t)(tx / 4) * (size_t)block,
+                    (const uint8_t *)hle_ptr(from->bits) + (size_t)(fy / 4 + r) * (size_t)from->pitch + (size_t)(fx / 4) * (size_t)block,
+                    (size_t)bw * (size_t)block);
+        d3d9_surface_touched(to, tx, ty, w, h);
+        return 1;
+    }
     if (f != to->fmt || !bpp || on_gl(from) || on_gl(to) || !from->bits || f == D3DFMT_X8R8G8B8 || f == D3DFMT_X8B8G8R8 ||
         f == D3DFMT_X1R5G5B5 || f == D3DFMT_X4R4G4B4 || !d3d9_surface_bits(to))
         return 0;
@@ -380,8 +317,9 @@ static uint32_t surface_lock(d3d9_surface *s, uint32_t out, uint32_t rect, uint3
                 d3d9_from_bgra(s->fmt, px + (size_t)r * (size_t)s->w * 4, (uint8_t *)hle_ptr(s->bits) + (size_t)r * (size_t)s->pitch, s->w);
         free(px);
     }
-    uint32_t at = s->bits;
-    if (rect) at += MEM32(rect + 4) * (uint32_t)s->pitch + MEM32(rect) * (uint32_t)d3d9_fmt_bytes(s->fmt);
+    uint32_t at = s->bits, block = (uint32_t)d3d9_fmt_block(s->fmt);
+    if (rect && block) at += MEM32(rect + 4) / 4 * (uint32_t)s->pitch + MEM32(rect) / 4 * block;
+    else if (rect) at += MEM32(rect + 4) * (uint32_t)s->pitch + MEM32(rect) * (uint32_t)d3d9_fmt_bytes(s->fmt);
     MEM32(out) = (uint32_t)s->pitch, MEM32(out + 4) = at;
     s->locked = 1, s->lock_write = !(flags & D3DLOCK_READONLY);
     if (rect) for (int i = 0; i < 4; i++) s->lock_rect[i] = (int)MEM32(rect + 4u * (uint32_t)i);
@@ -499,8 +437,9 @@ static void volume_desc_write(uint32_t p, const d3d9_surface *s) {             /
 static uint32_t volume_lock(d3d9_surface *s, uint32_t out, uint32_t box, uint32_t flags) {      /* D3DLOCKED_BOX: row pitch, slice pitch, bits */
     if (!out) return D3DERR_INVALIDCALL;
     if (!d3d9_surface_bits(s)) return D3DERR_OUTOFVIDEOMEMORY;
-    uint32_t slice = (uint32_t)s->pitch * (uint32_t)s->h, at = s->bits;
-    if (box) at += MEM32(box + 16) * slice + MEM32(box + 4) * (uint32_t)s->pitch + MEM32(box) * (uint32_t)d3d9_fmt_bytes(s->fmt);
+    uint32_t slice = (uint32_t)s->pitch * (uint32_t)s->rows, at = s->bits, block = (uint32_t)d3d9_fmt_block(s->fmt);
+    if (box && block) at += MEM32(box + 16) * slice + MEM32(box + 4) / 4 * (uint32_t)s->pitch + MEM32(box) / 4 * block;
+    else if (box) at += MEM32(box + 16) * slice + MEM32(box + 4) * (uint32_t)s->pitch + MEM32(box) * (uint32_t)d3d9_fmt_bytes(s->fmt);
     MEM32(out) = (uint32_t)s->pitch, MEM32(out + 4) = slice, MEM32(out + 8) = at;
     s->locked = 1, s->lock_write = !(flags & D3DLOCK_READONLY);
     return D3D_OK;
@@ -985,7 +924,8 @@ static void dv_CreateIndexBuffer(void) {       /* (this, bytes, usage, format, p
 static uint32_t lone_surface(int kind, int w, int h, int fmt, int usage, int pool, uint32_t out) {
     if (!out) return D3DERR_INVALIDCALL;
     MEM32(out) = 0;
-    if (w <= 0 || h <= 0 || (kind == D3D9_SURF_DEPTH ? !is_depth(fmt) : !d3d9_fmt_bytes(fmt))) return D3DERR_INVALIDCALL;
+    if (w <= 0 || h <= 0 || (kind == D3D9_SURF_DEPTH ? !is_depth(fmt) : !d3d9_fmt_known(fmt))) return D3DERR_INVALIDCALL;
+    if (kind == D3D9_SURF_TARGET && !d3d9_draw_format_ok(fmt, 1)) return D3DERR_NOTAVAILABLE;
     d3d9_surface *s = surface_new(kind, w, h, fmt, usage, pool);
     if (!s) return D3DERR_OUTOFVIDEOMEMORY;
     MEM32(out) = s->self;
@@ -1044,7 +984,7 @@ static void dv_UpdateTexture(void) {           /* (this, from, to) */
         for (int i = 0; i < from->levels && i < to->levels; i++) {
             d3d9_surface *a = D3D9_LEVEL(from, f, i), *b = D3D9_LEVEL(to, f, i);
             if (from->type == D3D9_TEX_VOLUME) {               /* a volume level as it is, slices and all */
-                size_t n = (size_t)a->pitch * (size_t)a->h * (size_t)a->depth;
+                size_t n = (size_t)a->pitch * (size_t)a->rows * (size_t)a->depth;
                 if (a->bits && a->fmt == b->fmt && a->pitch == b->pitch && a->h == b->h && a->depth == b->depth && d3d9_surface_bits(b)) {
                     memcpy(hle_ptr(b->bits), hle_ptr(a->bits), n);
                     d3d9_surface_touched(b, 0, 0, b->w, b->h);
@@ -1534,10 +1474,12 @@ static void d3_GetAdapterDisplayMode(void) { if (A32(2)) mode_write(A32(2), g_de
 static void d3_CheckDeviceType(void) { RET(A32(1) || A32(2) != 1 ? D3DERR_NOTAVAILABLE : D3D_OK, 6); }
 static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapter format, usage, kind, format) */
     int fmt = (int)A32(6), ok = A32(2) == 1;
-    if (A32(4) & D3DUSAGE_DEPTHSTENCIL) ok = ok && is_depth(fmt);
-    else if (A32(4) & D3DUSAGE_RENDERTARGET)                               /* not into cubes or volumes */
-        ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE && (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_A8R8G8B8);
-    else ok = ok && d3d9_fmt_bytes(fmt);
+    uint32_t use = A32(4);
+    if (use & (0x10000 | 0x40000 | 0x100000)) ok = 0;   /* sRGB reads and writes, vertex textures: not here */
+    if (use & D3DUSAGE_DEPTHSTENCIL) ok = ok && is_depth(fmt);
+    else if (use & D3DUSAGE_RENDERTARGET)                                  /* not into cubes or volumes */
+        ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE && d3d9_draw_format_ok(fmt, 1);
+    else ok = ok && d3d9_fmt_known(fmt) && d3d9_draw_format_ok(fmt, 0);
     RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
 }
 static void d3_CheckDepthStencilMatch(void) { RET(A32(2) == 1 && is_depth((int)A32(5)) ? D3D_OK : D3DERR_NOTAVAILABLE, 6); }

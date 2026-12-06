@@ -42,6 +42,38 @@
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #endif
 
+/* How GL keeps each format: the internal format, and for uploads the format
+ * and type (a compressed one: none). Compressed and 16-bit normalised ones
+ * are extensions (caps say which are there). */
+static const struct { GLenum inner, fmt, type; } g_glfmt[GFX_FMT_COUNT] = {
+    [GFX_FMT_RGBA8] = { GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE },
+    [GFX_FMT_RGBA4] = { GL_RGBA4, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4 },
+    [GFX_FMT_D16] = { GL_DEPTH_COMPONENT16, 0, 0 },
+    [GFX_FMT_D24S8] = { GL_DEPTH24_STENCIL8, 0, 0 },
+    [GFX_FMT_BC1] = { 0x83F1, 0, 0 },          /* COMPRESSED_RGBA_S3TC_DXT1 */
+    [GFX_FMT_BC2] = { 0x83F2, 0, 0 },          /* DXT3 */
+    [GFX_FMT_BC3] = { 0x83F3, 0, 0 },          /* DXT5 */
+    [GFX_FMT_BC4] = { 0x8DBB, 0, 0 },          /* COMPRESSED_RED_RGTC1 */
+    [GFX_FMT_BC5] = { 0x8DBD, 0, 0 },          /* COMPRESSED_RG_RGTC2 */
+    [GFX_FMT_RGBA16F] = { GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT },
+    [GFX_FMT_RG16F] = { GL_RG16F, GL_RG, GL_HALF_FLOAT },
+    [GFX_FMT_R16F] = { GL_R16F, GL_RED, GL_HALF_FLOAT },
+    [GFX_FMT_RGBA32F] = { GL_RGBA32F, GL_RGBA, GL_FLOAT },
+    [GFX_FMT_RG32F] = { GL_RG32F, GL_RG, GL_FLOAT },
+    [GFX_FMT_R32F] = { GL_R32F, GL_RED, GL_FLOAT },
+    [GFX_FMT_RGB10A2] = { GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV },
+    [GFX_FMT_RGBA16] = { 0x805B, GL_RGBA, GL_UNSIGNED_SHORT },   /* EXT_texture_norm16 */
+    [GFX_FMT_RG16] = { 0x822C, GL_RG, GL_UNSIGNED_SHORT },
+    [GFX_FMT_R16] = { 0x822A, GL_RED, GL_UNSIGNED_SHORT },
+    [GFX_FMT_R8] = { GL_R8, GL_RED, GL_UNSIGNED_BYTE },
+    [GFX_FMT_RG8] = { GL_RG8, GL_RG, GL_UNSIGNED_BYTE },
+    [GFX_FMT_D32F] = { GL_DEPTH_COMPONENT32F, 0, 0 },
+    [GFX_FMT_D32FS8] = { GL_DEPTH32F_STENCIL8, 0, 0 },
+};
+#define FBIT(f) (1u << (f))
+static uint32_t g_sampled, g_targets;          /* the formats GL here samples and draws into */
+static int compressed(gfx_format f) { return f >= GFX_FMT_BC1 && f <= GFX_FMT_BC5; }
+
 void (*gfx_yield)(void);
 
 static gfx_open_desc g_cfg;
@@ -295,6 +327,24 @@ static int gl_open(const gfx_open_desc *d) {
     g_owner = pthread_self(), g_owned = 1, g_open = 1;
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     g_have_aniso = ext && strstr(ext, "texture_filter_anisotropic");
+    /* the formats: ES 3.0's own, and what the extensions add */
+    g_sampled = FBIT(GFX_FMT_RGBA8) | FBIT(GFX_FMT_RGBA4) | FBIT(GFX_FMT_R8) | FBIT(GFX_FMT_RG8) | FBIT(GFX_FMT_RGB10A2) |
+                FBIT(GFX_FMT_RGBA16F) | FBIT(GFX_FMT_RG16F) | FBIT(GFX_FMT_R16F);
+    g_targets = FBIT(GFX_FMT_RGBA8) | FBIT(GFX_FMT_RGBA4) | FBIT(GFX_FMT_R8) | FBIT(GFX_FMT_RG8) | FBIT(GFX_FMT_RGB10A2) |
+                FBIT(GFX_FMT_D16) | FBIT(GFX_FMT_D24S8) | FBIT(GFX_FMT_D32F) | FBIT(GFX_FMT_D32FS8);
+    if (ext && strstr(ext, "texture_float_linear"))          /* sampled linearly: else they would read black */
+        g_sampled |= FBIT(GFX_FMT_RGBA32F) | FBIT(GFX_FMT_RG32F) | FBIT(GFX_FMT_R32F);
+    if (ext && strstr(ext, "texture_compression_s3tc")) g_sampled |= FBIT(GFX_FMT_BC1) | FBIT(GFX_FMT_BC2) | FBIT(GFX_FMT_BC3);
+    if (ext && strstr(ext, "texture_compression_rgtc")) g_sampled |= FBIT(GFX_FMT_BC4) | FBIT(GFX_FMT_BC5);
+    if (ext && strstr(ext, "EXT_texture_norm16")) {
+        g_sampled |= FBIT(GFX_FMT_RGBA16) | FBIT(GFX_FMT_RG16) | FBIT(GFX_FMT_R16);
+        g_targets |= FBIT(GFX_FMT_RGBA16) | FBIT(GFX_FMT_RG16) | FBIT(GFX_FMT_R16);
+    }
+    if (ext && strstr(ext, "EXT_color_buffer_float"))
+        g_targets |= FBIT(GFX_FMT_RGBA16F) | FBIT(GFX_FMT_RG16F) | FBIT(GFX_FMT_R16F) | FBIT(GFX_FMT_RGBA32F) |
+                     FBIT(GFX_FMT_RG32F) | FBIT(GFX_FMT_R32F);
+    else if (ext && strstr(ext, "EXT_color_buffer_half_float"))
+        g_targets |= FBIT(GFX_FMT_RGBA16F) | FBIT(GFX_FMT_RG16F) | FBIT(GFX_FMT_R16F);
     g_trace = getenv("HLE_D3D9_TRACE") != NULL;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &g_max_tex);
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &g_max_targets);
@@ -320,6 +370,7 @@ static void gl_caps(gfx_caps *c) {
     c->max_targets = g_max_targets;
     c->write_mask_each = 0;                    /* glColorMaski is OpenGL ES 3.2 */
     c->queries = 1, c->query_exact = 0;        /* GL_ANY_SAMPLES_PASSED_CONSERVATIVE: whether, not how many */
+    c->sampled = g_sampled, c->target = g_targets;
 }
 static void *gl_window(void) { return g_win; }
 static void gl_drawable_size(int *w, int *h) {
@@ -341,7 +392,8 @@ static void target_storage(tex_t *t) {
     state_forget();                            /* the clear below has a mask and a scissor of its own */
     glGenTextures(1, &t->name);
     bind_tex(0, t->name);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    gfx_format tf = g_glfmt[t->fmt].fmt ? t->fmt : GFX_FMT_RGBA8;
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)g_glfmt[tf].inner, t->w, t->h, 0, g_glfmt[tf].fmt, g_glfmt[tf].type, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -372,7 +424,7 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
     if (t->type != GFX_TEX_2D) {
         /* A cube or a volume has all its storage from the start, every face
          * or slice of every level: filled a face or a slice at a time. */
-        GLenum inner = t->fmt == GFX_FMT_RGBA4 ? GL_RGBA4 : GL_RGBA8;
+        GLenum inner = g_glfmt[t->fmt].inner ? g_glfmt[t->fmt].inner : GL_RGBA8;
         glGenTextures(1, &t->name);
         bind_tex_as(0, t->type, t->name);
         if (t->type == GFX_TEX_CUBE) glTexStorage2D(GL_TEXTURE_CUBE_MAP, t->levels, inner, d->w, d->h);
@@ -381,13 +433,24 @@ static gfx_texture gl_texture_create(const gfx_texture_desc *d) {
     } else if (d->use & GFX_USE_DEPTH) {
         glGenRenderbuffers(1, &t->name);
         glBindRenderbuffer(GL_RENDERBUFFER, t->name);
-        glRenderbufferStorage(GL_RENDERBUFFER, d->fmt == GFX_FMT_D16 ? GL_DEPTH_COMPONENT16 : GL_DEPTH24_STENCIL8, d->w, d->h);
+        glRenderbufferStorage(GL_RENDERBUFFER, gfx_format_is_depth(d->fmt) ? g_glfmt[d->fmt].inner : GL_DEPTH24_STENCIL8, d->w, d->h);
     } else if (d->use & GFX_USE_TARGET) {
         target_storage(t);
     } else {
         glGenTextures(1, &t->name);
         bind_tex(0, t->name);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, t->levels - 1);
+        if (t->fmt != GFX_FMT_RGBA8 && t->fmt != GFX_FMT_RGBA4 && g_glfmt[t->fmt].inner) {
+            /* the formats past the first two: all their storage now (theirs fill in place) */
+            glTexStorage2D(GL_TEXTURE_2D, t->levels, g_glfmt[t->fmt].inner, d->w, d->h);
+            t->defined = ~0u;
+        }
+    }
+    if (!(d->use & (GFX_USE_TARGET | GFX_USE_DEPTH)) && (d->swizzle[0] | d->swizzle[1] | d->swizzle[2] | d->swizzle[3])) {
+        static const GLint sw[7] = { 0, GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA, GL_ZERO, GL_ONE };
+        static const GLint self[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+        for (int k = 0; k < 4; k++)
+            glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_R + (GLenum)k, d->swizzle[k] && d->swizzle[k] < 7 ? sw[d->swizzle[k]] : self[k]);
     }
     return (gfx_texture)(i + 1);
 }
@@ -396,11 +459,23 @@ static void gl_texture_upload(gfx_texture h, int level, int layer, int x, int y,
     if (!t || !enter() || level < 0 || level >= 32) return;
     int four = t->fmt == GFX_FMT_RGBA4;
     GLenum inner = four ? GL_RGBA4 : GL_RGBA8, type = four ? GL_UNSIGNED_SHORT_4_4_4_4 : GL_UNSIGNED_BYTE;
-    if (t->type != GFX_TEX_2D) {
+    if (t->type != GFX_TEX_2D || (t->fmt != GFX_FMT_RGBA8 && t->fmt != GFX_FMT_RGBA4)) {
+        /* storage made at the start: filled in place, in the texture's own format */
         if (!px || layer < 0 || (t->type == GFX_TEX_CUBE && layer > 5)) return;
         bind_tex_as(0, t->type, t->name);
-        if (t->type == GFX_TEX_CUBE) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)layer, level, x, y, w, h_, GL_RGBA, type, px);
-        else glTexSubImage3D(GL_TEXTURE_3D, level, x, y, layer, w, h_, 1, GL_RGBA, type, px);
+        GLenum tgt = t->type == GFX_TEX_CUBE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)layer : GL_TEXTURE_2D;
+        if (compressed(t->fmt)) {
+            int block;
+            gfx_format_bytes(t->fmt, &block);
+            GLsizei size = (GLsizei)(row_bytes * ((h_ + block - 1) / block));
+            if (t->type == GFX_TEX_3D) glCompressedTexSubImage3D(GL_TEXTURE_3D, level, x, y, layer, w, h_, 1, g_glfmt[t->fmt].inner, size, px);
+            else glCompressedTexSubImage2D(tgt, level, x, y, w, h_, g_glfmt[t->fmt].inner, size, px);
+        } else {
+            GLenum f = g_glfmt[t->fmt].fmt ? g_glfmt[t->fmt].fmt : GL_RGBA, ty = g_glfmt[t->fmt].fmt ? g_glfmt[t->fmt].type : GL_UNSIGNED_BYTE;
+            if (t->type == GFX_TEX_3D) glTexSubImage3D(GL_TEXTURE_3D, level, x, y, layer, w, h_, 1, f, ty, px);
+            else glTexSubImage2D(tgt, level, x, y, w, h_, f, ty, px);
+        }
+        if (t->use & GFX_USE_TARGET) state_forget();
         return;
     }
     int bpp = four ? 2 : 4;
@@ -441,7 +516,7 @@ static void read_rgba(int x, int y, int w, int h, uint8_t *rgba) {
 }
 static int gl_texture_read(gfx_texture h, int x, int y, int w, int h_, uint8_t *rgba) {
     tex_t *t = T(h);
-    if (!t || !(t->use & GFX_USE_TARGET) || !enter()) return -1;
+    if (!t || !(t->use & GFX_USE_TARGET) || t->fmt != GFX_FMT_RGBA8 || !enter()) return -1;
     bind_fbo(fbo_for(&h, 1, 0));
     read_rgba(x, y, w, h_, rgba);
     return 0;
@@ -476,7 +551,7 @@ static GLuint fbo_for(const gfx_texture *color, int n, gfx_texture depth) {
     }
     if (n > 1) glDrawBuffers(n, bufs);
     if (d) {
-        int stencil = d->fmt != GFX_FMT_D16;
+        int stencil = gfx_format_has_stencil(d->fmt);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d->name);
     }
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -718,7 +793,7 @@ static void apply_state(const pipe_t *p) {
     /* The stencil test: front is what the guest calls clockwise, which is
      * GL's front here (see the culling below). */
     tex_t *zt = T(g_want.depth);
-    int stencil = d->stencil && zt && zt->fmt == GFX_FMT_D24S8;
+    int stencil = d->stencil && zt && gfx_format_has_stencil(zt->fmt);
     if (stencil) {
         int again = all || !g_gl.stencil;
         if (again) glEnable(GL_STENCIL_TEST);
@@ -879,7 +954,7 @@ static void gl_clear(unsigned flags, const float rgba[4], float z, unsigned sten
     if (flags & GFX_CLEAR_COLOR) { glColorMask(1, 1, 1, 1); glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]); bits |= GL_COLOR_BUFFER_BIT; }
     if ((flags & GFX_CLEAR_DEPTH) && g_want.depth) { glDepthMask(1); glClearDepthf(z); bits |= GL_DEPTH_BUFFER_BIT; }
     tex_t *zt = T(g_want.depth);
-    if ((flags & GFX_CLEAR_STENCIL) && zt && zt->fmt == GFX_FMT_D24S8) { glStencilMask(~0u); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
+    if ((flags & GFX_CLEAR_STENCIL) && zt && gfx_format_has_stencil(zt->fmt)) { glStencilMask(~0u); glClearStencil((GLint)stencil); bits |= GL_STENCIL_BUFFER_BIT; }
     if (bits) glClear(bits);
     state_forget();
 }
@@ -925,7 +1000,7 @@ static void quad_blit(tex_t *from, const int *fr, const int *tr, int tw, int th,
 static void gl_blit(gfx_texture fh, const int *fr, gfx_texture th, const int *tr, int linear) {
     tex_t *from = T(fh), *to = T(th);
     if (!from || !to || !enter() || from->type != GFX_TEX_2D || to->type != GFX_TEX_2D) return;
-    if (!(from->use & GFX_USE_TARGET)) {
+    if (!(from->use & GFX_USE_TARGET) || from->fmt != to->fmt) {
         bind_fbo(fbo_for(&th, 1, 0));
         quad_blit(from, fr, tr, to->w, to->h, linear);
         return;
