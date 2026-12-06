@@ -102,6 +102,8 @@ static gfx_view g_tv0, g_tvz;
 static gfx_view f_view(const gfx_view_desc *d) { g_vd[g_nvd & 31] = *d; return (gfx_view)++g_nvd; }
 static void f_viewdel(gfx_view v) { (void)v; }
 static void f_tviews(const gfx_view *c, int n, gfx_view d) { g_ntv = n, g_tv0 = n ? c[0] : 0, g_tvz = d; }
+static int g_nmips;
+static void f_mips(gfx_texture t) { (void)t; g_nmips++; }
 static void f_tcopy(gfx_texture a, int b, int c, int d, int e, gfx_texture f, int g, int h, int i, int j, int k, int l) {
     (void)a, (void)b, (void)c, (void)d, (void)e, (void)f, (void)g, (void)h, (void)i, (void)j, (void)k, (void)l;
 }
@@ -110,6 +112,7 @@ const gfx_backend gfx_gles = {
     f_shader, f_shdel, f_pipe, f_pipedel, f_targets, f_stencil_ref, f_vp, f_sc, f_bc, f_setpipe, f_consts, f_settex, f_draw, f_clear, f_blit,
     f_present, f_qnew, f_qbegin, f_qend, f_qresult, f_qdel, f_leave, f_err,
     .view_create = f_view, .view_destroy = f_viewdel, .set_target_views = f_tviews, .texture_copy = f_tcopy,
+    .generate_mips = f_mips,
 };
 
 static d3d9_vshader *shader(const char *path, int id) {
@@ -470,6 +473,30 @@ int main(int argc, char **argv) {
                 printf("samplers: stages are not mapped to slots as Direct3D numbers them\n"), samplers_bad = 1;
             d3d9.vs = NULL, d3d9.ps = NULL;
             memset(d3d9.tex, 0, sizeof d3d9.tex);
+        }
+        /* AUTOGENMIPMAP: one level the game sees, seven the backend has, made from the first once
+         * it is filled (not again while it is unchanged); a NULL target: depth alone is drawn */
+        {
+            static d3d9_surface al;
+            static d3d9_texture at;
+            memset(&at, 0, sizeof at), memset(&al, 0, sizeof al);
+            at.type = D3D9_TEX_2D, at.w = at.h = 64, at.depth = 1, at.levels = 1, at.hw_levels = 7, at.faces = 1;
+            at.fmt = D3DFMT_A8R8G8B8, at.usage = D3DUSAGE_AUTOGENMIPMAP, at.level[0] = &al;
+            al.kind = D3D9_SURF_LEVEL, al.w = al.h = 64, al.depth = 1, al.fmt = D3DFMT_A8R8G8B8, al.tex = &at, al.pitch = 256;
+            d3d9.tex[0] = &at, d3d9.vs = vs3, d3d9.ps = ps3;
+            int mips = g_nmips;
+            d3d9_draw_prims(&dr);
+            if (g_tex_desc[at.hw & 255].levels != 7) printf("autogen: the backend's texture has %d levels, not 7\n", g_tex_desc[at.hw & 255].levels), samplers_bad = 1;
+            if (g_nmips != mips + 1) printf("autogen: the levels are not made once filled\n"), samplers_bad = 1;
+            d3d9_draw_prims(&dr);
+            if (g_nmips != mips + 1) printf("autogen: the levels are made again for nothing\n"), samplers_bad = 1;
+            d3d9.tex[0] = NULL;
+            static d3d9_surface nul;
+            nul = rt, nul.kind = D3D9_SURF_TARGET, nul.fmt = D3DFMT_NULL, nul.hw = 0;
+            d3d9.rt = &nul;
+            d3d9_draw_prims(&dr);
+            if (g_last_pd.ntargets != 0 || !g_last_pd.depth_fmt) printf("null target: not depth alone\n"), samplers_bad = 1;
+            d3d9.rt = &rt, d3d9.vs = NULL, d3d9.ps = NULL;
         }
         /* sRGB: ps3_mrt's 2D s0 and cube s1 read decoded, both its targets written encoded */
         {

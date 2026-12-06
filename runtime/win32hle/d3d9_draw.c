@@ -107,6 +107,8 @@ static int is_part(const d3d9_surface *s) {
            (s->tex->type == D3D9_TEX_CUBE || s->level > 0);
 }
 static int drawn_into(d3d9_surface *s) { return *hw_of(s) != 0; }
+/* The levels the backend's texture has: the game's, or more made from the first (AUTOGENMIPMAP). */
+static int levels_of(const d3d9_texture *t) { return t->hw_levels > t->levels ? t->hw_levels : t->levels > 0 ? t->levels : 1; }
 /* The backend's texture behind a surface that is drawn into, made on first
  * use (opaque black). */
 /* A Direct3D 9 format as the backend keeps it: the format, the swizzle a
@@ -188,7 +190,7 @@ static gfx_texture target_of(d3d9_surface *s) {
         gfx_texture_desc d = { s->w, s->h, 1, f ? f : GFX_FMT_RGBA8, GFX_USE_TARGET | GFX_USE_SAMPLED };
         d3d9_texture *t = s->kind == D3D9_SURF_LEVEL ? s->tex : NULL;
         if (t && h == &t->hw) {                /* a render-target texture: every level, and a cube's faces */
-            d.w = t->w, d.h = t->h, d.levels = t->levels > 0 ? t->levels : 1;
+            d.w = t->w, d.h = t->h, d.levels = levels_of(t);
             if (t->type == D3D9_TEX_CUBE) d.type = GFX_TEX_CUBE;
         }
         *h = g_gfx->texture_create(&d);
@@ -415,7 +417,7 @@ static d3d9_picture *picture_make(const d3d9_surface *s, uint64_t hash, int four
 /* The picture for a texture just filled whole, found or made; NULL to fill its own. */
 static d3d9_picture *picture_for(d3d9_texture *t) {
     d3d9_surface *s = t->level[0];
-    if (!hle_d3d9_pictures || t->levels != 1 || t->refills < 2 || !s->bits || s->w > PICTURE_SIDE || s->h > PICTURE_SIDE)
+    if (!hle_d3d9_pictures || levels_of(t) != 1 || t->refills < 2 || !s->bits || s->w > PICTURE_SIDE || s->h > PICTURE_SIDE)
         return NULL;
     if (t->picture_misses >= PICTURE_TRIES) {
         if (++t->picture_misses < PICTURE_TRIES + PICTURE_REST) return NULL;
@@ -443,9 +445,12 @@ void d3d9_draw_forget_texture(d3d9_texture *t) {
 static gfx_texture drawn_name(const d3d9_texture *t) { return t->picture ? t->picture->hw : t->hw; }
 static gfx_texture texture_ready(d3d9_texture *t);
 static gfx_texture sampled_texture(d3d9_texture *t) {   /* timed when there is something to fill */
-    if (!(t->usage & D3DUSAGE_RENDERTARGET) && t->hw && !t->dirty) return drawn_name(t);
+    int made = t->hw_levels > t->levels;      /* levels made from the first (AUTOGENMIPMAP) */
+    if (!(t->usage & D3DUSAGE_RENDERTARGET) && t->hw && !t->dirty && !(made && t->mips_stale)) return drawn_name(t);
+    if (made && (!t->hw || t->dirty)) t->mips_stale = 1;
     uint64_t t0 = hle_now_ns();
     gfx_texture h = texture_ready(t);
+    if (made && h && t->mips_stale && g_gfx->generate_mips) g_gfx->generate_mips(h), t->mips_stale = 0;
     hle_perf.texture_ns += hle_now_ns() - t0, hle_perf.textures++;
     return h;
 }
@@ -475,7 +480,7 @@ static gfx_texture faces_ready(d3d9_texture *t, int fresh) {
 static gfx_texture texture_ready_wide(d3d9_texture *t, tex_format tf) {
     int fresh = !t->hw;
     if (fresh) {
-        gfx_texture_desc d = { t->w, t->h, t->levels, tf.f, GFX_USE_SAMPLED,
+        gfx_texture_desc d = { t->w, t->h, levels_of(t), tf.f, GFX_USE_SAMPLED,
                                t->type == D3D9_TEX_CUBE ? GFX_TEX_CUBE : t->type == D3D9_TEX_VOLUME ? GFX_TEX_3D : GFX_TEX_2D, t->depth,
                                { tf.swz[0], tf.swz[1], tf.swz[2], tf.swz[3] } };
         if (!(t->hw = g_gfx->texture_create(&d))) return 0;
@@ -523,7 +528,7 @@ static gfx_texture texture_ready(d3d9_texture *t) {
         /* Made once, at the size and format it keeps, and filled again in
          * place: only what was written since. */
         int four = (hle_d3d9_upload & 1) && g_caps.rgba4 && four_bits(t->fmt);
-        gfx_texture_desc d = { t->w, t->h, t->levels, four ? GFX_FMT_RGBA4 : GFX_FMT_RGBA8, GFX_USE_SAMPLED,
+        gfx_texture_desc d = { t->w, t->h, levels_of(t), four ? GFX_FMT_RGBA4 : GFX_FMT_RGBA8, GFX_USE_SAMPLED,
                                t->type == D3D9_TEX_CUBE ? GFX_TEX_CUBE : t->type == D3D9_TEX_VOLUME ? GFX_TEX_3D : GFX_TEX_2D, t->depth };
         if (!(t->hw = g_gfx->texture_create(&d))) return 0;
         t->hw_four = four;
@@ -684,6 +689,7 @@ static gfx_stencil_face stencil_face(uint32_t fail, uint32_t zfail, uint32_t pas
 static int targets_now(gfx_texture *c) {
     int n = 1, most = g_caps.max_targets > 1 ? g_caps.max_targets : 1;
     memset(c, 0, GFX_MAX_TARGETS * sizeof *c);
+    if (d3d9.rt && d3d9.rt->fmt == D3DFMT_NULL) return 0;          /* no colour: depth alone */
     c[0] = target_of(d3d9.rt);
     for (int i = 0; i < 3 && i + 1 < most; i++) {
         d3d9_surface *s = d3d9.rt_more[i];
@@ -698,7 +704,11 @@ static int targets_now(gfx_texture *c) {
 static void targets_set(const gfx_texture *c, int n) {
     d3d9_surface *s[GFX_MAX_TARGETS] = { d3d9.rt, d3d9.rt_more[0], d3d9.rt_more[1], d3d9.rt_more[2] };
     int parts = 0;
-    for (int i = 0; i < n && i < GFX_MAX_TARGETS; i++) parts |= c[i] && is_part(s[i]);
+    for (int i = 0; i < n && i < GFX_MAX_TARGETS; i++) {
+        parts |= c[i] && is_part(s[i]);
+        if (c[i] && s[i] && s[i]->kind == D3D9_SURF_LEVEL && s[i]->tex && s[i]->tex->hw_levels > s[i]->tex->levels)
+            s[i]->tex->mips_stale = 1;         /* drawn into: its made levels are behind */
+    }
     gfx_texture z = depth_of(d3d9.ds);
     if (!parts || !g_gfx->set_target_views) { g_gfx->set_targets(c, n, z); return; }
     gfx_view v[GFX_MAX_TARGETS] = { 0 };

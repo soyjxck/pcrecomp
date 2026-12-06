@@ -117,13 +117,19 @@ uint32_t d3d9_texture_new_kind(int type, int w, int h, int depth, int levels, in
     int full = 1, big = w > h ? w : h;
     if (depth > big) big = depth;
     for (int m = big; m > 1; m >>= 1) full++;
+    int asked = levels;
     if (levels <= 0 || levels > full) levels = full;
     if (levels > D3D9_MAX_LEVELS) levels = D3D9_MAX_LEVELS;
-    if (usage & D3DUSAGE_RENDERTARGET) levels = 1;
+    int hw_levels = levels;
+    /* AUTOGENMIPMAP: the game sees one level, the backend has them all, made from it; a target
+     * asked for every level (0) keeps one (a chain no draw fills), asked for more it has them */
+    if (usage & D3DUSAGE_AUTOGENMIPMAP) levels = 1;
+    else if ((usage & D3DUSAGE_RENDERTARGET) && asked <= 0) levels = hw_levels = 1;
     if ((usage & D3DUSAGE_RENDERTARGET) && !d3d9_draw_format_ok(fmt, 1)) return 0;     /* a target the backend cannot draw into */
     d3d9_texture *t = calloc(1, sizeof *t);
     if (!t) return 0;
     t->type = type, t->w = w, t->h = h, t->depth = depth, t->levels = levels, t->fmt = fmt, t->usage = usage, t->pool = pool;
+    t->hw_levels = hw_levels, t->mips_stale = 1;
     t->faces = type == D3D9_TEX_CUBE ? 6 : 1;
     t->self = object_new(type == D3D9_TEX_CUBE ? g_vt_cube : type == D3D9_TEX_VOLUME ? g_vt_voltex : g_vt_tex, t);
     int ok = t->self != 0;
@@ -364,7 +370,11 @@ static void t_GetLOD(void) { RET(0, 1); }
 static void t_GetLevelCount(void) { RET(((d3d9_texture *)HOSTP(A32(0)))->levels, 1); }
 static void t_SetAutoGenFilterType(void) { RET(D3D_OK, 2); }
 static void t_GetAutoGenFilterType(void) { RET(D3DTEXF_LINEAR, 1); }
-static void t_GenerateMipSubLevels(void) { RETV(1); }
+static void t_GenerateMipSubLevels(void) {
+    d3d9_texture *t = d3d9_texture_of(A32(0));
+    if (t) t->mips_stale = 1;
+    RETV(1);
+}
 static void t_GetLevelDesc(void) {             /* (this, level, &desc) */
     d3d9_texture *t = HOSTP(A32(0));
     if (A32(1) >= (uint32_t)t->levels || !A32(2)) RET(D3DERR_INVALIDCALL, 3);
@@ -933,8 +943,9 @@ static void dv_CreateIndexBuffer(void) {       /* (this, bytes, usage, format, p
 static uint32_t lone_surface(int kind, int w, int h, int fmt, int usage, int pool, uint32_t out) {
     if (!out) return D3DERR_INVALIDCALL;
     MEM32(out) = 0;
-    if (w <= 0 || h <= 0 || (kind == D3D9_SURF_DEPTH ? !is_depth(fmt) : !d3d9_fmt_known(fmt))) return D3DERR_INVALIDCALL;
-    if (kind == D3D9_SURF_TARGET && !d3d9_draw_format_ok(fmt, 1)) return D3DERR_NOTAVAILABLE;
+    int null_rt = kind == D3D9_SURF_TARGET && fmt == D3DFMT_NULL;            /* depth alone is drawn with it */
+    if (w <= 0 || h <= 0 || (kind == D3D9_SURF_DEPTH ? !is_depth(fmt) : !d3d9_fmt_known(fmt) && !null_rt)) return D3DERR_INVALIDCALL;
+    if (kind == D3D9_SURF_TARGET && !null_rt && !d3d9_draw_format_ok(fmt, 1)) return D3DERR_NOTAVAILABLE;
     d3d9_surface *s = surface_new(kind, w, h, fmt, usage, pool);
     if (!s) return D3DERR_OUTOFVIDEOMEMORY;
     MEM32(out) = s->self;
@@ -1496,7 +1507,8 @@ static void d3_CheckDeviceFormat(void) {       /* (this, adapter, device, adapte
     if (use & D3DUSAGE_DEPTHSTENCIL)                    /* a depth buffer; as a texture, those that can be read */
         ok = ok && is_depth(fmt) && (A32(5) != D3DRTYPE_TEXTURE || d3d9_depth_texture_fmt(fmt));
     else if (use & D3DUSAGE_RENDERTARGET)                                  /* not into cubes or volumes */
-        ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE && d3d9_draw_format_ok(fmt, 1);
+        ok = ok && A32(5) != D3DRTYPE_VOLUMETEXTURE && A32(5) != D3DRTYPE_CUBETEXTURE &&
+             (d3d9_draw_format_ok(fmt, 1) || (fmt == D3DFMT_NULL && A32(5) == D3DRTYPE_SURFACE));
     else ok = ok && d3d9_fmt_known(fmt) && d3d9_draw_format_ok(fmt, 0);
     RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
 }

@@ -38,7 +38,9 @@ enum {                          /* D3DFORMAT */
     D3DFMT_DXT1 = 0x31545844, D3DFMT_DXT2 = 0x32545844, D3DFMT_DXT3 = 0x33545844, D3DFMT_DXT4 = 0x34545844,
     D3DFMT_DXT5 = 0x35545844, D3DFMT_ATI1 = 0x31495441, D3DFMT_ATI2 = 0x32495441,
     /* depth textures read as they are (the vendors' four-character codes) */
-    D3DFMT_INTZ = 0x5A544E49, D3DFMT_DF24 = 0x34324644, D3DFMT_DF16 = 0x36314644
+    D3DFMT_INTZ = 0x5A544E49, D3DFMT_DF24 = 0x34324644, D3DFMT_DF16 = 0x36314644,
+    /* a render target of no colour: depth alone is drawn (shadow maps) */
+    D3DFMT_NULL = 0x4C4C554E
 };
 /* A depth format a texture may have (D3DUSAGE_DEPTHSTENCIL); compared: a shadow map read through a comparison. */
 static inline int d3d9_depth_texture_fmt(int fmt) {
@@ -148,6 +150,8 @@ struct d3d9_texture {
      * texture's and a volume's are level[0..levels) */
     d3d9_surface *level[6 * D3D9_MAX_LEVELS];
     int dirty;                  /* some level is */
+    int hw_levels;              /* the backend's levels: past `levels` they are made from the first (D3DUSAGE_AUTOGENMIPMAP) */
+    int mips_stale;             /* those made levels are behind the first */
     gfx_texture hw;             /* the backend's copy (a render target's: its level's surface's); 0 until first drawn with */
     int hw_four;                /* the backend holds it as four bits a channel */
     struct d3d9_picture *picture;      /* drawn with a picture the backend has already (d3d9_draw.c), not with hw */

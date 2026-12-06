@@ -1373,10 +1373,12 @@ static void vk_set_target_views(const gfx_view *color, int n, gfx_view depth) {
         if (!g_want.tw) g_want.tw = z->w, g_want.th = z->h;
     }
 }
-/* The size drawn into: the views', else the first target's. */
+/* The size drawn into: the views', else the first target's, else the depth buffer's. */
 static void target_size(const tex_t *c, int *w, int *h) {
+    tex_t *z = c ? NULL : T(g_want.depth);
     if (g_want.tw) *w = g_want.tw, *h = g_want.th;
-    else *w = c ? c->w : 1, *h = c ? c->h : 1;
+    else if (c) *w = c->w, *h = c->h;
+    else *w = z ? z->w : 1, *h = z ? z->h : 1;
 }
 static void vk_set_stencil_ref(unsigned ref) { g_want.stencil_ref = ref & 255; }
 static void vk_set_viewport(int x, int y, int w, int h, float zn, float zf) {
