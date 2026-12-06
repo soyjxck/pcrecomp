@@ -388,6 +388,15 @@ typedef struct gfx_backend {
     /* A box of texels as they are, between textures of formats of one size (CopySubresourceRegion). */
     void (*texture_copy)(gfx_texture from, int level, int layer, int x, int y, gfx_texture to, int tlevel, int tlayer,
                          int tx, int ty, int w, int h);
+    /* Bytes between buffers, as they are on the GPU (CopyResource of buffers). */
+    void (*buffer_copy)(gfx_buffer from, size_t from_offset, gfx_buffer to, size_t to_offset, size_t size);
+    /* Each level of a texture made from the one before, filtered (GenerateMips). */
+    void (*generate_mips)(gfx_texture t);
+    /* What the GPU drew or wrote, read back as it is stored (both wait for the GPU): a box of a
+     * level's layer (a 3D texture's slice) in rows of row_bytes (a compressed format's: rows of
+     * blocks; a depth texture's: its depth); a buffer's bytes. -1 where this backend cannot. */
+    int  (*texture_read_raw)(gfx_texture t, int level, int layer, int x, int y, int w, int h, void *out, int row_bytes);
+    int  (*buffer_read)(gfx_buffer b, size_t offset, size_t size, void *out);
 } gfx_backend;
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */

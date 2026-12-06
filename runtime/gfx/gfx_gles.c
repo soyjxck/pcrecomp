@@ -1228,6 +1228,48 @@ static void gl_set_target_views(const gfx_view *color, int n, gfx_view depth) {
     view_t *z = SLOT(g_views, g_nviews, depth);
     g_want.ncolor = n, g_want.depth = z ? z->t : 0, g_want.part[GFX_MAX_TARGETS] = z ? z->part : 0;
 }
+static void gl_buffer_copy(gfx_buffer fh, size_t fo, gfx_buffer th, size_t to, size_t size) {
+    buf_t *f = B(fh), *t = B(th);
+    if (!f || !t || f == t || !size || (t->size && to + size > t->size) || !enter()) return;
+    glBindBuffer(GL_COPY_READ_BUFFER, f->name), glBindBuffer(GL_COPY_WRITE_BUFFER, t->name);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, (GLintptr)fo, (GLintptr)to, (GLsizeiptr)size);
+}
+static void gl_generate_mips(gfx_texture h) {
+    tex_t *t = T(h);
+    if (!t || t->rb || t->levels < 2 || gfx_format_compressed(t->fmt) || gfx_format_is_depth(t->fmt) || gfx_format_integer(t->fmt) ||
+        !enter())
+        return;
+    bind_tex_as(0, t->kind, t->name);
+    if (g_active_unit != 0) glActiveTexture(GL_TEXTURE0), g_active_unit = 0;
+    if (t->vbase != 0 || t->vtop != t->levels - 1) {          /* every level, not a view's */
+        glTexParameteri(t->target, GL_TEXTURE_BASE_LEVEL, 0), glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, t->levels - 1);
+        t->vbase = 0, t->vtop = t->levels - 1;
+    }
+    glGenerateMipmap(t->target);
+}
+/* Read back through a framebuffer of the level and layer: the formats GL reads as they are kept. */
+static int gl_texture_read_raw(gfx_texture h, int level, int layer, int x, int y, int w, int hh, void *out, int row_bytes) {
+    tex_t *t = T(h);
+    if (!t || t->rb || gfx_format_compressed(t->fmt) || gfx_format_is_depth(t->fmt) || !g_glfmt[t->fmt].fmt || !enter()) return -1;
+    int block, bytes = gfx_format_bytes(t->fmt, &block);
+    int part[GFX_MAX_TARGETS + 1] = { (level & 255) | (layer << 8) };
+    bind_fbo(fbo_parts(&h, 1, 0, part));
+    while (glGetError() != GL_NO_ERROR) {}
+    glPixelStorei(GL_PACK_ROW_LENGTH, bytes ? row_bytes / bytes : 0);
+    glReadPixels(x, y, w, hh, g_glfmt[t->fmt].fmt, g_glfmt[t->fmt].type, out);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    return glGetError() == GL_NO_ERROR ? 0 : -1;
+}
+static int gl_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
+    buf_t *b = B(h);
+    if (!b || !size || (b->size && off + size > b->size) || !enter()) return -1;
+    glBindBuffer(GL_COPY_READ_BUFFER, b->name);
+    void *p = glMapBufferRange(GL_COPY_READ_BUFFER, (GLintptr)off, (GLsizeiptr)size, GL_MAP_READ_BIT);
+    if (!p) return -1;
+    memcpy(out, p, size);
+    glUnmapBuffer(GL_COPY_READ_BUFFER);
+    return 0;
+}
 static void gl_texture_copy(gfx_texture fh, int level, int layer, int x, int y, gfx_texture th, int tlevel, int tlayer,
                             int tx, int ty, int w, int h) {
     tex_t *from = T(fh), *to = T(th);
@@ -1527,5 +1569,6 @@ const gfx_backend gfx_gles = {
     gl_query_create, gl_query_begin, gl_query_end, gl_query_result, gl_query_destroy,
     gl_leave, gl_last_error,
     gl_buffer_create_use, gl_layout_create, gl_view_create, gl_view_destroy, gl_bind_uniform, gl_bind_sampled, gl_bind_storage,
-    gl_bind_image, gl_compute_create, gl_dispatch, gl_set_target_views, gl_texture_copy,
+    gl_bind_image, gl_compute_create, gl_dispatch, gl_set_target_views, gl_texture_copy, gl_buffer_copy, gl_generate_mips,
+    gl_texture_read_raw, gl_buffer_read,
 };

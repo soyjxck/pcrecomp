@@ -11,9 +11,9 @@
  *
  * Vtables come from the SDK's method order (d3d11_vtables.h); a method not
  * done here says its name once and returns E_NOTIMPL (d3d11_com.h). Not done
- * yet: deferred contexts, class linkage, counters, shared resources, reading
- * back what the GPU drew (staging copies of GPU textures stay as they were),
- * stream output, tessellation, multisampling (one sample is made).
+ * yet: deferred contexts, class linkage, counters, shared resources, stream
+ * output, tessellation, multisampling (one sample is made). A copy from the
+ * GPU into a staging resource reads back at once, waiting for the GPU.
  *
  * Built only with HLE_WITH_D3D11 (it needs d3d11_draw.c and a gfx backend).
  */
@@ -1039,8 +1039,14 @@ static void copy_sub(res_t *to, uint32_t tsub, uint32_t x, uint32_t y, uint32_t 
         else say_not_done();
         return;
     }
-    static int said;
-    if (!said++) fprintf(stderr, "[d3d11] not done: reading back what the GPU drew (a staging copy stays as it was)\n");
+    if (to->r.mem && from->r.tex) {            /* the GPU's to staging: read back, waiting for it */
+        uint32_t row, slice, off = sub_layout(&to->r, tsub, &row, &slice);
+        const d3d11_fmt *f = d3d11_format(to->r.fmt);
+        uint32_t block = f ? f->block : 1, bytes = f ? f->bytes : 4;
+        off += z * slice + y / block * row + x / block * bytes;
+        d3d11d_texture_read(&from->r, fsub, box, to->r.mem + off, row, slice);
+        return;
+    }
 }
 static void cx_CopyResource(void) {            /* (this, to, from) */
     res_t *to = res_of(A32(1)), *from = res_of(A32(2));
@@ -1073,9 +1079,9 @@ static void cx_ClearDepthStencilView(void) {   /* (this, dsv, flags, depth, sten
     if (v) d3d11d_clear_dsv(v, A32(2), z, (uint8_t)A32(4));
     RET(0, 5);
 }
-static void cx_GenerateMips(void) {
-    static int said;
-    if (!said++) fprintf(stderr, "[d3d11] not done: GenerateMips (the levels stay as written)\n");
+static void cx_GenerateMips(void) {          /* (this, view) */
+    d3d11_view *v = V(A32(1), K_SRV);
+    if (v) d3d11d_generate_mips(v->res);
     RET(0, 2);
 }
 static void cx_SetResourceMinLOD(void) { RET(0, 3); }

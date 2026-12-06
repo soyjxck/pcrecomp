@@ -26,7 +26,7 @@ static gfx_view_desc g_vd[64];
 static int g_nvd;
 static struct { gfx_buffer b; size_t off, size; gfx_view v; gfx_sampler s; } g_bind[GFX_RES_KINDS][256];
 static gfx_draw_desc g_dd;
-static int g_ndraw, g_nstream, g_nbufup, g_ncopy;
+static int g_ndraw, g_nstream, g_nbufup, g_ncopy, g_nbcopy, g_nmips, g_nbread, g_ntread, g_tread_row;
 static struct { int kind; size_t size, align, off; } g_stream;
 static size_t g_ring;
 static gfx_view g_tv[GFX_MAX_TARGETS], g_tdepth;
@@ -92,6 +92,14 @@ static void s_copy(gfx_texture a, int b, int c, int d, int e, gfx_texture f, int
     g_ncopy++;
 }
 static void s_present(gfx_texture t, int w, int h, int v) { (void)t, (void)w, (void)h, (void)v; }
+static void s_bcopy(gfx_buffer a, size_t b, gfx_buffer c, size_t d, size_t e) { (void)a, (void)b, (void)c, (void)d, (void)e; g_nbcopy++; }
+static void s_mips(gfx_texture t) { (void)t; g_nmips++; }
+static int s_tread(gfx_texture t, int l, int z, int x, int y, int w, int h, void *o, int r) {
+    (void)t, (void)l, (void)z, (void)x, (void)y, (void)w, (void)h, (void)o;
+    g_ntread++, g_tread_row = r;
+    return 0;
+}
+static int s_bread(gfx_buffer b, size_t o, size_t s, void *out) { (void)b, (void)o; memset(out, 7, s); g_nbread++; return 0; }
 static const char *s_err(void) { return ""; }
 static const gfx_backend g_stub = {
     .caps = s_caps, .texture_create = s_tex, .texture_upload = s_upload, .texture_destroy = s_texdel,
@@ -101,6 +109,7 @@ static const gfx_backend g_stub = {
     .buffer_create_use = s_buf_use, .layout_create = s_layout, .view_create = s_view, .view_destroy = s_viewdel,
     .bind_uniform = s_uniform, .bind_sampled = s_sampled, .bind_storage = s_storage, .bind_image = s_image,
     .compute_create = s_compute, .dispatch = s_dispatch, .set_target_views = s_tviews, .texture_copy = s_copy,
+    .buffer_copy = s_bcopy, .generate_mips = s_mips, .texture_read_raw = s_tread, .buffer_read = s_bread,
 };
 
 /* ---- the guest's side ---- */
@@ -351,6 +360,20 @@ int main(int argc, char **argv) {
     uint32_t box[6] = { 0, 0, 0, 16, 16, 1 };
     d3d11d_copy(rt1, 0, 4, 4, 0, arr, 2, box);
     EXPECT("a texture copy", g_ncopy, 1);
+    d3d11_resource *gpu1 = buffer(D3D11_USAGE_DEFAULT_, D3D11_BIND_SHADER_RESOURCE_, 256);
+    d3d11_resource *gpu2 = buffer(D3D11_USAGE_DEFAULT_, D3D11_BIND_SHADER_RESOURCE_, 256);
+    d3d11_resource *stg = buffer(D3D11_USAGE_STAGING_, 0, 256);
+    stg->mem = calloc(1, 256);
+    d3d11d_copy(gpu2, 0, 0, 0, 0, gpu1, 0, NULL);
+    EXPECT("a buffer copied on the GPU", g_nbcopy, 1);
+    uint32_t bbox[6] = { 16, 0, 0, 48, 1, 1 };
+    d3d11d_copy(stg, 0, 8, 0, 0, gpu1, 0, bbox);
+    EXPECT("a buffer read back into a staging one", g_nbread * 1000 + stg->mem[8] * 10 + stg->mem[40] + stg->mem[7], 1070);
+    d3d11d_generate_mips(albedo);
+    EXPECT("GenerateMips", g_nmips, 1);
+    static uint8_t back[640 * 360 * 4];
+    EXPECT("a target read back", d3d11d_texture_read(rt0, 0, NULL, back, 640 * 4, 640 * 360 * 4), 0);
+    EXPECT("its rows", g_ntread * 10000 + g_tread_row, 10000 + 640 * 4);
 
     /* ---- every pipeline's stages, for glslangValidator ---- */
     for (int i = 0; i < g_npd; i++) {

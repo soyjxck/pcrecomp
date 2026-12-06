@@ -15,9 +15,9 @@
  * ring each frame it is used in, its CPU copy being the truth.
  *
  * Not done yet: typed buffer views (Buffer<T>, texel buffers), stream
- * output, hull and domain shaders, multisampling, GenerateMips, copies of
- * buffers on the GPU and reads back from it, more than the backend's
- * targets (four), instance step rates above one.
+ * output, hull and domain shaders, multisampling, more than the backend's
+ * targets (four), instance step rates above one. Reads back from the GPU
+ * wait for it.
  */
 #ifdef HLE_WITH_D3D11                          /* (it needs a gfx backend: runtime/gfx) */
 #include <stdio.h>
@@ -98,7 +98,6 @@ int d3d11d_resource_create(d3d11_resource *r, const d3d11_init *init) {
     else d.type = GFX_TEX_2D, d.layers = r->layers > 1 ? (int)r->layers : 0;
     if (f->flags & D3D11F_NO_ALPHA) d.swizzle[3] = GFX_SWZ_ONE;
     if (f->flags & D3D11F_ALPHA8) d.swizzle[0] = d.swizzle[1] = d.swizzle[2] = GFX_SWZ_ZERO, d.swizzle[3] = GFX_SWZ_R;
-    if (r->misc & D3D11_MISC_GENERATE_MIPS_) SAID("GenerateMips is not done: its levels stay as written\n");
     r->tex = g_gfx->texture_create(&d);
     if (!r->tex) { fprintf(stderr, "[d3d11] a %ux%u texture of DXGI format %u was not made\n", r->w, r->h, r->fmt); return -1; }
     if (init) {
@@ -718,8 +717,14 @@ void d3d11d_copy(d3d11_resource *to, uint32_t tsub, uint32_t x, uint32_t y, uint
         if (to->dim != D3D11_DIM_BUFFER || from->dim != D3D11_DIM_BUFFER || b <= a || a >= from->size || x >= to->size) return;
         if (b > from->size) b = from->size;
         if (b - a > to->size - x) b = a + (to->size - x);
-        if (from->mem) d3d11d_buffer_write(to, x, b - a, from->mem + a);
-        else SAID("buffer copies from what the GPU wrote are not done yet\n");
+        if (from->mem) { d3d11d_buffer_write(to, x, b - a, from->mem + a); return; }   /* the CPU's copy is the truth */
+        size_t off;
+        gfx_buffer fb = buffer_now(from, &off);
+        if (!fb) return;
+        if (to->buf && g_gfx->buffer_copy) g_gfx->buffer_copy(fb, off + a, to->buf, x, b - a);
+        else if (to->mem && g_gfx->buffer_read) {      /* to a staging buffer: read back, waiting for the GPU */
+            if (g_gfx->buffer_read(fb, off + a, b - a, to->mem + x) != 0) SAID("a buffer was not read back\n");
+        } else SAID("buffer copies on the GPU are not done by this backend\n");
         return;
     }
     if (!to->tex || !from->tex) { SAID("copies to and from staging textures are not done yet\n"); return; }
@@ -731,6 +736,30 @@ void d3d11d_copy(d3d11_resource *to, uint32_t tsub, uint32_t x, uint32_t y, uint
         g_gfx->texture_copy(from->tex, (int)fl, (int)(from->dim == D3D11_DIM_TEXTURE3D ? z0 + k : fa), (int)x0, (int)y0, to->tex, (int)tl,
                             (int)(to->dim == D3D11_DIM_TEXTURE3D ? z + k : ta), (int)x, (int)y, (int)w, (int)h);
 }
+void d3d11d_generate_mips(d3d11_resource *r) {
+    if (!g_gfx || !r || !r->tex) return;
+    if (g_gfx->generate_mips) g_gfx->generate_mips(r->tex);
+    else SAID("GenerateMips is not done by this backend\n");
+}
+/* What the GPU drew into a subresource (a box of it: left, top, front, right, bottom, back),
+ * read back into rows of row_pitch and slices of slice_pitch, waiting for the GPU. */
+int d3d11d_texture_read(d3d11_resource *r, uint32_t sub, const uint32_t *box, uint8_t *out, uint32_t row_pitch, uint32_t slice_pitch) {
+    if (!g_gfx || !r || !r->tex || !g_gfx->texture_read_raw) return -1;
+    uint32_t levels = max1(r->levels), level = sub % levels, layer = sub / levels;
+    uint32_t w = level_size(r->w, level), h = r->dim == D3D11_DIM_TEXTURE1D ? 1 : level_size(r->h, level);
+    uint32_t d = r->dim == D3D11_DIM_TEXTURE3D ? level_size(r->depth, level) : 1;
+    uint32_t x0 = 0, y0 = 0, z0 = 0, x1 = w, y1 = h, z1 = d;
+    if (box) x0 = box[0], y0 = box[1], z0 = box[2], x1 = box[3] < w ? box[3] : w, y1 = box[4] < h ? box[4] : h, z1 = box[5] < d ? box[5] : d;
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1) return -1;
+    for (uint32_t z = z0; z < z1; z++)
+        if (g_gfx->texture_read_raw(r->tex, (int)level, (int)(r->dim == D3D11_DIM_TEXTURE3D ? z : layer), (int)x0, (int)y0, (int)(x1 - x0),
+                                    (int)(y1 - y0), out + (size_t)(z - z0) * slice_pitch, (int)row_pitch) != 0) {
+            SAID("a texture of gfx format %d was not read back\n", (int)texture_format(r->fmt, r->bind));
+            return -1;
+        }
+    return 0;
+}
+
 /* ---- queries: occlusion counts through the backend ---- */
 uint32_t d3d11d_query_new(void) { return g_gfx && g_caps.queries && g_gfx->query_create ? g_gfx->query_create() : 0; }
 void d3d11d_query_begin(uint32_t q) { if (g_gfx && q) g_gfx->query_begin(q); }

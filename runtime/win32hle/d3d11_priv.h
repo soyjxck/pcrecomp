@@ -254,6 +254,10 @@ void d3d11d_clear_dsv(d3d11_view *v, unsigned flags, float depth, uint8_t stenci
 void d3d11d_copy(d3d11_resource *to, uint32_t tsub, uint32_t x, uint32_t y, uint32_t z, d3d11_resource *from, uint32_t fsub,
                  const uint32_t *box);
 void d3d11d_present(d3d11_resource *back, int sync_interval);
+void d3d11d_generate_mips(d3d11_resource *r);
+/* What the GPU drew into a subresource (box NULL: all of it), read back into rows and slices of
+ * those pitches; it waits for the GPU. 0 if it was read. */
+int  d3d11d_texture_read(d3d11_resource *r, uint32_t sub, const uint32_t *box, uint8_t *out, uint32_t row_pitch, uint32_t slice_pitch);
 uint32_t d3d11d_query_new(void);                        /* an occlusion query (0: none: everything is seen) */
 void d3d11d_query_begin(uint32_t q);
 void d3d11d_query_end(uint32_t q);

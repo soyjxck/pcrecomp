@@ -347,8 +347,9 @@ static void buffer_barrier(void) {
 /* Room in this frame's ring, in its current buffer or the next. */
 static int make_buffer(VkDeviceSize size, VkBufferUsageFlags use, VkMemoryPropertyFlags want, VkBuffer *b, VkDeviceMemory *m, void **map);
 static gfx_buffer stream_handle(VkBuffer b);
-static const VkBufferUsageFlags g_ring_use[R_KINDS] = { VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
+static const VkBufferUsageFlags g_ring_use[R_KINDS] = {         /* (each may be copied from: a dynamic buffer's contents) */
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT };
 static int chunk_make(int k, chunk_t *c) {
     void *map = NULL;
     if (make_buffer(g_ring_size[k], g_ring_use[k], VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1534,6 +1535,77 @@ static void vk_texture_copy(gfx_texture fh, int level, int layer, int x, int y, 
     vkCmdCopyImage(cmd(), from->img, from->layout, to->img, to->layout, 1, &c);
 }
 
+static void vk_buffer_copy(gfx_buffer fh, size_t fo, gfx_buffer th, size_t to, size_t size) {
+    buf_t *f = B(fh), *t = B(th);
+    if (!f || !t || f == t || !size || (f->size && fo + size > f->size) || to + size > t->size) return;
+    end_pass();
+    buffer_barrier();
+    VkBufferCopy c = { fo, to, size };
+    vkCmdCopyBuffer(cmd(), f->buf, t->buf, 1, &c);
+    buffer_barrier();
+}
+/* Each level blitted from the one before, the whole image in GENERAL layout. */
+static void vk_generate_mips(gfx_texture h) {
+    tex_t *t = T(h);
+    if (!t || t->levels < 2 || (t->use & GFX_USE_DEPTH) || gfx_format_compressed(t->gfmt)) return;
+    to_layout(t, VK_IMAGE_LAYOUT_GENERAL);
+    uint32_t layers = t->type == GFX_TEX_3D ? 1 : (uint32_t)t->layers;
+    VkFilter filter = gfx_format_integer(t->gfmt) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
+    for (int l = 1; l < t->levels; l++) {
+        int sw = t->w >> (l - 1), sh = t->h >> (l - 1), sd = t->depth >> (l - 1), dw = t->w >> l, dh = t->h >> l, dd = t->depth >> l;
+        VkImageBlit b = { { t->aspect, (uint32_t)l - 1, 0, layers }, { { 0, 0, 0 }, { sw ? sw : 1, sh ? sh : 1, sd ? sd : 1 } },
+                          { t->aspect, (uint32_t)l, 0, layers }, { { 0, 0, 0 }, { dw ? dw : 1, dh ? dh : 1, dd ? dd : 1 } } };
+        vkCmdBlitImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
+        vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    buffer_barrier();                          /* (then read by shaders, in whatever layout it is kept) */
+}
+static int vk_texture_read_raw(gfx_texture h, int level, int layer, int x, int y, int w, int hh, void *out, int row_bytes) {
+    tex_t *t = T(h);
+    int block, bytes = t ? gfx_format_bytes(t->gfmt, &block) : 0;
+    if (!t || !bytes || level < 0 || level >= t->levels || w <= 0 || hh <= 0 || t->gfmt == GFX_FMT_D32FS8) return -1;
+    if (t->gfmt == GFX_FMT_D16) bytes = 2;
+    int rows = (hh + block - 1) / block, tight = (w + block - 1) / block * bytes;
+    VkDeviceSize n = (VkDeviceSize)tight * (VkDeviceSize)rows;
+    VkBuffer b;
+    VkDeviceMemory m;
+    void *map;
+    if (make_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b, &m, &map) != 0)
+        return -1;
+    to_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    int z = t->type == GFX_TEX_3D ? layer : 0, a = t->type == GFX_TEX_3D ? 0 : layer;
+    VkBufferImageCopy c = { 0, 0, 0, { t->view_s ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, (uint32_t)level, (uint32_t)a, 1 }, { x, y, z },
+                            { (uint32_t)w, (uint32_t)hh, 1 } };
+    vkCmdCopyImageToBuffer(cmd(), t->img, t->layout, b, 1, &c);
+    buffer_barrier();
+    submit_and_wait();
+    for (int r = 0; r < rows; r++) memcpy((uint8_t *)out + (size_t)r * (size_t)row_bytes, (const uint8_t *)map + (size_t)r * (size_t)tight,
+                                          (size_t)(tight < row_bytes ? tight : row_bytes));
+    vkDestroyBuffer(g_dev, b, NULL);
+    vkFreeMemory(g_dev, m, NULL);
+    return 0;
+}
+static int vk_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
+    buf_t *s = B(h);
+    if (!s || !size || (s->size && off + size > s->size)) return -1;
+    VkBuffer b;
+    VkDeviceMemory m;
+    void *map;
+    if (make_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b, &m, &map) != 0)
+        return -1;
+    end_pass();
+    buffer_barrier();
+    VkBufferCopy c = { off, 0, size };
+    vkCmdCopyBuffer(cmd(), s->buf, b, 1, &c);
+    buffer_barrier();
+    submit_and_wait();
+    memcpy(out, map, size);
+    vkDestroyBuffer(g_dev, b, NULL);
+    vkFreeMemory(g_dev, m, NULL);
+    return 0;
+}
+
 /* A swapchain image's layout change (they are not textures of ours). */
 static void swap_layout(VkImage img, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -1635,6 +1707,7 @@ const gfx_backend gfx_vulkan = {
     vk_query_create, vk_query_begin, vk_query_end, vk_query_result, vk_query_destroy,
     vk_leave, vk_last_error,
     vk_buffer_create_use, vk_layout_create, vk_view_create, vk_view_destroy, vk_bind_uniform, vk_bind_sampled, vk_bind_storage,
-    vk_bind_image, vk_compute_create, vk_dispatch, vk_set_target_views, vk_texture_copy,
+    vk_bind_image, vk_compute_create, vk_dispatch, vk_set_target_views, vk_texture_copy, vk_buffer_copy, vk_generate_mips,
+    vk_texture_read_raw, vk_buffer_read,
 };
 #endif /* GFX_WITH_VULKAN */
