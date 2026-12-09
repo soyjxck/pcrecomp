@@ -20,7 +20,9 @@
  * and keep z as Direct3D's (0..1).
  *
  * Built with GFX_WITH_VULKAN (and linked with vulkan, glslang and its SPIRV
- * and SPIRV-Tools libraries); without it this file is empty.
+ * and SPIRV-Tools libraries); without it this file is empty. The commands
+ * are looked up (below), so a host with no Vulkan library to link (a games
+ * console) builds it with GFX_VULKAN_SDL_LOADER and links glslang only.
  */
 #ifdef GFX_WITH_VULKAN
 #ifndef _GNU_SOURCE
@@ -30,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -66,6 +69,96 @@ static uint32_t g_max_push = 32;               /* descriptors a push set may hol
 static uint64_t g_sampled, g_targets;          /* the formats the device samples and draws into, a bit each */
 static int g_open;
 
+/* ---- the Vulkan commands ----
+ * Looked up, not linked: every command is called through a pointer of this
+ * file's (p_vkCmdDraw for vkCmdDraw), filled when the backend opens: the
+ * device's from vkGetDeviceProcAddr, so they go to the driver with no loader
+ * in between. vkGetInstanceProcAddr is the loader's export, or, where the
+ * driver is linked into the program and there is no loader (a games console:
+ * GFX_VULKAN_SDL_LOADER), the driver's own, which SDL's video driver for that
+ * console hands out. A command missing from these lists does not compile
+ * (VK_NO_PROTOTYPES). */
+#define VK_GLOBAL_COMMANDS(X) X(vkCreateInstance)
+#define VK_INSTANCE_COMMANDS(X) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceFeatures2) \
+    X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) \
+    X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkCreateDevice) X(vkGetDeviceProcAddr)
+#define VK_DEVICE_COMMANDS(X) X(vkAllocateCommandBuffers) X(vkAllocateMemory) \
+    X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginQuery) \
+    X(vkCmdBeginRendering) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) \
+    X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+    X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDispatch) \
+    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndQuery) X(vkCmdEndRendering) X(vkCmdFillBuffer) \
+    X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetPrimitiveTopology) X(vkCmdSetScissor) \
+    X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateBufferView) \
+    X(vkCreateCommandPool) X(vkCreateComputePipelines) X(vkCreateDescriptorSetLayout) X(vkCreateFence) \
+    X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreatePipelineLayout) \
+    X(vkCreateQueryPool) X(vkCreateSampler) X(vkCreateSemaphore) X(vkCreateShaderModule) \
+    X(vkDestroyBuffer) X(vkDestroyBufferView) X(vkDestroyImage) X(vkDestroyImageView) \
+    X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkDeviceWaitIdle) \
+    X(vkEndCommandBuffer) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) \
+    X(vkGetImageMemoryRequirements) X(vkGetQueryPoolResults) X(vkMapMemory) \
+    X(vkQueueSubmit) X(vkResetCommandBuffer) X(vkResetFences) X(vkResetQueryPool) \
+    X(vkWaitForFences)
+/* Only with a window: the surface's (VK_KHR_surface) and the swapchain's
+ * (VK_KHR_swapchain), which a headless instance and device do not have. */
+#define VK_SURFACE_COMMANDS(X) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
+    X(vkGetPhysicalDeviceSurfacePresentModesKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR)
+#define VK_SWAPCHAIN_COMMANDS(X) X(vkAcquireNextImageKHR) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) \
+    X(vkGetSwapchainImagesKHR) X(vkQueuePresentKHR)
+#define VK_POINTER(f) static PFN_##f p_##f;
+VK_GLOBAL_COMMANDS(VK_POINTER)
+VK_INSTANCE_COMMANDS(VK_POINTER)
+VK_DEVICE_COMMANDS(VK_POINTER)
+VK_SURFACE_COMMANDS(VK_POINTER)
+VK_SWAPCHAIN_COMMANDS(VK_POINTER)
+#undef VK_POINTER
+#ifndef GFX_VULKAN_SDL_LOADER
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *name);
+#endif
+static PFN_vkGetInstanceProcAddr g_gipa;
+/* Fills one list's pointers; 0, or -1 with the first that is missing in g_error. */
+#define VK_LOOKUP(f) if (!(p_##f = (PFN_##f)get(owner, #f)) && !missing) missing = #f;
+static int vk_commands_global(void) {
+#ifdef GFX_VULKAN_SDL_LOADER
+    /* (headless there is no window, and SDL's video may not be up yet) */
+    if (!SDL_WasInit(SDL_INIT_VIDEO) && SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        snprintf(g_error, sizeof g_error, "SDL: %s", SDL_GetError());
+        return -1;
+    }
+    if (SDL_Vulkan_LoadLibrary(NULL) != 0) { snprintf(g_error, sizeof g_error, "no Vulkan: %s", SDL_GetError()); return -1; }
+    g_gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+#else
+    g_gipa = vkGetInstanceProcAddr;
+#endif
+    if (!g_gipa) { snprintf(g_error, sizeof g_error, "no vkGetInstanceProcAddr"); return -1; }
+    const char *missing = NULL;
+    VkInstance owner = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr get = g_gipa;
+    VK_GLOBAL_COMMANDS(VK_LOOKUP)
+    if (missing) { snprintf(g_error, sizeof g_error, "the Vulkan library has no %s", missing); return -1; }
+    return 0;
+}
+static int vk_commands_instance(VkInstance owner) {
+    const char *missing = NULL;
+    PFN_vkGetInstanceProcAddr get = g_gipa;
+    VK_INSTANCE_COMMANDS(VK_LOOKUP)
+    if (g_win) { VK_SURFACE_COMMANDS(VK_LOOKUP) }
+    if (missing) { snprintf(g_error, sizeof g_error, "the Vulkan instance has no %s", missing); return -1; }
+    return 0;
+}
+static int vk_commands_device(VkDevice owner) {
+    const char *missing = NULL;
+    PFN_vkGetDeviceProcAddr get = p_vkGetDeviceProcAddr;
+    VK_DEVICE_COMMANDS(VK_LOOKUP)
+    if (g_surface) { VK_SWAPCHAIN_COMMANDS(VK_LOOKUP) }
+    if (missing) { snprintf(g_error, sizeof g_error, "the Vulkan device has no %s", missing); return -1; }
+    return 0;
+}
+#undef VK_LOOKUP
+
+
 /* ---- the swapchain ---- */
 static VkSwapchainKHR g_swap;
 static VkFormat g_swap_fmt;
@@ -86,17 +179,17 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags w
     if (t < 0) return VK_NULL_HANDLE;
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, (uint32_t)t };
     VkDeviceMemory m = VK_NULL_HANDLE;
-    if (vkAllocateMemory(g_dev, &ai, NULL, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (p_vkAllocateMemory(g_dev, &ai, NULL, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
     return m;
 }
 static int make_buffer(VkDeviceSize size, VkBufferUsageFlags use, VkMemoryPropertyFlags want, VkBuffer *b, VkDeviceMemory *m, void **map) {
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, use, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
-    if (vkCreateBuffer(g_dev, &bi, NULL, b) != VK_SUCCESS) return -1;
+    if (p_vkCreateBuffer(g_dev, &bi, NULL, b) != VK_SUCCESS) return -1;
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(g_dev, *b, &req);
-    if ((*m = allocate(req, want)) == VK_NULL_HANDLE) { vkDestroyBuffer(g_dev, *b, NULL); return -1; }
-    vkBindBufferMemory(g_dev, *b, *m, 0);
-    if (map && vkMapMemory(g_dev, *m, 0, size, 0, map) != VK_SUCCESS) return -1;
+    p_vkGetBufferMemoryRequirements(g_dev, *b, &req);
+    if ((*m = allocate(req, want)) == VK_NULL_HANDLE) { p_vkDestroyBuffer(g_dev, *b, NULL); return -1; }
+    p_vkBindBufferMemory(g_dev, *b, *m, 0);
+    if (map && p_vkMapMemory(g_dev, *m, 0, size, 0, map) != VK_SUCCESS) return -1;
     return 0;
 }
 
@@ -139,18 +232,18 @@ static void bury_now(frame_t *f) {
         dead_t *d = &f->dead[i];
         switch (d->kind) {
         case DEAD_IMAGE:
-            if (d->c) vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->c, NULL);
-            vkDestroyImage(g_dev, (VkImage)(uintptr_t)d->a, NULL);
-            vkFreeMemory(g_dev, (VkDeviceMemory)(uintptr_t)d->b, NULL);
+            if (d->c) p_vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->c, NULL);
+            p_vkDestroyImage(g_dev, (VkImage)(uintptr_t)d->a, NULL);
+            p_vkFreeMemory(g_dev, (VkDeviceMemory)(uintptr_t)d->b, NULL);
             break;
         case DEAD_BUFFER:
-            vkDestroyBuffer(g_dev, (VkBuffer)(uintptr_t)d->a, NULL);
-            vkFreeMemory(g_dev, (VkDeviceMemory)(uintptr_t)d->b, NULL);
+            p_vkDestroyBuffer(g_dev, (VkBuffer)(uintptr_t)d->a, NULL);
+            p_vkFreeMemory(g_dev, (VkDeviceMemory)(uintptr_t)d->b, NULL);
             break;
-        case DEAD_PIPELINE: vkDestroyPipeline(g_dev, (VkPipeline)(uintptr_t)d->a, NULL); break;
-        case DEAD_SHADER: vkDestroyShaderModule(g_dev, (VkShaderModule)(uintptr_t)d->a, NULL); break;
-        case DEAD_VIEW: vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->a, NULL); break;
-        case DEAD_BUFVIEW: vkDestroyBufferView(g_dev, (VkBufferView)(uintptr_t)d->a, NULL); break;
+        case DEAD_PIPELINE: p_vkDestroyPipeline(g_dev, (VkPipeline)(uintptr_t)d->a, NULL); break;
+        case DEAD_SHADER: p_vkDestroyShaderModule(g_dev, (VkShaderModule)(uintptr_t)d->a, NULL); break;
+        case DEAD_VIEW: p_vkDestroyImageView(g_dev, (VkImageView)(uintptr_t)d->a, NULL); break;
+        case DEAD_BUFVIEW: p_vkDestroyBufferView(g_dev, (VkBufferView)(uintptr_t)d->a, NULL); break;
         }
     }
     f->ndead = 0;
@@ -235,7 +328,7 @@ static VkSampler sampler_for(const gfx_sampler *s, int levels) {
     si.compareEnable = k.compare != 0;
     si.compareOp = (VkCompareOp)(k.compare ? k.compare - 1 : 0);
     VkSampler v = VK_NULL_HANDLE;
-    vkCreateSampler(g_dev, &si, NULL, &v);
+    p_vkCreateSampler(g_dev, &si, NULL, &v);
     if (g_nsamplers < 256) g_samplers[g_nsamplers].s = k, g_samplers[g_nsamplers].v = v, g_nsamplers++;
     return v;
 }
@@ -281,15 +374,15 @@ static VkCommandBuffer cmd(void) {
     frame_t *f = F;
     if (!f->recording) {
         if (f->submitted) {
-            vkWaitForFences(g_dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
+            p_vkWaitForFences(g_dev, 1, &f->fence, VK_TRUE, UINT64_MAX);
             f->submitted = 0;
         }
         bury_now(f);
         for (int k = 0; k < R_KINDS; k++) f->ring[k].at = 0, f->ring[k].cur = 0;
-        vkResetFences(g_dev, 1, &f->fence);
-        vkResetCommandBuffer(f->cmd, 0);
+        p_vkResetFences(g_dev, 1, &f->fence);
+        p_vkResetCommandBuffer(f->cmd, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
-        vkBeginCommandBuffer(f->cmd, &bi);
+        p_vkBeginCommandBuffer(f->cmd, &bi);
         f->recording = 1;
         memset(g_cur.sent_version, 0, sizeof g_cur.sent_version);
         g_cur.pipe = VK_NULL_HANDLE;
@@ -315,16 +408,16 @@ static void query_open(void) {                 /* in a pass: the counting query'
     qry_t *q = g_counting ? &g_qry[g_counting - 1] : NULL;
     if (!q || q->open || q->nseg >= QSEGS) return;
     uint32_t s = g_qnext++ % QSLOTS;
-    vkResetQueryPool(g_dev, g_qpool, s, 1);
-    vkCmdBeginQuery(F->cmd, g_qpool, s, g_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    p_vkResetQueryPool(g_dev, g_qpool, s, 1);
+    p_vkCmdBeginQuery(F->cmd, g_qpool, s, g_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     q->seg[q->nseg++] = s, q->open = 1;
 }
 static void query_close(void) {                /* the pass ends: so does the counting query's segment */
     qry_t *q = g_counting ? &g_qry[g_counting - 1] : NULL;
-    if (q && q->open) vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
+    if (q && q->open) p_vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
 }
 static void end_pass(void) {
-    if (g_cur.in_pass) query_close(), vkCmdEndRendering(F->cmd), g_cur.in_pass = 0;
+    if (g_cur.in_pass) query_close(), p_vkCmdEndRendering(F->cmd), g_cur.in_pass = 0;
 }
 /* A layout change, with the broad stages a game of this age never notices. */
 static void to_layout(tex_t *t, VkImageLayout to) {
@@ -338,12 +431,12 @@ static void to_layout(tex_t *t, VkImageLayout to) {
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = t->img;
     b.subresourceRange = (VkImageSubresourceRange){ t->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
-    vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    p_vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     t->layout = to;
 }
 static void buffer_barrier(void) {
     VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-    vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, NULL, 0, NULL);
+    p_vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, NULL, 0, NULL);
 }
 /* Room in this frame's ring, in its current buffer or the next. */
 static int make_buffer(VkDeviceSize size, VkBufferUsageFlags use, VkMemoryPropertyFlags want, VkBuffer *b, VkDeviceMemory *m, void **map);
@@ -384,7 +477,7 @@ static void submit(int present_wait) {
     frame_t *f = F;
     if (!f->recording) return;
     end_pass();
-    vkEndCommandBuffer(f->cmd);
+    p_vkEndCommandBuffer(f->cmd);
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1, si.pCommandBuffers = &f->cmd;
@@ -392,36 +485,36 @@ static void submit(int present_wait) {
         si.waitSemaphoreCount = 1, si.pWaitSemaphores = &f->acquired, si.pWaitDstStageMask = &stage;
         si.signalSemaphoreCount = 1, si.pSignalSemaphores = &f->rendered;
     }
-    vkQueueSubmit(g_queue, 1, &si, f->fence);
+    p_vkQueueSubmit(g_queue, 1, &si, f->fence);
     f->recording = 0, f->submitted = 1, g_submits++;
 }
 static void submit_and_wait(void) {
     submit(0);
     frame_t *f = F;
-    if (f->submitted) vkWaitForFences(g_dev, 1, &f->fence, VK_TRUE, UINT64_MAX), f->submitted = 0;
+    if (f->submitted) p_vkWaitForFences(g_dev, 1, &f->fence, VK_TRUE, UINT64_MAX), f->submitted = 0;
 }
 
 /* ---- opening ---- */
 static int pick_device(void) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_inst, &n, NULL);
+    p_vkEnumeratePhysicalDevices(g_inst, &n, NULL);
     if (!n) { snprintf(g_error, sizeof g_error, "no Vulkan device"); return -1; }
     VkPhysicalDevice devs[16];
     if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(g_inst, &n, devs);
+    p_vkEnumeratePhysicalDevices(g_inst, &n, devs);
     int best = -1, best_score = -1;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devs[i], &p);
+        p_vkGetPhysicalDeviceProperties(devs[i], &p);
         if (p.apiVersion < VK_API_VERSION_1_3) continue;
         uint32_t nq = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, NULL);
+        p_vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, NULL);
         VkQueueFamilyProperties q[16];
         if (nq > 16) nq = 16;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, q);
+        p_vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, q);
         for (uint32_t f = 0; f < nq; f++) {
             VkBool32 present = VK_TRUE;
-            if (g_surface) vkGetPhysicalDeviceSurfaceSupportKHR(devs[i], f, g_surface, &present);
+            if (g_surface) p_vkGetPhysicalDeviceSurfaceSupportKHR(devs[i], f, g_surface, &present);
             if (!(q[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
             int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
             if (score > best_score) best = (int)i, best_score = score, g_qfamily = f;
@@ -430,13 +523,13 @@ static int pick_device(void) {
     }
     if (best < 0) { snprintf(g_error, sizeof g_error, "no Vulkan 1.3 device that can draw%s", g_surface ? " to the window" : ""); return -1; }
     g_phys = devs[best];
-    vkGetPhysicalDeviceProperties(g_phys, &g_props);
-    vkGetPhysicalDeviceMemoryProperties(g_phys, &g_mem);
+    p_vkGetPhysicalDeviceProperties(g_phys, &g_props);
+    p_vkGetPhysicalDeviceMemoryProperties(g_phys, &g_mem);
     return 0;
 }
 static int format_has(VkFormat f, VkFormatFeatureFlags want) {
     VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_phys, f, &p);
+    p_vkGetPhysicalDeviceFormatProperties(g_phys, f, &p);
     return (p.optimalTilingFeatures & want) == want;
 }
 static int make_swapchain(int vsync);
@@ -460,13 +553,15 @@ static int vk_open(const gfx_open_desc *d) {
     }
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, d->title ? d->title : "Direct3D", 1, "pcrecomp", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ii = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, next, exts };
-    if (vkCreateInstance(&ii, NULL, &g_inst) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan instance"); goto fail; }
+    if (vk_commands_global() != 0) goto fail;
+    if (p_vkCreateInstance(&ii, NULL, &g_inst) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan instance"); goto fail; }
+    if (vk_commands_instance(g_inst) != 0) goto fail;
     if (g_win && !SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surface)) { snprintf(g_error, sizeof g_error, "no surface: %s", SDL_GetError()); goto fail; }
     if (pick_device() != 0) goto fail;
 
     VkPhysicalDeviceVulkan12Features have12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceFeatures2 have2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have12 };
-    vkGetPhysicalDeviceFeatures2(g_phys, &have2);
+    p_vkGetPhysicalDeviceFeatures2(g_phys, &have2);
     VkPhysicalDeviceFeatures have = have2.features;
     g_aniso = have.samplerAnisotropy;
     g_independent_blend = have.independentBlend;
@@ -497,20 +592,21 @@ static int vk_open(const gfx_open_desc *d) {
     f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
     f2.features.shaderFloat64 = have.shaderFloat64;
     VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R8G8B8A8_USCALED, &fp);
+    p_vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R8G8B8A8_USCALED, &fp);
     g_scaled = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
     if (!g_scaled) fprintf(stderr, "[vulkan] no scaled vertex formats here: UBYTE4 and SHORT2/4 attributes are read as integers\n");
     const char *dexts[] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfamily, 1, &prio };
     VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qi, 0, NULL, g_surface ? 2u : 1u, dexts, NULL };
-    if (vkCreateDevice(g_phys, &di, NULL, &g_dev) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan device made (push descriptors?)"); goto fail; }
-    vkGetDeviceQueue(g_dev, g_qfamily, 0, &g_queue);
-    p_vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
+    if (p_vkCreateDevice(g_phys, &di, NULL, &g_dev) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan device made (push descriptors?)"); goto fail; }
+    if (vk_commands_device(g_dev) != 0) goto fail;
+    p_vkGetDeviceQueue(g_dev, g_qfamily, 0, &g_queue);
+    p_vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)p_vkGetDeviceProcAddr(g_dev, "vkCmdPushDescriptorSetKHR");
     {
         VkPhysicalDevicePushDescriptorPropertiesKHR pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pp };
-        vkGetPhysicalDeviceProperties2(g_phys, &p2);
+        p_vkGetPhysicalDeviceProperties2(g_phys, &p2);
         if (pp.maxPushDescriptors) g_max_push = pp.maxPushDescriptors;
     }
     if (!p_vkCmdPushDescriptorSetKHR) { snprintf(g_error, sizeof g_error, "no vkCmdPushDescriptorSetKHR"); goto fail; }
@@ -545,19 +641,19 @@ static int vk_open(const gfx_open_desc *d) {
         lb[2 + i] = (VkDescriptorSetLayoutBinding){ (uint32_t)(2 + i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
                                            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 2 + SLOTS, lb };
-    if (vkCreateDescriptorSetLayout(g_dev, &li, NULL, &g_set_layout) != VK_SUCCESS) goto fail;
+    if (p_vkCreateDescriptorSetLayout(g_dev, &li, NULL, &g_set_layout) != VK_SUCCESS) goto fail;
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_set_layout, 0, NULL };
-    if (vkCreatePipelineLayout(g_dev, &pli, NULL, &g_pipe_layout) != VK_SUCCESS) goto fail;
+    if (p_vkCreatePipelineLayout(g_dev, &pli, NULL, &g_pipe_layout) != VK_SUCCESS) goto fail;
 
     VkCommandPoolCreateInfo ci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_qfamily };
-    if (vkCreateCommandPool(g_dev, &ci, NULL, &g_cmd_pool) != VK_SUCCESS) goto fail;
+    if (p_vkCreateCommandPool(g_dev, &ci, NULL, &g_cmd_pool) != VK_SUCCESS) goto fail;
     for (int i = 0; i < FRAMES; i++) {
         frame_t *f = &g_frame[i];
         VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_cmd_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
         VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
         VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-        if (vkAllocateCommandBuffers(g_dev, &ai, &f->cmd) != VK_SUCCESS || vkCreateFence(g_dev, &fi, NULL, &f->fence) != VK_SUCCESS ||
-            vkCreateSemaphore(g_dev, &si, NULL, &f->acquired) != VK_SUCCESS || vkCreateSemaphore(g_dev, &si, NULL, &f->rendered) != VK_SUCCESS)
+        if (p_vkAllocateCommandBuffers(g_dev, &ai, &f->cmd) != VK_SUCCESS || p_vkCreateFence(g_dev, &fi, NULL, &f->fence) != VK_SUCCESS ||
+            p_vkCreateSemaphore(g_dev, &si, NULL, &f->acquired) != VK_SUCCESS || p_vkCreateSemaphore(g_dev, &si, NULL, &f->rendered) != VK_SUCCESS)
             goto fail;
         for (int k = 0; k < R_KINDS; k++) {
             if (chunk_make(k, &f->ring[k].chunk[0]) != 0) { snprintf(g_error, sizeof g_error, "no memory for the rings"); goto fail; }
@@ -567,7 +663,7 @@ static int vk_open(const gfx_open_desc *d) {
     glslang_initialize_process();
     if (g_queries) {
         VkQueryPoolCreateInfo qp = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_OCCLUSION, QSLOTS, 0 };
-        if (vkCreateQueryPool(g_dev, &qp, NULL, &g_qpool) != VK_SUCCESS) g_queries = 0;
+        if (p_vkCreateQueryPool(g_dev, &qp, NULL, &g_qpool) != VK_SUCCESS) g_queries = 0;
     }
     {
         gfx_texture_desc dd = { 1, 1, 1, GFX_FMT_D16, GFX_USE_DEPTH | GFX_USE_SAMPLED };
@@ -609,12 +705,12 @@ fail:
 
 static int make_swapchain(int vsync) {
     VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &caps);
+    p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &caps);
     uint32_t nf = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, NULL);
+    p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64];
     if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, fmts);
+    p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_phys, g_surface, &nf, fmts);
     VkSurfaceFormatKHR fmt = fmts[0];
     for (uint32_t i = 0; i < nf; i++)                  /* plain 8-bit, not sRGB: the game's numbers are what it shows */
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) { fmt = fmts[i]; break; }
@@ -622,9 +718,9 @@ static int make_swapchain(int vsync) {
     if (!vsync) {
         uint32_t nm = 0;
         VkPresentModeKHR modes[16];
-        vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &nm, NULL);
+        p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &nm, NULL);
         if (nm > 16) nm = 16;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &nm, modes);
+        p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &nm, modes);
         for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) mode = modes[i];
         for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR && mode != VK_PRESENT_MODE_IMMEDIATE_KHR) mode = modes[i];
     }
@@ -644,11 +740,11 @@ static int make_swapchain(int vsync) {
     si.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, si.preTransform = caps.currentTransform;
     si.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, si.presentMode = mode, si.clipped = VK_TRUE, si.oldSwapchain = g_swap;
     VkSwapchainKHR sc;
-    if (vkCreateSwapchainKHR(g_dev, &si, NULL, &sc) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no swapchain"); return -1; }
-    if (g_swap) vkDeviceWaitIdle(g_dev), vkDestroySwapchainKHR(g_dev, g_swap, NULL);
+    if (p_vkCreateSwapchainKHR(g_dev, &si, NULL, &sc) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no swapchain"); return -1; }
+    if (g_swap) p_vkDeviceWaitIdle(g_dev), p_vkDestroySwapchainKHR(g_dev, g_swap, NULL);
     g_swap = sc, g_swap_fmt = fmt.format, g_swap_ext = ext, g_swap_vsync = vsync, g_swap_stale = 0;
     g_nswap = 8;
-    vkGetSwapchainImagesKHR(g_dev, g_swap, &g_nswap, g_swap_img);
+    p_vkGetSwapchainImagesKHR(g_dev, g_swap, &g_nswap, g_swap_img);
     return 0;
 }
 
@@ -756,15 +852,15 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
                        ((d->use & GFX_USE_TARGET) && t->type != GFX_TEX_3D ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) |
                        ((d->use & GFX_USE_STORAGE) ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE, ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(g_dev, &ii, NULL, &t->img) != VK_SUCCESS) { t->used = 0; return 0; }
+    if (p_vkCreateImage(g_dev, &ii, NULL, &t->img) != VK_SUCCESS) { t->used = 0; return 0; }
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(g_dev, t->img, &req);
+    p_vkGetImageMemoryRequirements(g_dev, t->img, &req);
     if ((t->mem = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == VK_NULL_HANDLE) {
-        vkDestroyImage(g_dev, t->img, NULL);
+        p_vkDestroyImage(g_dev, t->img, NULL);
         fprintf(stderr, "[vulkan] out of memory for a %dx%d texture\n", d->w, d->h);
         return 0;
     }
-    vkBindImageMemory(g_dev, t->img, t->mem, 0);
+    p_vkBindImageMemory(g_dev, t->img, t->mem, 0);
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vi.image = t->img, vi.format = t->fmt;
     vi.viewType = t->type == GFX_TEX_CUBE ? (t->layers > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
@@ -778,7 +874,7 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
         vi.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], vi.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
     }
     t->comps = vi.components;
-    vkCreateImageView(g_dev, &vi, NULL, &t->view);
+    p_vkCreateImageView(g_dev, &vi, NULL, &t->view);
     if (depth && (d->use & GFX_USE_SAMPLED)) {         /* sampled: through a view of the depth alone, swizzled as asked */
         static const VkComponentSwizzle sw[7] = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
                                                   VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO,
@@ -787,7 +883,7 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
         sv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         sv.components.r = sw[d->swizzle[0] < 7 ? d->swizzle[0] : 0], sv.components.g = sw[d->swizzle[1] < 7 ? d->swizzle[1] : 0];
         sv.components.b = sw[d->swizzle[2] < 7 ? d->swizzle[2] : 0], sv.components.a = sw[d->swizzle[3] < 7 ? d->swizzle[3] : 0];
-        vkCreateImageView(g_dev, &sv, NULL, &t->view_s);
+        p_vkCreateImageView(g_dev, &sv, NULL, &t->view_s);
     }
     t->used = 1, t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if ((d->use & (GFX_USE_TARGET | GFX_USE_DEPTH)) && t->type == GFX_TEX_2D) {   /* a target starts opaque black, a depth buffer cleared */
@@ -795,10 +891,10 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
         VkImageSubresourceRange r = { t->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
         if (depth) {
             VkClearDepthStencilValue z = { 1.0f, 0 };
-            vkCmdClearDepthStencilImage(cmd(), t->img, t->layout, &z, 1, &r);
+            p_vkCmdClearDepthStencilImage(cmd(), t->img, t->layout, &z, 1, &r);
         } else {
             VkClearColorValue c = { { 0.0f, 0.0f, 0.0f, 1.0f } };
-            vkCmdClearColorImage(cmd(), t->img, t->layout, &c, 1, &r);
+            p_vkCmdClearColorImage(cmd(), t->img, t->layout, &c, 1, &r);
         }
     }
     return (gfx_texture)(i + 1);
@@ -831,7 +927,7 @@ static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y,
     int face = t->type == GFX_TEX_3D ? 0 : layer, z = t->type == GFX_TEX_3D ? layer : 0;      /* a cube's face, an array's layer */
     VkBufferImageCopy c = { at, (uint32_t)(row_bytes / bpp * block), 0, { t->aspect, (uint32_t)level, (uint32_t)face, 1 }, { x, y, z },
                             { (uint32_t)w, (uint32_t)hh, 1 } };
-    vkCmdCopyBufferToImage(cmd(), RING(R_UPLOAD)->buf, t->img, t->layout, 1, &c);
+    p_vkCmdCopyBufferToImage(cmd(), RING(R_UPLOAD)->buf, t->img, t->layout, 1, &c);
 }
 static int vk_texture_read(gfx_texture h, int x, int y, int w, int hh, uint8_t *rgba) {
     tex_t *t = T(h);
@@ -844,12 +940,12 @@ static int vk_texture_read(gfx_texture h, int x, int y, int w, int hh, uint8_t *
         return -1;
     to_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy c = { 0, (uint32_t)w, 0, { t->aspect, 0, 0, 1 }, { x, y, 0 }, { (uint32_t)w, (uint32_t)hh, 1 } };
-    vkCmdCopyImageToBuffer(cmd(), t->img, t->layout, b, 1, &c);
+    p_vkCmdCopyImageToBuffer(cmd(), t->img, t->layout, b, 1, &c);
     buffer_barrier();
     submit_and_wait();
     memcpy(rgba, map, (size_t)n);
-    vkDestroyBuffer(g_dev, b, NULL);
-    vkFreeMemory(g_dev, m, NULL);
+    p_vkDestroyBuffer(g_dev, b, NULL);
+    p_vkFreeMemory(g_dev, m, NULL);
     return 0;
 }
 static void vk_texture_destroy(gfx_texture h) {
@@ -872,7 +968,7 @@ static void copy_into(buf_t *b, VkDeviceSize offset, VkDeviceSize size, const vo
     end_pass();
     buffer_barrier();
     VkBufferCopy c = { at, offset, size };
-    vkCmdCopyBuffer(cmd(), RING(R_UPLOAD)->buf, b->buf, 1, &c);
+    p_vkCmdCopyBuffer(cmd(), RING(R_UPLOAD)->buf, b->buf, 1, &c);
     buffer_barrier();
 }
 static gfx_buffer vk_buffer_create(gfx_buffer_kind k, size_t size, const void *data) {
@@ -933,7 +1029,7 @@ static gfx_shader vk_shader_create(gfx_stage stage, const char *src) {
     glslang_program_SPIRV_get(pr, spv);
     VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, words * 4, spv };
     int i = new_slot(g_shd, sizeof g_shd[0], &g_nshd, MAX_SHD);
-    if (i >= 0 && vkCreateShaderModule(g_dev, &mi, NULL, &g_shd[i].mod) == VK_SUCCESS) {
+    if (i >= 0 && p_vkCreateShaderModule(g_dev, &mi, NULL, &g_shd[i].mod) == VK_SUCCESS) {
         g_shd[i].used = 1, g_shd[i].st = stage;
         memset(g_shd[i].slot, 0, sizeof g_shd[i].slot);
         /* What each texture slot is declared as ("uniform samplerCube u_t3"):
@@ -989,9 +1085,9 @@ static gfx_layout vk_layout_create(const gfx_layout_desc *d) {
     layout_t *l = &g_layouts[g_nlayouts];
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL,
                                            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (uint32_t)d->n, b };
-    if (vkCreateDescriptorSetLayout(g_dev, &li, NULL, &l->set) != VK_SUCCESS) return 0;
+    if (p_vkCreateDescriptorSetLayout(g_dev, &li, NULL, &l->set) != VK_SUCCESS) return 0;
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &l->set, 0, NULL };
-    if (vkCreatePipelineLayout(g_dev, &pli, NULL, &l->pl) != VK_SUCCESS) return 0;
+    if (p_vkCreatePipelineLayout(g_dev, &pli, NULL, &l->pl) != VK_SUCCESS) return 0;
     if (!(l->d = malloc(sizeof *l->d))) return 0;
     memcpy(l->d, d, n);
     return (gfx_layout)++g_nlayouts;
@@ -1020,7 +1116,7 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
         }
         VkBufferViewCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, b->buf, vk_format(d->fmt), off, size };
         memset(&g_views[i], 0, sizeof g_views[i]);
-        if (!size || vkCreateBufferView(g_dev, &bi, NULL, &g_views[i].bview) != VK_SUCCESS) return 0;
+        if (!size || p_vkCreateBufferView(g_dev, &bi, NULL, &g_views[i].bview) != VK_SUCCESS) return 0;
         g_views[i].used = 1, g_views[i].vtype = GFX_VIEW_BUFFER, g_views[i].integer = gfx_format_integer(d->fmt);
         return (gfx_view)(i + 1);
     }
@@ -1043,7 +1139,7 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
     /* a depth texture read: its depth alone (as a target it is seen whole: view_att) */
     VkImageAspectFlags asp = t->view_s ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect;
     vi.subresourceRange = (VkImageSubresourceRange){ asp, (uint32_t)first, (uint32_t)n, (uint32_t)fl, (uint32_t)nl };
-    if (vkCreateImageView(g_dev, &vi, NULL, &g_views[i].view) != VK_SUCCESS) return 0;
+    if (p_vkCreateImageView(g_dev, &vi, NULL, &g_views[i].view) != VK_SUCCESS) return 0;
     g_views[i].used = 1, g_views[i].t = d->texture, g_views[i].level = first, g_views[i].layer = fl;
     g_views[i].nlevels = n, g_views[i].nlayers = nl;
     static const int back[] = { [VK_IMAGE_VIEW_TYPE_2D] = GFX_VIEW_2D, [VK_IMAGE_VIEW_TYPE_2D_ARRAY] = GFX_VIEW_2D_ARRAY,
@@ -1186,7 +1282,7 @@ static gfx_buffer vk_buffer_create_use(unsigned use, size_t size, const void *da
     if (make_buffer(size ? size : 4, u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b->buf, &b->mem, NULL) != 0) return 0;
     b->used = 1, b->size = size;
     if (data && size) copy_into(b, 0, size, data);
-    else if (size) { end_pass(); vkCmdFillBuffer(cmd(), b->buf, 0, VK_WHOLE_SIZE, 0); buffer_barrier(); }   /* zeros, as Direct3D's */
+    else if (size) { end_pass(); p_vkCmdFillBuffer(cmd(), b->buf, 0, VK_WHOLE_SIZE, 0); buffer_barrier(); }   /* zeros, as Direct3D's */
     return (gfx_buffer)(i + 1);
 }
 static gfx_pipeline vk_compute_create(gfx_shader cs, gfx_layout layout) {
@@ -1200,7 +1296,7 @@ static gfx_pipeline vk_compute_create(gfx_shader cs, gfx_layout layout) {
     int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
     if (i < 0) return 0;
     memset(&g_pipe[i], 0, sizeof g_pipe[i]);
-    if (vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
+    if (p_vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
         fprintf(stderr, "[vulkan] a compute pipeline was refused\n");
         return 0;
     }
@@ -1213,9 +1309,9 @@ static void vk_dispatch(gfx_pipeline h, uint32_t x, uint32_t y, uint32_t z) {
     VkCommandBuffer cb = cmd();
     end_pass();                                /* (a dispatch is outside any pass) */
     prepare_resources(p->d.layout);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     push_resources(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->d.layout);
-    vkCmdDispatch(cb, x, y, z);
+    p_vkCmdDispatch(cb, x, y, z);
     buffer_barrier();                          /* what it wrote, seen by all that follows */
 }
 
@@ -1325,7 +1421,7 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
                                         &ds, &cbs, &dy, pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1 };
     int i = new_slot(g_pipe, sizeof g_pipe[0], &g_npipe, MAX_PIPE);
     if (i < 0) return 0;
-    if (vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
+    if (p_vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_pipe[i].pipe) != VK_SUCCESS) {
         fprintf(stderr, "[vulkan] a pipeline was refused\n");
         return 0;
     }
@@ -1369,7 +1465,7 @@ static void vk_set_target_views(const gfx_view *color, int n, gfx_view depth) {
             VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
             vi.image = zt->img, vi.format = zt->fmt, vi.viewType = zt->layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
             vi.subresourceRange = (VkImageSubresourceRange){ zt->aspect, (uint32_t)z->level, 1, (uint32_t)z->layer, 1 };
-            vkCreateImageView(g_dev, &vi, NULL, &z->att);
+            p_vkCreateImageView(g_dev, &vi, NULL, &z->att);
         }
         g_want.depth = z->t, g_want.dview = z->att;
         if (!g_want.tw) g_want.tw = z->w, g_want.th = z->h;
@@ -1433,7 +1529,7 @@ static void begin_pass(void) {
     ri.layerCount = 1, ri.colorAttachmentCount = (uint32_t)g_want.ncolor, ri.pColorAttachments = ca;
     ri.pDepthAttachment = z ? &za : NULL;
     ri.pStencilAttachment = z && (z->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &za : NULL;
-    vkCmdBeginRendering(cmd(), &ri);
+    p_vkCmdBeginRendering(cmd(), &ri);
     query_open();
     g_cur.in_pass = 1, g_cur.ncolor = g_want.ncolor, g_cur.depth = g_want.depth, g_cur.dview = g_want.dview;
     memcpy(g_cur.color, g_want.color, sizeof g_cur.color), memcpy(g_cur.cview, g_want.cview, sizeof g_cur.cview);
@@ -1442,7 +1538,7 @@ static void begin_pass(void) {
 static void dynamic_state(const tex_t *c) {
     VkCommandBuffer cb = F->cmd;
     VkViewport v = { (float)g_want.vx, (float)g_want.vy, (float)g_want.vw, (float)g_want.vh, g_want.zn, g_want.zf };
-    vkCmdSetViewport(cb, 0, 1, &v);
+    p_vkCmdSetViewport(cb, 0, 1, &v);
     int pw, ph;
     target_size(c, &pw, &ph);
     VkRect2D s = { { 0, 0 }, { (uint32_t)pw, (uint32_t)ph } };
@@ -1451,9 +1547,9 @@ static void dynamic_state(const tex_t *c) {
         int w = g_want.sx + g_want.sw - x, h = g_want.sy + g_want.sh - y;
         s = (VkRect2D){ { x, y }, { (uint32_t)(w > 0 ? w : 0), (uint32_t)(h > 0 ? h : 0) } };
     }
-    vkCmdSetScissor(cb, 0, 1, &s);
-    vkCmdSetBlendConstants(cb, g_want.bcolor);
-    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g_want.stencil_ref);
+    p_vkCmdSetScissor(cb, 0, 1, &s);
+    p_vkCmdSetBlendConstants(cb, g_want.bcolor);
+    p_vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g_want.stencil_ref);
 }
 
 static void vk_draw(const gfx_draw_desc *dd) {
@@ -1490,9 +1586,9 @@ static void vk_draw(const gfx_draw_desc *dd) {
         }
     begin_pass();
     VkCommandBuffer cb = F->cmd;
-    if (g_cur.pipe != p->pipe) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe), g_cur.pipe = p->pipe;
+    if (g_cur.pipe != p->pipe) p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe), g_cur.pipe = p->pipe;
     dynamic_state(c);
-    vkCmdSetPrimitiveTopology(cb, prim[dd->prim]);
+    p_vkCmdSetPrimitiveTopology(cb, prim[dd->prim]);
     if (p->d.layout) {
         push_resources(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->d.layout);
         goto vertices;
@@ -1518,16 +1614,16 @@ vertices:
         if (!(p->streams >> s & 1)) continue;
         VkBuffer vbuf = B(dd->vb[s])->buf;
         VkDeviceSize voff = dd->vb_offset[s];
-        vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vbuf, &voff);
+        p_vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vbuf, &voff);
     }
     uint32_t inst = dd->instances > 1 ? (uint32_t)dd->instances : 1;
     if (!dd->index_size) {
-        vkCmdDraw(cb, (uint32_t)dd->count, inst, (uint32_t)dd->first, 0);
+        p_vkCmdDraw(cb, (uint32_t)dd->count, inst, (uint32_t)dd->first, 0);
     } else {
         buf_t *ib = B(dd->ib);
         if (!ib) return;
-        vkCmdBindIndexBuffer(cb, ib->buf, dd->ib_offset, dd->index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cb, (uint32_t)dd->count, inst, 0, 0, 0);
+        p_vkCmdBindIndexBuffer(cb, ib->buf, dd->ib_offset, dd->index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        p_vkCmdDrawIndexed(cb, (uint32_t)dd->count, inst, 0, 0, 0);
     }
 }
 
@@ -1560,7 +1656,7 @@ static void vk_clear(unsigned flags, const float rgba[4], float z, unsigned sten
     if (y + h > ph) h = ph - y;
     if (!n || w <= 0 || h <= 0) return;
     VkClearRect r = { { { x, y }, { (uint32_t)w, (uint32_t)h } }, 0, 1 };
-    vkCmdClearAttachments(F->cmd, n, a, 1, &r);
+    p_vkCmdClearAttachments(F->cmd, n, a, 1, &r);
 }
 
 static void vk_blit(gfx_texture fh, const int *fr, gfx_texture th, const int *tr, int linear) {
@@ -1570,7 +1666,7 @@ static void vk_blit(gfx_texture fh, const int *fr, gfx_texture th, const int *tr
     to_layout(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { fr[0], fr[1], 0 }, { fr[2], fr[3], 1 } },
                       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { tr[0], tr[1], 0 }, { tr[2], tr[3], 1 } } };
-    vkCmdBlitImage(cmd(), from->img, from->layout, to->img, to->layout, 1, &b,
+    p_vkCmdBlitImage(cmd(), from->img, from->layout, to->img, to->layout, 1, &b,
                    linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 }
 
@@ -1584,7 +1680,7 @@ static void vk_texture_copy(gfx_texture fh, int level, int layer, int x, int y, 
     VkImageCopy c = { { from->aspect, (uint32_t)level, (uint32_t)(from->type == GFX_TEX_3D ? 0 : layer), 1 }, { x, y, fz },
                       { to->aspect, (uint32_t)tlevel, (uint32_t)(to->type == GFX_TEX_3D ? 0 : tlayer), 1 }, { tx, ty, tz },
                       { (uint32_t)w, (uint32_t)h, 1 } };
-    vkCmdCopyImage(cmd(), from->img, from->layout, to->img, to->layout, 1, &c);
+    p_vkCmdCopyImage(cmd(), from->img, from->layout, to->img, to->layout, 1, &c);
 }
 
 static void vk_buffer_copy(gfx_buffer fh, size_t fo, gfx_buffer th, size_t to, size_t size) {
@@ -1593,7 +1689,7 @@ static void vk_buffer_copy(gfx_buffer fh, size_t fo, gfx_buffer th, size_t to, s
     end_pass();
     buffer_barrier();
     VkBufferCopy c = { fo, to, size };
-    vkCmdCopyBuffer(cmd(), f->buf, t->buf, 1, &c);
+    p_vkCmdCopyBuffer(cmd(), f->buf, t->buf, 1, &c);
     buffer_barrier();
 }
 /* Each level blitted from the one before, the whole image in GENERAL layout. */
@@ -1608,8 +1704,8 @@ static void vk_generate_mips(gfx_texture h) {
         int sw = t->w >> (l - 1), sh = t->h >> (l - 1), sd = t->depth >> (l - 1), dw = t->w >> l, dh = t->h >> l, dd = t->depth >> l;
         VkImageBlit b = { { t->aspect, (uint32_t)l - 1, 0, layers }, { { 0, 0, 0 }, { sw ? sw : 1, sh ? sh : 1, sd ? sd : 1 } },
                           { t->aspect, (uint32_t)l, 0, layers }, { { 0, 0, 0 }, { dw ? dw : 1, dh ? dh : 1, dd ? dd : 1 } } };
-        vkCmdBlitImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
-        vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        p_vkCmdBlitImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
+        p_vkCmdPipelineBarrier(cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
     buffer_barrier();                          /* (then read by shaders, in whatever layout it is kept) */
 }
@@ -1629,13 +1725,13 @@ static int vk_texture_read_raw(gfx_texture h, int level, int layer, int x, int y
     int z = t->type == GFX_TEX_3D ? layer : 0, a = t->type == GFX_TEX_3D ? 0 : layer;
     VkBufferImageCopy c = { 0, 0, 0, { t->view_s ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, (uint32_t)level, (uint32_t)a, 1 }, { x, y, z },
                             { (uint32_t)w, (uint32_t)hh, 1 } };
-    vkCmdCopyImageToBuffer(cmd(), t->img, t->layout, b, 1, &c);
+    p_vkCmdCopyImageToBuffer(cmd(), t->img, t->layout, b, 1, &c);
     buffer_barrier();
     submit_and_wait();
     for (int r = 0; r < rows; r++) memcpy((uint8_t *)out + (size_t)r * (size_t)row_bytes, (const uint8_t *)map + (size_t)r * (size_t)tight,
                                           (size_t)(tight < row_bytes ? tight : row_bytes));
-    vkDestroyBuffer(g_dev, b, NULL);
-    vkFreeMemory(g_dev, m, NULL);
+    p_vkDestroyBuffer(g_dev, b, NULL);
+    p_vkFreeMemory(g_dev, m, NULL);
     return 0;
 }
 static int vk_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
@@ -1649,12 +1745,12 @@ static int vk_buffer_read(gfx_buffer h, size_t off, size_t size, void *out) {
     end_pass();
     buffer_barrier();
     VkBufferCopy c = { off, 0, size };
-    vkCmdCopyBuffer(cmd(), s->buf, b, 1, &c);
+    p_vkCmdCopyBuffer(cmd(), s->buf, b, 1, &c);
     buffer_barrier();
     submit_and_wait();
     memcpy(out, map, size);
-    vkDestroyBuffer(g_dev, b, NULL);
-    vkFreeMemory(g_dev, m, NULL);
+    p_vkDestroyBuffer(g_dev, b, NULL);
+    p_vkFreeMemory(g_dev, m, NULL);
     return 0;
 }
 
@@ -1668,7 +1764,7 @@ static void vk_clear_image(gfx_view h, const uint32_t bits[4]) {
     memcpy(c.uint32, bits, 16);                /* (the words as they are: the format says what they are) */
     VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)v->level, (uint32_t)(v->nlevels ? v->nlevels : 1),
                                   (uint32_t)(t->type == GFX_TEX_3D ? 0 : v->layer), t->type == GFX_TEX_3D ? 1 : (uint32_t)(v->nlayers ? v->nlayers : 1) };
-    vkCmdClearColorImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
+    p_vkCmdClearColorImage(cmd(), t->img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
     buffer_barrier();
 }
 static void vk_fill_buffer(gfx_buffer h, size_t off, size_t size, uint32_t word) {
@@ -1676,7 +1772,7 @@ static void vk_fill_buffer(gfx_buffer h, size_t off, size_t size, uint32_t word)
     if (!b || b->stream || !size || off + size > b->size) return;
     end_pass();
     buffer_barrier();
-    vkCmdFillBuffer(cmd(), b->buf, off & ~(size_t)3, (size + 3) & ~(size_t)3, word);
+    p_vkCmdFillBuffer(cmd(), b->buf, off & ~(size_t)3, (size + 3) & ~(size_t)3, word);
     buffer_barrier();
 }
 
@@ -1687,7 +1783,7 @@ static void swap_layout(VkImage img, VkImageLayout from, VkImageLayout to) {
     b.oldLayout = from, b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img, b.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    vkCmdPipelineBarrier(F->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    p_vkCmdPipelineBarrier(F->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 static void vk_present(gfx_texture h, int w, int hh, int vsync) {
     tex_t *t = T(h);
@@ -1698,7 +1794,7 @@ static void vk_present(gfx_texture h, int w, int hh, int vsync) {
     }
     cmd();
     uint32_t idx;
-    VkResult r = vkAcquireNextImageKHR(g_dev, g_swap, UINT64_MAX, F->acquired, VK_NULL_HANDLE, &idx);
+    VkResult r = p_vkAcquireNextImageKHR(g_dev, g_swap, UINT64_MAX, F->acquired, VK_NULL_HANDLE, &idx);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_swap_stale = 1; submit(0); g_fi = (g_fi + 1) % FRAMES; return; }
     end_pass();
     VkImage img = g_swap_img[idx];
@@ -1706,19 +1802,19 @@ static void vk_present(gfx_texture h, int w, int hh, int vsync) {
     swap_layout(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
     VkImageSubresourceRange rr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    vkCmdClearColorImage(F->cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+    p_vkCmdClearColorImage(F->cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
     int ww = (int)g_swap_ext.width, wh = (int)g_swap_ext.height;
     int pw = ww, ph = w ? ww * hh / w : wh;            /* as large as fits, its shape kept */
     if (ph > wh) ph = wh, pw = hh ? wh * w / hh : ww;
     int x = (ww - pw) / 2, y = (wh - ph) / 2;
     VkImageBlit b = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { 0, 0, 0 }, { w, hh, 1 } },
                       { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { { x, y, 0 }, { x + pw, y + ph, 1 } } };
-    vkCmdBlitImage(F->cmd, t->img, t->layout, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    p_vkCmdBlitImage(F->cmd, t->img, t->layout, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
     swap_layout(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     frame_t *f = F;
     submit(1);
     VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &f->rendered, 1, &g_swap, &idx, NULL };
-    r = vkQueuePresentKHR(g_queue, &pi);
+    r = p_vkQueuePresentKHR(g_queue, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_swap_stale = 1;
     g_fi = (g_fi + 1) % FRAMES;
 }
@@ -1734,7 +1830,7 @@ static gfx_query vk_query_create(void) {
 static void vk_query_end(gfx_query h) {
     qry_t *q = SLOT(g_qry, g_nqry, h);
     if (!q || !q->counting) return;
-    if (q->open) vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
+    if (q->open) p_vkCmdEndQuery(F->cmd, g_qpool, q->seg[q->nseg - 1]), q->open = 0;
     q->counting = 0, q->ended = 1, q->submit = g_submits + 1;      /* in the command buffer submitted next */
     if (g_counting == h) g_counting = 0;
 }
@@ -1756,7 +1852,7 @@ static int vk_query_result(gfx_query h, uint64_t *samples, int flush) {
     }
     for (int i = 0; i < q->nseg; i++) {
         uint64_t n = 0;
-        VkResult r = vkGetQueryPoolResults(g_dev, g_qpool, q->seg[i], 1, sizeof n, &n, sizeof n,
+        VkResult r = p_vkGetQueryPoolResults(g_dev, g_qpool, q->seg[i], 1, sizeof n, &n, sizeof n,
                                            VK_QUERY_RESULT_64_BIT | (flush ? VK_QUERY_RESULT_WAIT_BIT : 0));
         if (r == VK_NOT_READY) return 0;
         if (r == VK_SUCCESS) *samples += n;
