@@ -66,6 +66,24 @@ const char *ps5_title_data_dir(void)
 
 /* ---- the log -------------------------------------------------------------------- */
 
+static int s_log_file = -1, s_log_in = -1, s_log_piped;
+static pthread_t s_log_thread;
+
+static void *log_writer(void *unused)
+{
+    char buf[16384];
+    ssize_t n;
+    (void)unused;
+    while ((n = read(s_log_in, buf, sizeof buf)) > 0)
+        for (ssize_t done = 0; done < n; ) {
+            ssize_t w = write(s_log_file, buf + done, (size_t)(n - done));
+            if (w <= 0) break;
+            done += w;
+        }
+    close(s_log_in);
+    return NULL;
+}
+
 void ps5_title_start(const char *name)
 {
     char path[256], before[256];
@@ -77,11 +95,49 @@ void ps5_title_start(const char *name)
      * can be fetched only while the title runs, so a crashed run's log is
      * read during the next one. */
     (void)rename(path, before);
-    if (freopen(path, "w", stderr)) {
-        setvbuf(stderr, NULL, _IONBF, 0);
-        chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
+    /* A title's writes to its folder are slow (a write can take a few hundred
+     * milliseconds), and whatever thread wrote a line waited for it: the
+     * game's, twice every ten seconds (its frame-rate lines, the Vulkan
+     * driver's). Standard output and error go into a pipe instead, which a
+     * thread of its own empties into the file. */
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int p[2];
+    if (fd >= 0) chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
+    if (fd >= 0 && pipe(p) == 0) {
+        pthread_attr_t attr;
+        s_log_file = fd;
+        s_log_in = p[0];
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, (size_t)256 << 10);
+        if (pthread_create(&s_log_thread, &attr, log_writer, NULL) == 0) {
+            fflush(stdout), fflush(stderr);
+            dup2(p[1], 1), dup2(p[1], 2);
+            close(p[1]);
+            setvbuf(stderr, NULL, _IONBF, 0);
+            setvbuf(stdout, NULL, _IOLBF, 0);
+            s_log_piped = 1;
+        } else {
+            close(p[0]), close(p[1]);
+        }
+        pthread_attr_destroy(&attr);
     }
-    fprintf(stderr, "content %s, data %s: %s\n", ps5_title_content_dir(), data, s_data_why ? s_data_why : "");
+    if (!s_log_piped) {                /* no pipe: the file itself, as before */
+        if (fd >= 0) close(fd);
+        if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    }
+    fprintf(stderr, "content %s, data %s: %s; the log %s\n", ps5_title_content_dir(), data, s_data_why ? s_data_why : "",
+            s_log_piped ? "is written by a thread of its own" : "is written by whoever says something");
+}
+
+/* The log's end: what is in the pipe reaches the file before the title goes. */
+static void log_close(void)
+{
+    if (!s_log_piped) { fflush(NULL); return; }
+    s_log_piped = 0;
+    fflush(NULL);
+    close(1), close(2);                /* the pipe's last writers: the thread reads to its end */
+    pthread_join(s_log_thread, NULL);
+    close(s_log_file);
 }
 
 /* ---- the game's thread ---------------------------------------------------------- */
@@ -132,7 +188,7 @@ int ps5_title_run(int (*body)(void *), void *arg, size_t stack_bytes)
 void ps5_title_exit(int code)
 {
     fprintf(stderr, "exit status %d: asking the shell to close the title\n", code);
-    fflush(NULL);
+    log_close();
     (void)sceSystemServiceLoadExec("exit", NULL);
     for (;;) sceKernelUsleep(100000);   /* the shell closes the title when it gets to it */
 }
