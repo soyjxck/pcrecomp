@@ -51,6 +51,9 @@ const char *hle_d3d9_renderer;
 int d3d9_draw_open(int w, int h, int headless) {
     const char *want = hle_d3d9_renderer ? hle_d3d9_renderer : getenv("HLE_D3D9_RENDERER");
     const gfx_backend *g = &gfx_gles;
+#ifdef GFX_NO_GLES
+    if (!want) want = "vulkan";               /* the one backend such a build has */
+#endif
 #ifdef GFX_WITH_VULKAN
     if (want && !strcmp(want, "vulkan")) g = &gfx_vulkan;
 #else

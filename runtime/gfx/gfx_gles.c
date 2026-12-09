@@ -21,6 +21,15 @@
  * when it stops to wait and when another thread has asked for it (leave),
  * and whoever draws next takes it (enter).
  */
+#ifdef GFX_NO_GLES
+/* A build with no OpenGL ES (GFX_NO_GLES: a games console whose drawing
+ * interface is Vulkan alone): the backend is there and does not open. */
+#include "gfx.h"
+static int no_open(const gfx_open_desc *d) { (void)d; return -1; }
+static const char *no_error(void) { return "this build has no OpenGL ES"; }
+void (*gfx_yield)(void);
+const gfx_backend gfx_gles = { .open = no_open, .last_error = no_error };
+#else
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -1629,3 +1638,4 @@ const gfx_backend gfx_gles = {
     gl_bind_image, gl_compute_create, gl_dispatch, gl_set_target_views, gl_texture_copy, gl_buffer_copy, gl_generate_mips,
     gl_texture_read_raw, gl_buffer_read, gl_clear_image, gl_fill_buffer,
 };
+#endif /* GFX_NO_GLES */
