@@ -35,6 +35,9 @@
 #define HLE_GUEST_ARENA 0x20000000u      /* 512 MB */
 #endif
 #ifdef HLE_GUEST_ARENA
+#ifdef __linux__
+#include <sys/mman.h>                    /* (HLE_ARENA_GUARD) */
+#endif
 #ifdef __SWITCH__
 #include <malloc.h>
 #define arena_alloc(bytes) memalign(GRAN, (bytes))
@@ -191,7 +194,21 @@ uint32_t hle_va_bad(const void *p) {
 static void mem_init_once(void) {
 #ifdef HLE_GUEST_ARENA
     g_host_page = 0x1000;
-    void *block = arena_alloc(HLE_GUEST_ARENA);
+    void *block = NULL;
+#ifdef __linux__
+    /* HLE_ARENA_GUARD=1 (a test of a console's build on Linux): the block is
+     * the start of a 4 GB reservation, and what lies past it and the first
+     * 64 KB are not accessible, as in the based layout. In an arena a guest
+     * access past the block reaches the host's own memory, and one through a
+     * NULL pointer the block's first bytes, and neither faults; here both do,
+     * at the guest's address. */
+    if (getenv("HLE_ARENA_GUARD")) {
+        void *p = mmap(NULL, 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED && mprotect((char *)p + GRAN, HLE_GUEST_ARENA - GRAN, PROT_READ | PROT_WRITE) == 0) block = p;
+        fprintf(stderr, "[mem] the guest's %u MB with guards around them%s\n", (unsigned)(HLE_GUEST_ARENA >> 20), block ? "" : ": not made");
+    }
+#endif
+    if (!block) block = arena_alloc(HLE_GUEST_ARENA);
     if (!block) hle_fatal("cannot allocate %u MB for the guest", (unsigned)(HLE_GUEST_ARENA >> 20));
     g_mem_base = (ptrdiff_t)(uintptr_t)block;
 #else
@@ -234,7 +251,7 @@ static int remap(uint32_t va, uint64_t size, int prot) {
     return p == (void *)host(va) ? 0 : -1;
 #endif
 }
-#ifdef HLE_GUEST_ARENA
+#if defined(HLE_GUEST_ARENA) && !defined(PROT_READ)
 #define PROT_READ  1
 #define PROT_WRITE 2
 #define PROT_NONE  0
