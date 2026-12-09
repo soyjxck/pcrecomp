@@ -217,8 +217,14 @@ static frame_t g_frame[FRAMES];
 static int g_fi;                               /* the frame being recorded */
 #define F (&g_frame[g_fi])
 
+/* An object a command may still use is destroyed once that command is done:
+ * with the frame being recorded, when it is next begun (after its fence).
+ * Between a frame's submission and the next one's first command, the frame
+ * that may use it is the one just submitted, which may still be running:
+ * the next frame's list is emptied as that frame begins, before the one
+ * just submitted is waited for, so the object goes with the frame before. */
 static void bury(dead_kind k, uint64_t a, uint64_t b, uint64_t c) {
-    frame_t *f = F;
+    frame_t *f = F->recording ? F : &g_frame[(g_fi + FRAMES - 1) % FRAMES];
     if (f->ndead == f->capdead) {
         int cap = f->capdead ? f->capdead * 2 : 64;
         dead_t *d = realloc(f->dead, (size_t)cap * sizeof *d);
@@ -270,9 +276,12 @@ typedef struct {
 } tex_t;
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem; VkDeviceSize size; int stream; } buf_t;
 /* slot: what each texture slot of a shader is declared as (GFX_TEX_* + 1; 0 unused) */
-typedef struct { int used; VkShaderModule mod; gfx_stage st; uint8_t slot[SLOTS]; } shd_t;
+/* inputs, ints, uints: the vertex stage's input locations, a bit each, and which are integers */
+typedef struct { int used; VkShaderModule mod; gfx_stage st; uint8_t slot[SLOTS]; uint32_t inputs, ints, uints; } shd_t;
 /* a pipeline: graphics, or compute (then d.vs is its shader); its pipeline layout (Direct3D 9's, or its gfx_layout's) */
-typedef struct { int used, compute; gfx_pipeline_desc d; VkPipeline pipe; VkPipelineLayout pl; uint8_t slot[SLOTS]; unsigned streams; } pipe_t;
+/* constants: the binding of the constant inputs (vertex_constants), -1 for none */
+typedef struct { int used, compute; gfx_pipeline_desc d; VkPipeline pipe; VkPipelineLayout pl; uint8_t slot[SLOTS]; unsigned streams;
+                 int constants; } pipe_t;
 #define MAX_TEX 16384
 #define MAX_BUF 8192
 #define MAX_SHD 2048
@@ -538,6 +547,8 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d);
 static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int hh, const void *px, int row_bytes);
 static gfx_view vk_view_create(const gfx_view_desc *d);
 static gfx_view g_stand_in[5][4];              /* (stand_in below) */
+static gfx_buffer g_vertex_constants;          /* (0,0,0,1): vertex inputs a layout leaves out (vk_pipeline_create) */
+static gfx_buffer vk_buffer_create(gfx_buffer_kind k, size_t size, const void *data);
 static int vk_open(const gfx_open_desc *d) {
     g_cfg = *d;
     const char *exts[16];
@@ -693,6 +704,15 @@ static int vk_open(const gfx_open_desc *d) {
             gfx_view_desc vd = { tx, vt };
             g_stand_in[vt][cls] = vk_view_create(&vd);
         }
+    {
+        /* what a vertex input the layout leaves out reads (vk_pipeline_create):
+         * (0,0,0,1) as floats, then as 32-bit integers */
+        static const float k[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        static const int32_t one[4] = { 0, 0, 0, 1 };
+        uint8_t data[32];
+        memcpy(data, k, 16), memcpy(data + 16, one, 16);
+        g_vertex_constants = vk_buffer_create(GFX_BUF_VERTEX, sizeof data, data);
+    }
     if (g_surface && make_swapchain(1) != 0) goto fail;
     g_open = 1;
     fprintf(stderr, "[d3d9] Vulkan %u.%u, %s (%s)\n", VK_VERSION_MAJOR(g_props.apiVersion), VK_VERSION_MINOR(g_props.apiVersion),
@@ -835,7 +855,7 @@ static gfx_texture vk_texture_create(const gfx_texture_desc *d) {
     memset(t, 0, sizeof *t);
     int depth = (d->use & GFX_USE_DEPTH) != 0;
     t->w = d->w, t->h = d->h, t->levels = d->levels > 0 ? d->levels : 1, t->gfmt = d->fmt, t->use = d->use;
-    t->type = !depth && (d->type == GFX_TEX_CUBE || d->type == GFX_TEX_3D) ? d->type : GFX_TEX_2D;
+    t->type = d->type == GFX_TEX_CUBE || (!depth && d->type == GFX_TEX_3D) ? d->type : GFX_TEX_2D;   /* (a depth cube: a shadow cube's stand-in) */
     t->layers = t->type == GFX_TEX_3D ? 1 : d->layers > 0 ? d->layers : t->type == GFX_TEX_CUBE ? 6 : 1;
     t->depth = t->type == GFX_TEX_3D && d->depth > 0 ? d->depth : 1;
     t->general = ((d->use & GFX_USE_TARGET) && (t->levels > 1 || t->layers > 1)) || (d->use & GFX_USE_STORAGE);
@@ -1042,6 +1062,20 @@ static gfx_shader vk_shader_create(gfx_stage stage, const char *src) {
                 if (*d >= '0' && *d <= '9') n = (int)strtol(d, NULL, 10);         /* (u_t10..u_t19: two digits) */
                 if (n >= 0 && n < SLOTS) g_shd[i].slot[n] = (uint8_t)(k + 1);
             }
+        /* The vertex stage's inputs ("layout(location = 1) in vec3 a_normal"):
+         * one the vertex layout does not give is read from vertex_constants. */
+        g_shd[i].inputs = g_shd[i].ints = g_shd[i].uints = 0;
+        for (const char *s = src; stage == GFX_STAGE_VERTEX && (s = strstr(s, "layout(location = ")) != NULL; ) {
+            s += 18;
+            int loc = (int)strtol(s, NULL, 10);
+            const char *q = strchr(s, ')');
+            if (!q) break;
+            for (q++; *q == ' '; q++) {}
+            if (strncmp(q, "in ", 3) || loc < 0 || loc >= 32) continue;
+            g_shd[i].inputs |= 1u << loc;
+            if (q[3] == 'i') g_shd[i].ints |= 1u << loc;
+            if (q[3] == 'u') g_shd[i].uints |= 1u << loc;
+        }
         out = (gfx_shader)(i + 1);
     }
     free(spv);
@@ -1130,6 +1164,8 @@ static gfx_view vk_view_create(const gfx_view_desc *d) {
     vi.image = t->img, vi.format = d->fmt ? vk_format(d->fmt) : t->fmt, vi.components = t->comps;
     vi.viewType = vt[d->type >= 0 && d->type < 5 ? d->type : 0];
     if (t->type == GFX_TEX_3D) vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    /* a cube's view of what is not a cube does not exist (and a 2D view of a cube's face is fine) */
+    if ((vi.viewType == VK_IMAGE_VIEW_TYPE_CUBE || vi.viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && t->type != GFX_TEX_CUBE) return 0;
     int first = d->first_level < t->levels ? d->first_level : t->levels - 1;
     int n = d->levels > 0 && first + d->levels <= t->levels ? d->levels : t->levels - first;
     int fl = d->first_layer < t->layers ? d->first_layer : t->layers - 1;
@@ -1349,8 +1385,8 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs->mod, "main", NULL },
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_GEOMETRY_BIT, gs ? gs->mod : VK_NULL_HANDLE, "main", NULL } };
     /* a binding for each stream the attributes read, at its rate */
-    VkVertexInputBindingDescription bind[GFX_MAX_STREAMS];
-    VkVertexInputAttributeDescription at[GFX_MAX_ATTRIBS];
+    VkVertexInputBindingDescription bind[GFX_MAX_STREAMS + 1];
+    VkVertexInputAttributeDescription at[GFX_MAX_ATTRIBS + 32];
     unsigned streams = 0;
     uint32_t nbind = 0;
     for (int a = 0; a < d->nattribs; a++) {
@@ -1361,7 +1397,30 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
                                                                (d->per_instance >> s & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
         streams |= 1u << s;
     }
-    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, nbind, bind, d->nattribs, at };
+    /* An input the shader declares and the layout does not give reads
+     * (0,0,0,1), as a disabled attribute array does in OpenGL (Direct3D 9's
+     * fixed function declares a normal and two colours whatever the vertex
+     * holds); in Vulkan such an input is undefined, and a driver may read
+     * through nothing. A binding of stride 0 serves them all. */
+    uint32_t nat = (uint32_t)d->nattribs, given = 0;
+    for (int a = 0; a < d->nattribs; a++) if (d->attrib[a].location < 32) given |= 1u << d->attrib[a].location;
+    uint32_t missing = vs->inputs & ~given;
+    int constants = -1;
+    if (missing) {
+        uint32_t most = g_props.limits.maxVertexInputBindings;
+        constants = most > GFX_MAX_STREAMS ? GFX_MAX_STREAMS : -1;
+        for (int b = GFX_MAX_STREAMS - 1; constants < 0 && b >= 0; b--) if (!(streams >> b & 1)) constants = b;
+        if (constants >= 0) {
+            bind[nbind++] = (VkVertexInputBindingDescription){ (uint32_t)constants, 0, VK_VERTEX_INPUT_RATE_VERTEX };
+            for (uint32_t loc = 0; loc < 32; loc++) {
+                if (!(missing >> loc & 1)) continue;
+                VkFormat f = vs->ints >> loc & 1 ? VK_FORMAT_R32G32B32A32_SINT : vs->uints >> loc & 1 ? VK_FORMAT_R32G32B32A32_UINT
+                                                                                    : VK_FORMAT_R32G32B32A32_SFLOAT;
+                at[nat++] = (VkVertexInputAttributeDescription){ loc, (uint32_t)constants, f, f == VK_FORMAT_R32G32B32A32_SFLOAT ? 0u : 16u };
+            }
+        }
+    }
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, nbind, bind, nat, at };
     static const VkPrimitiveTopology topo[] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, topo[d->topology < 3 ? d->topology : 2], VK_FALSE };
     VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
@@ -1426,6 +1485,7 @@ static gfx_pipeline vk_pipeline_create(const gfx_pipeline_desc *d) {
         return 0;
     }
     g_pipe[i].used = 1, g_pipe[i].compute = 0, g_pipe[i].d = *d, g_pipe[i].streams = streams, g_pipe[i].pl = pl;
+    g_pipe[i].constants = constants;
     for (int s = 0; s < SLOTS; s++) g_pipe[i].slot[s] = fs->slot[s] ? fs->slot[s] : vs->slot[s];
     return (gfx_pipeline)(i + 1);
 }
@@ -1615,6 +1675,13 @@ vertices:
         VkBuffer vbuf = B(dd->vb[s])->buf;
         VkDeviceSize voff = dd->vb_offset[s];
         p_vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &vbuf, &voff);
+    }
+    if (p->constants >= 0) {
+        buf_t *b = B(g_vertex_constants);
+        if (b) {
+            VkDeviceSize zero = 0;
+            p_vkCmdBindVertexBuffers(cb, (uint32_t)p->constants, 1, &b->buf, &zero);
+        }
     }
     uint32_t inst = dd->instances > 1 ? (uint32_t)dd->instances : 1;
     if (!dd->index_size) {
