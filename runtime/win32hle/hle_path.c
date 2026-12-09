@@ -21,6 +21,7 @@
  * hle_guest_path, for GetCurrentDirectoryA and GetModuleFileNameA.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,14 +47,43 @@ static char *no_device(char *p) {
     if (c && c[1] == '/' && !memchr(p, '/', (size_t)(c - p))) memmove(p, c + 1, strlen(c + 1) + 1);
     return p;
 }
-static char *hle_getcwd(char *buf, size_t n) { return no_device(getcwd(buf, n)); }
+static char *host_getcwd(char *buf, size_t n) { return no_device(getcwd(buf, n)); }
 static char *hle_realpath(const char *path) {
     char *r = realpath(path, NULL);
     return r ? no_device(r) : strdup(path);     /* a folder that cannot be resolved is taken as spelled */
 }
-#define getcwd(b, n)   hle_getcwd((b), (n))
 #define realpath(p, r) hle_realpath(p)
+#else
+#define host_getcwd getcwd
 #endif
+
+/* ---- the working directory ----
+ * The process's own, where the host lets a program change it. A PlayStation 5
+ * title is refused chdir: there it is kept here (hle_chdir), and a relative
+ * guest path, the current directory the guest asks for and the paths it is
+ * shown are all taken against it. NULL: the process's. */
+static char *g_cwd;
+char *hle_getcwd(char *buf, size_t n) {
+    if (!g_cwd) return host_getcwd(buf, n);
+    if (strlen(g_cwd) >= n) { errno = ERANGE; return NULL; }
+    return strcpy(buf, g_cwd);
+}
+static void absolute(const char *host, char *out, size_t n);
+static int normalize_absolute(const char *path, char *out, size_t n);
+int hle_chdir(const char *dir) {
+    static int said, refuse = -1;
+    if (refuse < 0) refuse = getenv("HLE_NO_CHDIR") != NULL;     /* a test of the console's way on a desktop */
+    if (!refuse && chdir(dir) == 0) { free(g_cwd); g_cwd = NULL; return 0; }
+    int err = refuse ? EPERM : errno;
+    char abs[1024], norm[1024];
+    struct stat st;
+    absolute(dir, abs, sizeof abs);
+    if (stat(abs, &st) != 0 || !S_ISDIR(st.st_mode) || !normalize_absolute(abs, norm, sizeof norm)) { errno = err; return -1; }
+    if (!said++) fprintf(stderr, "[path] the host refuses chdir (%s): the working directory is kept by win32hle\n", strerror(err));
+    free(g_cwd);
+    g_cwd = strdup(norm);
+    return 0;
+}
 
 void hle_set_drive(char letter, const char *host_root) {
     int i = (letter | 0x20) - 'a';
@@ -202,7 +232,7 @@ void hle_set_overlay(const char *base, const char *overlay) {
 /* host as an absolute path, if it is relative (to the cwd). */
 static void absolute(const char *host, char *out, size_t n) {
     char cwd[768];
-    if (host[0] == '/' || !getcwd(cwd, sizeof cwd)) snprintf(out, n, "%s", host);
+    if (host[0] == '/' || !hle_getcwd(cwd, sizeof cwd)) snprintf(out, n, "%s", host);
     else snprintf(out, n, "%s/%s", cwd, strcmp(host, ".") ? host : "");
     size_t l = strlen(out);
     while (l > 1 && out[l - 1] == '/') out[--l] = 0;
@@ -327,6 +357,8 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
         anchor = root && *root ? root : "/";
         snprintf(out, n, "%s", anchor);
         while (*p == '\\' || *p == '/') p++;
+    } else if (g_cwd) {
+        snprintf(out, n, "%s", g_cwd);                /* relative: to the kept working directory */
     }
     while (*p) {
         const char *e = p;
@@ -352,7 +384,7 @@ void hle_guest_path(const char *host, char *out, size_t n) {
 #endif
     if (host[0] != '/') {
         char cwd[768];
-        if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+        if (!hle_getcwd(cwd, sizeof cwd)) cwd[0] = 0;
         snprintf(abs, sizeof abs, "%s/%s", cwd, host);
     } else {
         snprintf(abs, sizeof abs, "%s", host);

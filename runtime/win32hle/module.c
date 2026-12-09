@@ -288,7 +288,7 @@ static void k_LoadStringA(void) { RET((uint32_t)hle_load_string(A32(0), A32(1), 
 /* ---- the current directory, as the guest sees it ---- */
 static void k_GetCurrentDirectoryA(void) {               /* (size, buf) */
     char cwd[1024], g[1024];
-    if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+    if (!hle_getcwd(cwd, sizeof cwd)) cwd[0] = 0;
     hle_guest_path(cwd, g, sizeof g);
     uint32_t n = (uint32_t)strlen(g), size = A32(0);
     char *buf = ASTR(1);
@@ -298,7 +298,7 @@ static void k_GetCurrentDirectoryA(void) {               /* (size, buf) */
 }
 static void k_SetCurrentDirectoryA(void) {
     char host[1024];
-    if (hle_host_path(ASTR(0), host, sizeof host) && chdir(host) == 0) RET(1, 1);
+    if (hle_host_path(ASTR(0), host, sizeof host) && hle_chdir(host) == 0) RET(1, 1);
     hle_set_last_error(3u);                               /* ERROR_PATH_NOT_FOUND */
     RET(0, 1);
 }

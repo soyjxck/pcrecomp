@@ -618,7 +618,7 @@ static void k_GetDiskFreeSpaceExA(void) {
             hle_set_last_error(87u); RET(0, 4);
         }
     if (!guest) {
-        if (!getcwd(current, sizeof current)) { hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
+        if (!hle_getcwd(current, sizeof current)) { hle_set_last_error(errno_to_win(errno)); RET(0, 4); }
         hle_guest_path(current, guest_current, sizeof guest_current);
         if (!guest_current[0] || guest_current[1] != ':') { hle_set_last_error(120u); RET(0, 4); }
         root[0] = guest_current[0]; root[1] = ':'; root[2] = '\\'; root[3] = 0; guest = root;
@@ -874,7 +874,7 @@ static void k_GetFullPathNameA(void) {
     char abs[1024];
     if (name && (name[0] == '/' || name[0] == '\\' || (name[0] && name[1] == ':')))
         snprintf(abs, sizeof abs, "%s", name);
-    else { char cwd[768]; if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0; snprintf(abs, sizeof abs, "%s/%s", cwd, name ? name : ""); }
+    else { char cwd[768]; if (!hle_getcwd(cwd, sizeof cwd)) cwd[0] = 0; snprintf(abs, sizeof abs, "%s/%s", cwd, name ? name : ""); }
     char *buf = ASTR(2); uint32_t n = A32(1);
     if (buf && n) { strncpy(buf, abs, n - 1); buf[n - 1] = 0; }
     if (A32(3) && buf) {

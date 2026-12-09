@@ -274,6 +274,12 @@ int  hle_overlay_of(const char *host, char *out, size_t n);       /* -1: not und
 int  hle_host_path_for_write(const char *guest, char *out, size_t n, int keep);
 int  hle_host_path_base(const char *guest, char *out, size_t n);  /* ignoring the overlay */
 void hle_guest_path(const char *host, char *out, size_t n);
+/* The working directory: chdir and getcwd, or where the host refuses chdir
+ * (a PlayStation 5 title) one kept by win32hle, which every relative guest
+ * path is taken against. A host's own relative opens are not: it asks
+ * hle_getcwd for the folder and spells the path out. */
+int   hle_chdir(const char *host_dir);
+char *hle_getcwd(char *buf, size_t n);
 void hle_path_changed(void);          /* a file was made, removed or renamed: the kept directory listings go */
 
 /* ---- host services a shim may need (kernel32.c) ---- */
