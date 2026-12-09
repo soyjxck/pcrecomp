@@ -282,8 +282,9 @@ static void k_FileTimeToSystemTime(void) {               /* (&ft, &st) */
     RET(1, 2);
 }
 /* newlib (the Switch) has neither timegm nor a time zone: UTC is local time
- * there, and a file's times cannot be set. */
-#ifdef __SWITCH__
+ * there, and a file's times cannot be set. No module a PlayStation 5 title
+ * loads has timegm either. */
+#if defined(__SWITCH__) || defined(__PROSPERO__)
 static time_t hle_timegm(const struct tm *t) {
     /* days from 1970-01-01 to the civil date (Howard Hinnant's algorithm) */
     int y = t->tm_year + 1900, m = t->tm_mon + 1;

@@ -28,11 +28,19 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
-#if defined(__SWITCH__) && !defined(HLE_GUEST_ARENA)
+/* The consoles: the Switch, and the PlayStation 5, whose anonymous mappings
+ * come out of a small budget (its title heap, where the block is allocated,
+ * is direct memory: ports/ps5). */
+#if (defined(__SWITCH__) || defined(__PROSPERO__)) && !defined(HLE_GUEST_ARENA)
 #define HLE_GUEST_ARENA 0x20000000u      /* 512 MB */
 #endif
 #ifdef HLE_GUEST_ARENA
+#ifdef __SWITCH__
 #include <malloc.h>
+#define arena_alloc(bytes) memalign(GRAN, (bytes))
+#else
+#define arena_alloc(bytes) aligned_alloc(GRAN, (bytes))
+#endif
 #ifndef ARENA_ANY_LO
 #define ARENA_ANY_LO 0x02000000u         /* where reservations without an address go */
 #endif
@@ -183,7 +191,7 @@ uint32_t hle_va_bad(const void *p) {
 static void mem_init_once(void) {
 #ifdef HLE_GUEST_ARENA
     g_host_page = 0x1000;
-    void *block = memalign(GRAN, HLE_GUEST_ARENA);
+    void *block = arena_alloc(HLE_GUEST_ARENA);
     if (!block) hle_fatal("cannot allocate %u MB for the guest", (unsigned)(HLE_GUEST_ARENA >> 20));
     g_mem_base = (ptrdiff_t)(uintptr_t)block;
 #else

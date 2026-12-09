@@ -279,6 +279,30 @@ static void w_gethostname(void) {
     if (gethostname(ASTR(0), A32(1)) != 0) FAIL(2);
     RET(0, 2);
 }
+#ifdef __PROSPERO__
+/* No module a PlayStation 5 title loads exports gethostbyname: getaddrinfo
+ * (the platform layer's, ports/ps5) answers the same question. */
+static struct hostent *ps5_gethostbyname(const char *name) {
+    static __thread struct hostent h;
+    static __thread char *list[9];
+    static __thread struct in_addr addrs[8];
+    static __thread char nm[256];
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    if (getaddrinfo(name, NULL, &hints, &res) != 0 || !res) return NULL;
+    int n = 0;
+    for (struct addrinfo *a = res; a && n < 8; a = a->ai_next)
+        if (a->ai_family == AF_INET) addrs[n] = ((struct sockaddr_in *)a->ai_addr)->sin_addr, list[n] = (char *)&addrs[n], n++;
+    list[n] = NULL;
+    freeaddrinfo(res);
+    if (!n) return NULL;
+    snprintf(nm, sizeof nm, "%s", name);
+    h.h_name = nm, h.h_aliases = NULL, h.h_addrtype = AF_INET, h.h_length = 4, h.h_addr_list = list;
+    return &h;
+}
+#define gethostbyname ps5_gethostbyname
+#endif
 /* hostent, in guest-readable memory: name, aliases, addrtype(2), length(2),
  * addr_list. One per thread, as Winsock's is. */
 static void w_gethostbyname(void) {
