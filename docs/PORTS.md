@@ -11,6 +11,7 @@ pcrecomp title can use it:
 |---|---|
 | `ports/setup-consoles.sh` | The Docker driver both repos had, with the game taken out. Run from a title's repo; it reads that title's `ports/ports.conf` and `ports/targets.tsv` (format in the script's header). |
 | `ports/sdl2lite/` | A software slice of SDL2 for toolchains with none (PS3, Dreamcast, Xbox 360): one framebuffer, a backend per console. It has what SkiFree calls; a title that calls more adds it here. `backend_ppm.c` is a headless desktop backend for testing. |
+| `ports/ps5/` | A win32hle game as a PlayStation 5 homebrew title: SDL2 with drivers for the console (display through Vulkan, sound, pad), the libraries a title links built from pinned releases, the process glue and the link into a signed title folder. Not the Docker table: it builds with the PS5 payload SDK and PS5_Vulkan (`ports/ps5/README.md`). |
 | `ports/recipes/` | SkiFree's build script for each target and both repos' `targets.tsv`: the image, compiler flags, libraries and packaging each toolchain wants. Copy the ones a title needs. They source SkiFree's `env.sh` (here as `env.skifree.sh`). |
 
 ## Targets
@@ -25,6 +26,7 @@ pcrecomp title can use it:
 | PS2 | MIPS | LE | 32 MB | yes | `ps2dev/ps2dev` |
 | Original Xbox | x86 | LE | 64 MB | nxdk's | `ghcr.io/xboxdev/nxdk` |
 | PS4 | x86-64 | LE | plenty | OpenOrbis | `openorbisofficial/toolchain` |
+| PS5 (win32hle titles) | x86-64 | LE | plenty | `ports/ps5` | payload SDK + PS5_Vulkan, not Docker |
 | Dreamcast | SH-4 | LE | 16 MB | sdl2lite | `kazade/dreamcast-sdk` |
 | Wii / GameCube | PowerPC | **BE** | 88 / 24 MB | yes | `devkitpro/devkitppc` |
 | PS3 | PowerPC | **BE** | 256 MB | sdl2lite | `ps3dev/ps3dev:submodules` |
