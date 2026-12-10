@@ -35,8 +35,25 @@ d3d9_state d3d9;
 int hle_d3d9_headless;
 int hle_d3d9_log;                              /* say what is drawn into, through which viewport, and what is read back */
 void (*hle_d3d9_frame_hook)(unsigned frame);
+/* A host's look at the game's frames and its device, where it wraps them on
+ * Windows' own Direct3D 9: the presentation parameters of CreateDevice and
+ * Reset before they are taken (pp: their guest address, which the hook may
+ * change; reset: 0 for CreateDevice), and each Present before the frame is
+ * shown (the hook may show frames of its own meanwhile, with
+ * hle_d3d9_present_now). */
+void (*hle_d3d9_swap_hook)(uint32_t pp, int reset);
+void (*hle_d3d9_present_hook)(void);
 static int g_desk_w = 1280, g_desk_h = 720;
 void hle_d3d9_desktop(int w, int h) { g_desk_w = w, g_desk_h = h; }
+/* The display modes IDirect3D9 lists (a host's: the monitor's own), else a
+ * few of the usual sizes and the desktop's. */
+#define MAX_MODES 64
+static struct { int w, h; } g_mode[MAX_MODES];
+static int g_nmode;
+void hle_d3d9_modes(const int *wh, int n) {
+    g_nmode = 0;
+    for (int i = 0; i < n && g_nmode < MAX_MODES; i++) g_mode[g_nmode].w = wh[2 * i], g_mode[g_nmode++].h = wh[2 * i + 1];
+}
 
 static uint32_t g_d3d, g_dev;
 static uint32_t g_vt_d3d, g_vt_dev, g_vt_tex, g_vt_surf, g_vt_vb, g_vt_ib, g_vt_vs, g_vt_ps, g_vt_decl;
@@ -816,6 +833,7 @@ static void target_set(d3d9_surface *s) {      /* the viewport follows what is d
  * quality, swap effect, window, windowed, auto depth, its format, flags,
  * refresh rate, interval. */
 static uint32_t swap_setup(uint32_t pp) {
+    if (hle_d3d9_swap_hook) hle_d3d9_swap_hook(pp, d3d9.open);
     int w = (int)MEM32(pp), h = (int)MEM32(pp + 4);
     if (w <= 0 || h <= 0) w = g_desk_w, h = g_desk_h;
     MEM32(pp) = (uint32_t)w, MEM32(pp + 4) = (uint32_t)h;
@@ -892,7 +910,10 @@ static void dv_SetCursorPosition(void) { RETV(4); }
 static void dv_ShowCursor(void) { RET(0, 2); }
 static void dv_GetNumberOfSwapChains(void) { RET(1, 1); }
 static void dv_Reset(void) { RET(swap_setup(A32(1)), 2); }
+void hle_d3d9_present_now(void) { if (d3d9.open) d3d9_draw_present(); }
+uint32_t hle_d3d9_device(void) { return d3d9.open ? g_dev : 0; }
 static void dv_Present(void) {                 /* (this, from, to, window, dirty) */
+    if (hle_d3d9_present_hook) hle_d3d9_present_hook();
     d3d9_draw_present();
     d3d9.frame++;
     if (hle_d3d9_frame_hook) hle_d3d9_frame_hook(d3d9.frame);
@@ -1471,9 +1492,18 @@ static void q_GetData(void) {                  /* (this, data, size, flags): S_O
 }
 
 /* ---- IDirect3D9 ------------------------------------------------------------------------ */
-static const struct { int w, h; } g_modes[] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1366, 768 },
-                                                { 1600, 900 }, { 1920, 1080 } };
-#define N_MODES (int)(sizeof g_modes / sizeof g_modes[0])
+static void modes_default(void) {
+    static const int usual[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1366, 768 },
+                                    { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 } };
+    int n = 0, desk = 0;
+    for (int i = 0; i < (int)(sizeof usual / sizeof usual[0]); i++) {
+        if (usual[i][0] > g_desk_w || usual[i][1] > g_desk_h) continue;           /* not past the screen */
+        g_mode[n].w = usual[i][0], g_mode[n++].h = usual[i][1];
+        desk |= usual[i][0] == g_desk_w && usual[i][1] == g_desk_h;
+    }
+    if (!desk) g_mode[n].w = g_desk_w, g_mode[n++].h = g_desk_h;
+    g_nmode = n;
+}
 static void d3_Release(void) { RET(COUNT(A32(0)) > 1 ? --COUNT(A32(0)) : 0, 1); }
 static void d3_RegisterSoftwareDevice(void) { RET(D3D_OK, 2); }
 static void d3_GetAdapterCount(void) { RET(1, 1); }
@@ -1481,15 +1511,20 @@ static void d3_GetAdapterIdentifier(void) {    /* (this, adapter, flags, &identi
     uint32_t p = A32(3);
     if (A32(1) || !p) RET(D3DERR_INVALIDCALL, 4);
     memset(hle_ptr(p), 0, 1100);
+    const gfx_caps *gc = d3d9_draw_caps();
     strcpy(hle_ptr(p), "win32hle");                                           /* the driver's file */
-    strcpy(hle_ptr(p + 512), "OpenGL ES 3");                                  /* what the card is called */
+    strncpy(hle_ptr(p + 512), gc && gc->name ? gc->name : hle_d3d9_renderer ? hle_d3d9_renderer : "OpenGL ES 3", 511);
     strcpy(hle_ptr(p + 1024), "\\\\.\\DISPLAY1");
     RET(D3D_OK, 4);
 }
-static void d3_GetAdapterModeCount(void) { RET(A32(1) || A32(2) != D3DFMT_X8R8G8B8 ? 0 : N_MODES, 3); }
+static void d3_GetAdapterModeCount(void) {
+    if (!g_nmode) modes_default();
+    RET(A32(1) || A32(2) != D3DFMT_X8R8G8B8 ? 0 : (uint32_t)g_nmode, 3);
+}
 static void d3_EnumAdapterModes(void) {        /* (this, adapter, format, number, &mode) */
-    if (A32(1) || A32(2) != D3DFMT_X8R8G8B8 || A32(3) >= (uint32_t)N_MODES || !A32(4)) RET(D3DERR_INVALIDCALL, 5);
-    mode_write(A32(4), g_modes[A32(3)].w, g_modes[A32(3)].h);
+    if (!g_nmode) modes_default();
+    if (A32(1) || A32(2) != D3DFMT_X8R8G8B8 || A32(3) >= (uint32_t)g_nmode || !A32(4)) RET(D3DERR_INVALIDCALL, 5);
+    mode_write(A32(4), g_mode[A32(3)].w, g_mode[A32(3)].h);
     RET(D3D_OK, 5);
 }
 static void d3_GetAdapterDisplayMode(void) { if (A32(2)) mode_write(A32(2), g_desk_w, g_desk_h); RET(D3D_OK, 3); }

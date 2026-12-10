@@ -46,26 +46,44 @@ const gfx_backend *d3d9_draw_backend(void) { return g_gfx; }
 static void on_leave(int waiting) { if (g_gfx) g_gfx->leave(waiting); }
 
 /* The backend: hle_d3d9_renderer (a host's setting), else HLE_D3D9_RENDERER,
- * else OpenGL ES; one that does not open gives way to OpenGL ES. */
+ * else OpenGL ES; one that does not open gives way to OpenGL ES, in a build
+ * that has it.
+ *
+ * hle_d3d9_host_window: the device's window (CreateDevice's, an HWND of the
+ * host's own on a Windows host) is the one drawn into; the backend makes no
+ * window of its own. */
 const char *hle_d3d9_renderer;
+int hle_d3d9_host_window;
+static const gfx_backend *backend_named(const char *want) {
+#ifdef GFX_WITH_VULKAN
+    if (want && !strcmp(want, "vulkan")) return &gfx_vulkan;
+#endif
+#ifdef GFX_WITH_D3D12
+    if (want && !strcmp(want, "d3d12")) return &gfx_d3d12;
+#endif
+    if (want && strcmp(want, "gles")) fprintf(stderr, "[d3d9] renderer %s is not in this build\n", want);
+    return &gfx_gles;
+}
 int d3d9_draw_open(int w, int h, int headless) {
     const char *want = hle_d3d9_renderer ? hle_d3d9_renderer : getenv("HLE_D3D9_RENDERER");
-    const gfx_backend *g = &gfx_gles;
 #ifdef GFX_NO_GLES
-    if (!want) want = "vulkan";               /* the one backend such a build has */
+    if (!want) want = "vulkan";               /* the one backend such a build is sure to have */
 #endif
-#ifdef GFX_WITH_VULKAN
-    if (want && !strcmp(want, "vulkan")) g = &gfx_vulkan;
-#else
-    if (want && strcmp(want, "gles")) fprintf(stderr, "[d3d9] renderer %s is not in this build: OpenGL ES\n", want);
-#endif
+    const gfx_backend *g = backend_named(want);
     gfx_open_desc d = { hle_d3d9_title, w, h, headless, hle_d3d9_stream, hle_d3d9_read_quarter };
+    d.window = hle_d3d9_host_window && !headless ? (void *)(uintptr_t)d3d9.window : NULL;
     gfx_yield = hle_yield;
     if (g->open(&d) != 0) {
         if (g == &gfx_gles) return -1;
+#ifdef GFX_NO_GLES
+        fprintf(stderr, "[d3d9] %s did not open%s%s\n", want, g->last_error && g->last_error()[0] ? ": " : "",
+                g->last_error ? g->last_error() : "");
+        return -1;
+#else
         fprintf(stderr, "[d3d9] %s did not open: OpenGL ES instead\n", want);
         g = &gfx_gles;
         if (g->open(&d) != 0) return -1;
+#endif
     }
     g_gfx = g;
     g_gfx->caps(&g_caps);

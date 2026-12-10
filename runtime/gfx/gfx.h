@@ -297,6 +297,8 @@ typedef struct {
     int headless;                           /* no window: draw offscreen (test runs) */
     int stream;                             /* stream per-draw data through one ring (else a buffer each) */
     int read_quarter;                       /* GL under an emulator that reads back a quarter of each row */
+    void *window;                           /* a window of the host's own to draw into (an HWND on Windows); NULL: the backend
+                                             * makes one (SDL) */
 } gfx_open_desc;
 
 typedef struct {
@@ -325,7 +327,7 @@ typedef struct {
 typedef struct gfx_backend {
     int  (*open)(const gfx_open_desc *d);               /* the window too, unless headless: 0 if it worked */
     void (*caps)(gfx_caps *c);
-    void *(*window)(void);                              /* the SDL_Window, or NULL */
+    void *(*window)(void);                              /* the SDL_Window it made, or NULL (none, or the host's own) */
     void (*drawable_size)(int *w, int *h);              /* the window's pixels */
 
     gfx_texture (*texture_create)(const gfx_texture_desc *d);
@@ -412,6 +414,7 @@ typedef struct gfx_backend {
 
 extern const gfx_backend gfx_gles;                     /* gfx_gles.c */
 extern const gfx_backend gfx_vulkan;                   /* gfx_vulkan.c (GFX_WITH_VULKAN) */
+extern const gfx_backend gfx_d3d12;                    /* gfx_d3d12.c (GFX_WITH_D3D12, Windows) */
 
 /* The host's yield, for a backend that must wait for a context's owner to
  * let go (win32hle sets it to hle_yield). */

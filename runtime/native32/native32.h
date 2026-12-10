@@ -203,6 +203,11 @@ recomp_func_t native32_shim(const char* name);
  * game that finds DirectDrawCreateEx at run time gets native32's DirectDraw
  * as an importer does (modules32.c, codepage.c). Valid after native32_bind. */
 uint32_t native32_shim_va(const char* name);
+/* A shim a host adds while the guest runs (a method of a COM object it serves
+ * itself, an export it hands out through GetProcAddress): its VA, which lifted
+ * code calls as it calls any shim, and Windows' code through the exception
+ * handler, as it calls any guest function. name is kept, not copied. */
+uint32_t native32_add_shim(const char* name, recomp_func_t fn);
 
 /* Name for a native address ("kernel32.dll!CreateFileA"), or NULL. */
 const char* native32_name(uint32_t va);

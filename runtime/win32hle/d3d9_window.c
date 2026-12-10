@@ -5,8 +5,17 @@
  * The window itself is the gfx backend's (it makes it with what its API
  * needs); this reads its events on the thread that made it, and maps a point
  * of the window back to the back buffer with the present's own sums.
+ *
+ * On a Windows host (HLE_ON_NATIVE32) the window is the game's own, a real
+ * one, and Windows hands its input to the game: nothing to do here.
  */
-#ifdef HLE_WITH_D3D9
+#if defined(HLE_WITH_D3D9) && defined(HLE_ON_NATIVE32)
+#include "d3d9_priv.h"
+void d3d9_window_due(void) {}
+void d3d9_window_pump(void) {}
+void d3d9_window_open(void) {}
+void hle_d3d9_touch(int down, int x, int y) { (void)down, (void)x, (void)y; }
+#elif defined(HLE_WITH_D3D9)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif

@@ -713,6 +713,12 @@ static uint32_t g_shim_page;
 static native32_shim_t* g_shims;
 static int g_nshims;
 #define IS_SHIM_VA(va) (g_shim_page && (va) >= g_shim_page && (va) < g_shim_page + 0x10000u)
+/* Shims a host adds as the guest runs (native32_add_shim: the methods of COM
+ * objects it serves itself), from the top of the page down, so that their VAs
+ * do not depend on what any bind did. */
+#define MAX_ADDED 2048
+static struct { const char* name; recomp_func_t fn; } g_added[MAX_ADDED];
+static volatile LONG g_nadded;
 
 /* A C++ exception a native callee throws out through the bridge (eh32.c). */
 static int foreign_throw_filter(EXCEPTION_POINTERS* ep, uint32_t* obj, uint32_t* info);
@@ -1312,8 +1318,13 @@ static void gen_bridge(void) {
  * import, a GetProcAddress result, a COM method. */
 recomp_func_t recomp_lookup_import(uint32_t va) {
     if (IS_SHIM_VA(va)) {                     /* bind gave shim i the VA page + 16 * i */
-        uint32_t i = (va - g_shim_page) >> 4;
-        return i < (uint32_t)g_nshims && g_shims[i].va == va ? g_shims[i].fn : NULL;
+        uint32_t i = (va - g_shim_page) >> 4, k = (g_shim_page + 0x10000u - va) >> 4;
+        if (i < (uint32_t)g_nshims && g_shims[i].va == va) return g_shims[i].fn;
+        if (!(va & 15u) && k >= 1 && k <= (uint32_t)g_nadded) {     /* added: k = 1 is the top slot */
+            g_cur_import = g_added[k - 1].name;
+            return g_added[k - 1].fn;
+        }
+        return NULL;
     }
     if (va < 0x10000u) return NULL;
     if (native32_in_guest(va) && !native_module_at(va) && !data_section_code(va)) return NULL;
@@ -2609,6 +2620,16 @@ int native32_headless(void) {
     CloseHandle(pi.hProcess);
     CloseDesktop(desk);
     return (int)rc;
+}
+
+uint32_t native32_add_shim(const char* name, recomp_func_t fn) {
+    LONG k = InterlockedIncrement(&g_nadded);
+    if (!g_shim_page || k > MAX_ADDED || (uint32_t)g_nshims + (uint32_t)k > 0x1000u) {
+        fprintf(stderr, "[native32] no room for another shim (%s)\n", name);
+        exit(3);
+    }
+    g_added[k - 1].name = name, g_added[k - 1].fn = fn;
+    return g_shim_page + 0x10000u - 16u * (uint32_t)k;
 }
 
 uint32_t native32_shim_va(const char* name) {

@@ -436,8 +436,22 @@ extern int         hle_d3d9_upload;
  * are kept so (512 unless a host says; at most 2048), 0 to send every one. */
 extern int         hle_d3d9_pictures;
 extern const char *hle_d3d9_title;
-extern const char *hle_d3d9_renderer;                 /* "gles" (unset: HLE_D3D9_RENDERER, else gles) or "vulkan" (GFX_WITH_VULKAN builds) */
+extern const char *hle_d3d9_renderer;                 /* "gles" (unset: HLE_D3D9_RENDERER, else gles), "vulkan" (GFX_WITH_VULKAN), "d3d12" (GFX_WITH_D3D12) */
 extern void      (*hle_d3d9_frame_hook)(unsigned frame);   /* after each Present, counted from 1 */
+/* The device's window (CreateDevice's) is drawn into, and the backend makes
+ * none: a Windows host, where the game's window is a real one (HLE_ON_NATIVE32). */
+extern int         hle_d3d9_host_window;
+/* CreateDevice's and Reset's presentation parameters, before they are taken:
+ * pp is their guest address (the hook may change them), reset 0 for CreateDevice. */
+extern void      (*hle_d3d9_swap_hook)(uint32_t pp, int reset);
+/* Each Present, before the frame is shown: the hook may show frames of its own
+ * meanwhile (a settings menu over the game's last frame) with hle_d3d9_present_now. */
+extern void      (*hle_d3d9_present_hook)(void);
+void          hle_d3d9_present_now(void);
+uint32_t      hle_d3d9_device(void);                  /* the IDirect3DDevice9 (guest address), 0 before CreateDevice */
+/* The display modes IDirect3D9 lists, as n width-height pairs (the monitor's
+ * own); without them, the usual sizes up to the desktop's and the desktop's. */
+void          hle_d3d9_modes(const int *wh, int n);
 /* Where time went, for a host that wants to say why its frames are long:
  * nanoseconds in draw calls (state, buffers and the call itself), of that
  * in making programs and in filling textures; in clears; in Present, of

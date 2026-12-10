@@ -23,6 +23,11 @@
  * and SPIRV-Tools libraries); without it this file is empty. The commands
  * are looked up (below), so a host with no Vulkan library to link (a games
  * console) builds it with GFX_VULKAN_SDL_LOADER and links glslang only.
+ *
+ * GFX_VULKAN_WIN32: a Windows host that has a window of its own (the game's,
+ * made by the game: gfx_open_desc.window is its HWND) and no SDL. The loader
+ * (vulkan-1.dll, which every Vulkan driver installs, 32-bit and 64-bit) is
+ * loaded at run time, so nothing is linked for it.
  */
 #ifdef GFX_WITH_VULKAN
 #ifndef _GNU_SOURCE
@@ -33,9 +38,17 @@
 #include <stdlib.h>
 #include <string.h>
 #define VK_NO_PROTOTYPES
+#ifdef GFX_VULKAN_WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+#else
 #include <vulkan/vulkan.h>
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#endif
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
 #include "gfx.h"
@@ -46,7 +59,13 @@
 
 static char g_error[256];
 static gfx_open_desc g_cfg;
+#ifdef GFX_VULKAN_WIN32
+static HWND g_hwnd;                            /* the host's window */
+#define HAVE_WINDOW (g_hwnd != NULL)
+#else
 static SDL_Window *g_win;
+#define HAVE_WINDOW (g_win != NULL)
+#endif
 static VkInstance g_inst;
 static VkPhysicalDevice g_phys;
 static VkDevice g_dev;
@@ -114,7 +133,7 @@ VK_DEVICE_COMMANDS(VK_POINTER)
 VK_SURFACE_COMMANDS(VK_POINTER)
 VK_SWAPCHAIN_COMMANDS(VK_POINTER)
 #undef VK_POINTER
-#ifndef GFX_VULKAN_SDL_LOADER
+#if !defined(GFX_VULKAN_SDL_LOADER) && !defined(GFX_VULKAN_WIN32)
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *name);
 #endif
 static PFN_vkGetInstanceProcAddr g_gipa;
@@ -129,6 +148,11 @@ static int vk_commands_global(void) {
     }
     if (SDL_Vulkan_LoadLibrary(NULL) != 0) { snprintf(g_error, sizeof g_error, "no Vulkan: %s", SDL_GetError()); return -1; }
     g_gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+#elif defined(GFX_VULKAN_WIN32)
+    /* from the system folder only: never a vulkan-1.dll beside a game */
+    HMODULE lib = LoadLibraryExA("vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) { snprintf(g_error, sizeof g_error, "no Vulkan here (no vulkan-1.dll: the graphics driver installs it)"); return -1; }
+    g_gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(lib, "vkGetInstanceProcAddr");
 #else
     g_gipa = vkGetInstanceProcAddr;
 #endif
@@ -144,7 +168,7 @@ static int vk_commands_instance(VkInstance owner) {
     const char *missing = NULL;
     PFN_vkGetInstanceProcAddr get = g_gipa;
     VK_INSTANCE_COMMANDS(VK_LOOKUP)
-    if (g_win) { VK_SURFACE_COMMANDS(VK_LOOKUP) }
+    if (HAVE_WINDOW) { VK_SURFACE_COMMANDS(VK_LOOKUP) }
     if (missing) { snprintf(g_error, sizeof g_error, "the Vulkan instance has no %s", missing); return -1; }
     return 0;
 }
@@ -542,6 +566,7 @@ static int format_has(VkFormat f, VkFormatFeatureFlags want) {
     return (p.optimalTilingFeatures & want) == want;
 }
 static int make_swapchain(int vsync);
+static void vk_drawable_size(int *w, int *h);
 static VkFormat vk_format(gfx_format f);
 static gfx_texture vk_texture_create(const gfx_texture_desc *d);
 static void vk_texture_upload(gfx_texture h, int level, int layer, int x, int y, int w, int hh, const void *px, int row_bytes);
@@ -554,6 +579,12 @@ static int vk_open(const gfx_open_desc *d) {
     const char *exts[16];
     uint32_t next = 0;
     if (!d->headless) {
+#ifdef GFX_VULKAN_WIN32
+        if (!d->window || !IsWindow((HWND)d->window)) { snprintf(g_error, sizeof g_error, "no window to draw into"); goto fail; }
+        g_hwnd = (HWND)d->window;
+        exts[0] = VK_KHR_SURFACE_EXTENSION_NAME, exts[1] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+        next = 2;
+#else
         if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { snprintf(g_error, sizeof g_error, "SDL: %s", SDL_GetError()); goto fail; }
         g_win = SDL_CreateWindow(d->title ? d->title : "Direct3D", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, d->w, d->h,
                                  SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
@@ -561,13 +592,24 @@ static int vk_open(const gfx_open_desc *d) {
         unsigned n = 12;
         if (!SDL_Vulkan_GetInstanceExtensions(g_win, &n, exts)) { snprintf(g_error, sizeof g_error, "SDL: %s", SDL_GetError()); goto fail; }
         next = n;
+#endif
     }
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, d->title ? d->title : "Direct3D", 1, "pcrecomp", 1, VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ii = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, next, exts };
     if (vk_commands_global() != 0) goto fail;
     if (p_vkCreateInstance(&ii, NULL, &g_inst) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no Vulkan instance"); goto fail; }
     if (vk_commands_instance(g_inst) != 0) goto fail;
+#ifdef GFX_VULKAN_WIN32
+    if (g_hwnd) {
+        PFN_vkCreateWin32SurfaceKHR make = (PFN_vkCreateWin32SurfaceKHR)g_gipa(g_inst, "vkCreateWin32SurfaceKHR");
+        VkWin32SurfaceCreateInfoKHR wi = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, NULL, 0,
+                                           (HINSTANCE)GetWindowLongPtrW(g_hwnd, GWLP_HINSTANCE), g_hwnd };
+        if (!wi.hinstance) wi.hinstance = GetModuleHandleW(NULL);
+        if (!make || make(g_inst, &wi, NULL, &g_surface) != VK_SUCCESS) { snprintf(g_error, sizeof g_error, "no surface for the window"); goto fail; }
+    }
+#else
     if (g_win && !SDL_Vulkan_CreateSurface(g_win, g_inst, &g_surface)) { snprintf(g_error, sizeof g_error, "no surface: %s", SDL_GetError()); goto fail; }
+#endif
     if (pick_device() != 0) goto fail;
 
     VkPhysicalDeviceVulkan12Features have12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
@@ -747,7 +789,7 @@ static int make_swapchain(int vsync) {
     VkExtent2D ext = caps.currentExtent;
     if (ext.width == 0xFFFFFFFFu) {
         int w, h;
-        SDL_Vulkan_GetDrawableSize(g_win, &w, &h);
+        vk_drawable_size(&w, &h);
         ext.width = (uint32_t)w, ext.height = (uint32_t)h;
     }
     if (!ext.width || !ext.height) return 0;           /* minimised: none for now */
@@ -790,11 +832,20 @@ static void vk_caps(gfx_caps *c) {
     for (int s = 0; s < GFX_STAGES; s++)
         for (int k = 0; k < GFX_RES_KINDS - 1; k++) c->binding_base[s][k] = (uint16_t)(64 * s + within[k]);
 }
+#ifdef GFX_VULKAN_WIN32
+static void *vk_window(void) { return NULL; }          /* the host's own: it has it */
+static void vk_drawable_size(int *w, int *h) {
+    RECT r;
+    *w = *h = 0;
+    if (g_hwnd && GetClientRect(g_hwnd, &r)) *w = r.right - r.left, *h = r.bottom - r.top;
+}
+#else
 static void *vk_window(void) { return g_win; }
 static void vk_drawable_size(int *w, int *h) {
     *w = *h = 0;
     if (g_win) SDL_Vulkan_GetDrawableSize(g_win, w, h);
 }
+#endif
 static const char *vk_last_error(void) { return g_error; }
 static void vk_leave(int waiting) { (void)waiting; }  /* nothing belongs to a thread */
 
@@ -1854,6 +1905,19 @@ static void swap_layout(VkImage img, VkImageLayout from, VkImageLayout to) {
 }
 static void vk_present(gfx_texture h, int w, int hh, int vsync) {
     tex_t *t = T(h);
+#ifdef GFX_VULKAN_WIN32
+    /* A window the host sizes (full screen, borderless, dragged): not every driver says the
+     * swapchain is out of date when it changes, so it is asked here (a minimised one is 0 by 0). */
+    if (g_surface) {
+        int cw, ch;
+        vk_drawable_size(&cw, &ch);
+        if (cw > 0 && ch > 0 && (!g_swap || (uint32_t)cw != g_swap_ext.width || (uint32_t)ch != g_swap_ext.height)) g_swap_stale = 1;
+        if (!g_swap && g_swap_stale) {
+            submit_and_wait();
+            if (make_swapchain(vsync > 0) != 0) g_swap = VK_NULL_HANDLE;
+        }
+    }
+#endif
     if (!g_swap || !t) { submit(0); g_fi = (g_fi + 1) % FRAMES; return; }   /* no window: the frame is done all the same */
     if ((vsync > 0) != (g_swap_vsync > 0) || g_swap_stale) {
         submit_and_wait();
