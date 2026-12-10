@@ -441,6 +441,7 @@ extern void      (*hle_d3d9_frame_hook)(unsigned frame);   /* after each Present
 /* The device's window (CreateDevice's) is drawn into, and the backend makes
  * none: a Windows host, where the game's window is a real one (HLE_ON_NATIVE32). */
 extern int         hle_d3d9_host_window;
+extern const char *hle_d3d9_cache_dir;                /* where the backend may keep compiled shaders between runs (NULL: nowhere) */
 /* CreateDevice's and Reset's presentation parameters, before they are taken:
  * pp is their guest address (the hook may change them), reset 0 for CreateDevice. */
 extern void      (*hle_d3d9_swap_hook)(uint32_t pp, int reset);

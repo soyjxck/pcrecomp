@@ -54,6 +54,7 @@ static void on_leave(int waiting) { if (g_gfx) g_gfx->leave(waiting); }
  * window of its own. */
 const char *hle_d3d9_renderer;
 int hle_d3d9_host_window;
+const char *hle_d3d9_cache_dir;
 static const gfx_backend *backend_named(const char *want) {
 #ifdef GFX_WITH_VULKAN
     if (want && !strcmp(want, "vulkan")) return &gfx_vulkan;
@@ -72,13 +73,20 @@ int d3d9_draw_open(int w, int h, int headless) {
     const gfx_backend *g = backend_named(want);
     gfx_open_desc d = { hle_d3d9_title, w, h, headless, hle_d3d9_stream, hle_d3d9_read_quarter };
     d.window = hle_d3d9_host_window && !headless ? (void *)(uintptr_t)d3d9.window : NULL;
+    d.cache_dir = hle_d3d9_cache_dir;
     gfx_yield = hle_yield;
     if (g->open(&d) != 0) {
         if (g == &gfx_gles) return -1;
 #ifdef GFX_NO_GLES
+        /* the other of a build's own backends (Vulkan, Direct3D 12), if it has two */
+        const char *other = !strcmp(want, "vulkan") ? "d3d12" : "vulkan";
+        const gfx_backend *g2 = backend_named(other);
         fprintf(stderr, "[d3d9] %s did not open%s%s\n", want, g->last_error && g->last_error()[0] ? ": " : "",
                 g->last_error ? g->last_error() : "");
-        return -1;
+        if (g2 == &gfx_gles || g2 == g || g2->open(&d) != 0) return -1;
+        fprintf(stderr, "[d3d9] %s instead\n", other);
+        g = g2;
+        hle_d3d9_renderer = other;
 #else
         fprintf(stderr, "[d3d9] %s did not open: OpenGL ES instead\n", want);
         g = &gfx_gles;

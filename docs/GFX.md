@@ -42,6 +42,13 @@ kinds read from the shader's `sampler2D` / `samplerCube` / `sampler3D u_tN`
 declarations), Direct3D 11's bindings zeros of the shader's view type and
 class (float, depth, int, uint) or of a texel buffer.
 
+The window is SDL's, or the host's own: a Windows host on `runtime/native32`
+(`GFX_VULKAN_WIN32`, win32hle's `on_native32.c`) hands over the game's HWND in
+`gfx_open_desc.window`, and the backend makes a Win32 surface on it, loads
+`vulkan-1.dll` from the system folder (every Vulkan driver installs the
+loader, 32-bit and 64-bit) and follows the window's size at each present.
+There is no SDL in such a build.
+
 ### OpenGL ES
 
 ES 3.0 is enough for Direct3D 9. The backend asks for the highest context

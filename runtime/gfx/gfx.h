@@ -299,6 +299,7 @@ typedef struct {
     int read_quarter;                       /* GL under an emulator that reads back a quarter of each row */
     void *window;                           /* a window of the host's own to draw into (an HWND on Windows); NULL: the backend
                                              * makes one (SDL) */
+    const char *cache_dir;                  /* a folder the backend may keep compiled shaders in between runs (NULL: none) */
 } gfx_open_desc;
 
 typedef struct {
