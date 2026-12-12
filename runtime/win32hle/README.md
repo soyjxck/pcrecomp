@@ -73,9 +73,9 @@ is written for all of these:
 | `ddraw.c`, `ddraw_int.h` | DirectDraw in software: `IDirectDraw`/`2`/`4`, surfaces 1–4 (lock, blit with colour fill, colour key and stretch, flip; each surface's own pixel format, z-buffers attached beside the flip chain, mipmap chains), palettes, clippers, a virtual display mode |
 | `d3d.c`, `d3d_raster.c` | DirectX 6's Direct3D: `IDirect3D3` offering one HAL device, `IDirect3DDevice3`, viewports, materials, textures and vertex buffers, drawn by a software rasteriser (perspective-correct, z-buffered, bilinear, colour key, stage-0 texture ops, alpha test and blend, fog) on a thread per core, each owning a band of the screen |
 | `d3d_gpu.h`, `d3d_metal.m` | Direct3D on the host's GPU instead (`hle_d3d_metal_enable`, macOS; Objective-C, built without ARC, linked with Metal and Foundation): the same triangles and state, in textures of its own, shaded as `d3d_raster.c` shades; a surface's pixels come back to memory before DirectDraw touches it, and go up again when they changed there; blits with an end on the GPU are done there, and a flip's frame comes down for the presenter without the game waiting |
-| `d3d9.c`, `d3d9_draw.c`, `d3d9_pixels.c`, `d3d9_window.c`, `d3d9_priv.h` | Direct3D 9 (`HLE_WITH_D3D9`) drawn through a gfx backend (`runtime/gfx`, docs/GFX.md): the device and its objects in guest memory, the fixed-function pipeline as generated programs, shader models 1.1 to 3.0, sixteen pixel and four vertex samplers, four targets, render-target textures and cubes drawn into in place, depth textures and hardware shadows, sRGB, state blocks, queries |
+| `d3d9.c`, `d3d9_draw.c`, `d3d9_pixels.c`, `d3d9_window.c`, `d3d9_priv.h` | Direct3D 9 (`HLE_WITH_D3D9`) drawn through a gfx backend (`runtime/gfx`, docs/GFX.md): the device and its objects in guest memory, the fixed-function pipeline as generated programs, vertex shader models 1.1 to 3.0 and pixel 2.0 to 3.0, sixteen pixel and four vertex samplers, four targets, render-target textures and cubes drawn into in place, depth textures and hardware shadows, sRGB, state blocks, queries |
 | `d3d9_sm.c`, `d3d9_vs.c` | Direct3D 9 shader bytecode (vertex 1.1 to 3.0, pixel 2.0 to 3.0) to GLSL |
-| `on_native32.c` | the same Direct3D 9 and D3DX on a Windows host (`runtime/native32`, `HLE_ON_NATIVE32`): what they need of win32hle (shim registry, heap, COM objects, clock) answered there, so a game on Windows draws through a gfx backend into its own window instead of through Windows' `d3d9.dll`; `cmake/pcrecomp_d3d9_native32.cmake` builds it |
+| `on_native32.c` | the same Direct3D 9 and D3DX on a Windows host (`runtime/native32`, `HLE_ON_NATIVE32`): what they need of win32hle (shim registry, heap, COM objects, clock) answered there, so a game on Windows draws through a gfx backend (Vulkan or Direct3D 12) into its own window instead of through Windows' `d3d9.dll`; `cmake/pcrecomp_d3d9_native32.cmake` builds it |
 | `d3d11.c`, `dxgi.c`, `d3d11_draw.c`, `d3d11_format.c`, `d3d11_com.h`, `d3d11_vtables.h` | Direct3D 10/11 and DXGI (`HLE_WITH_D3D11`, docs/D3D11.md): the device, the immediate and deferred contexts, every object kind, swap chains; drawn through a gfx backend; vtables in the SDK's order (`tools/vtgen.py`) |
 | `dxbc.c`, `dxbc_glsl.c` | Direct3D 10/11 shader bytecode (DXBC, shader models 4.0 to 5.0): the container, the decoder and an fxc-style listing; vertex, pixel, geometry and compute shaders to GLSL 4.50 (Vulkan) and ES 3.20 |
 | `dinput.c` | DirectInput 3 and 5: the system mouse (relative or absolute axes, three buttons) and keyboard (DIK codes), immediate and buffered, read from the input state the window messages come from; arriving input sets each device's notification event |
@@ -136,3 +136,19 @@ same way; `HLE_MEM_BASE=0x100000000000ull` with either puts the guest's memory
 at that fixed address. Prereqs on Debian/Ubuntu: `dpkg --add-architecture i386; apt
 install gcc-multilib libsdl2-dev:i386 libsdl2-ttf-dev:i386` (`libsdl2-dev
 libsdl2-ttf-dev` for `HLE_BASED=1`); on a Mac, `brew install sdl2 sdl2_ttf`.
+
+## Switches for testing
+
+Environment variables the drawing and memory code reads, all off unless set:
+
+| Variable | What |
+|---|---|
+| `HLE_D3D9_RENDERER`, `HLE_D3D11_RENDERER` | the gfx backend (`gles`, `vulkan`, `d3d12` for Direct3D 9) where the host sets none (docs/GFX.md) |
+| `HLE_D3D9_TRACE` | every Direct3D 9 program as it is made, with its shaders' source, on standard error |
+| `HLE_D3D9_CENSUS=N` | every Nth frame, its draws counted by kind and written to the log |
+| `HLE_D3D9_FILLS=N` | the first four thousand texture fills after the first N written to the log |
+| `HLE_D3D11_DUMP=DIR` | each Direct3D 10/11 shader's translation written to DIR |
+| `HLE_D3D11_LOG` | the number of pipelines each frame |
+| `GFX_D3D12_DEBUG=1` | the Direct3D 12 debug layer (docs/GFX.md) |
+| `HLE_ARENA_GUARD=1` | with `HLE_GUEST_ARENA` on Linux: the guest's block at the start of a 4 GB reservation, so an access past it or through NULL faults as in the based layout |
+| `HLE_NO_CHDIR=1` | a desktop host refuses `chdir` as a PlayStation 5 title does: `hle_chdir` keeps the directory in win32hle |

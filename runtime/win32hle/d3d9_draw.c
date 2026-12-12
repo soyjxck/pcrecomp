@@ -67,10 +67,10 @@ static const gfx_backend *backend_named(const char *want) {
 }
 int d3d9_draw_open(int w, int h, int headless) {
     const char *want = hle_d3d9_renderer ? hle_d3d9_renderer : getenv("HLE_D3D9_RENDERER");
-#ifdef GFX_NO_GLES
-    if (!want) want = "vulkan";               /* the one backend such a build is sure to have */
-#endif
     const gfx_backend *g = backend_named(want);
+#ifdef GFX_NO_GLES
+    if (g == &gfx_gles) g = backend_named(want = "vulkan");   /* none named, or one not in this build: the one such a build is sure to have */
+#endif
     gfx_open_desc d = { hle_d3d9_title, w, h, headless, hle_d3d9_stream, hle_d3d9_read_quarter };
     d.window = hle_d3d9_host_window && !headless ? (void *)(uintptr_t)d3d9.window : NULL;
     d.cache_dir = hle_d3d9_cache_dir;

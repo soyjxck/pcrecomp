@@ -6,19 +6,25 @@ behind it. The guest's API lives in a **front end** (win32hle's Direct3D 9:
 `d3d9.c` + `d3d9_draw.c`; Direct3D 10/11: `d3d11.c` + `dxgi.c` +
 `d3d11_draw.c`, docs/D3D11.md; the DirectX 3-6 triangles of `d3d.c` /
 `gpu3d` are to follow); the host's API lives in a **backend** (`gfx_gles.c`,
-OpenGL ES 3, and `gfx_vulkan.c`; Direct3D 12 and Metal next). A front end
+OpenGL ES 3, `gfx_vulkan.c` and `gfx_d3d12.c`; Metal next). A front end
 never calls a graphics API, and a backend knows nothing of Direct3D.
 
 | File | What |
 |---|---|
 | `gfx.h` | the interface: handles, formats, descriptions, `gfx_backend` |
 | `gfx_gles.c` | OpenGL ES 3 (Linux, the Switch; EGL or SDL2); ES 3.1 and 3.2's parts where the context has them |
-| `gfx_vulkan.c` | Vulkan 1.3 with push descriptors (`GFX_WITH_VULKAN`; SDL2's Vulkan window, glslang for SPIR-V) |
+| `gfx_vulkan.c` | Vulkan 1.3 with push descriptors (`GFX_WITH_VULKAN`; SDL2's Vulkan window or the host's, glslang for SPIR-V) |
+| `gfx_d3d12.c` | Direct3D 12, feature level 11.0 (`GFX_WITH_D3D12`, Windows; Direct3D 9's layout only so far) |
 
-A host picks one with `hle_d3d9_renderer` / `hle_d3d11_renderer` (`gles`,
-`vulkan`) or the `HLE_D3D9_RENDERER` / `HLE_D3D11_RENDERER` environment
-variables; one that does not open gives way to OpenGL ES. Direct3D 11 takes
-Vulkan first where the build has it: it needs more than OpenGL ES 3.0 has.
+A host picks one with `hle_d3d9_renderer` (`gles`, `vulkan`, `d3d12`) or
+`hle_d3d11_renderer` (`gles`, `vulkan`), or the `HLE_D3D9_RENDERER` /
+`HLE_D3D11_RENDERER` environment variables; one that does not open gives way
+to OpenGL ES. A build without OpenGL ES (`GFX_NO_GLES`: a Windows host on
+`runtime/native32`, the PS5) takes Vulkan by default, and also for a name it
+has no backend for; when the one asked for does not open it tries the other of
+Vulkan and Direct3D 12, where it has both. Direct3D 11 takes Vulkan first
+where the build has it: it needs more than OpenGL ES 3.0 has. Direct3D 12
+draws Direct3D 9 only so far.
 
 ### Vulkan
 
@@ -48,6 +54,40 @@ The window is SDL's, or the host's own: a Windows host on `runtime/native32`
 `vulkan-1.dll` from the system folder (every Vulkan driver installs the
 loader, 32-bit and 64-bit) and follows the window's size at each present.
 There is no SDL in such a build.
+
+### Direct3D 12
+
+For a Windows host on `runtime/native32` (`cmake/pcrecomp_d3d9_native32.cmake`
+builds it beside Vulkan), drawing into the game's own HWND. Shaders are the
+GLSL 4.50 Vulkan takes: glslang makes SPIR-V, SPIRV-Cross (its C API, fetched
+and built with the target) makes HLSL 5.1, and the `d3dcompiler_47.dll` in
+the system folder makes DXBC. FXC is slow and a game makes its fixed-function
+programs as it goes, so the DXBC is kept by a hash of the HLSL, in memory and
+in `gfx_open_desc.cache_dir` (a file each, written under another name and then
+renamed). One root signature for Direct3D 9's layout: the two constant blocks
+as root CBVs (b0, b1) by their address in the frame's ring, a table of twenty
+SRVs (t0..t19) and one of twenty samplers (s0..s19), seen by every stage.
+Each texture keeps an SRV in a CPU heap, copied into the frame's part of the
+shader-visible heap when a draw's textures changed; each different sampler is
+made once, and sets of twenty are kept in the shader-visible sampler heap
+(2048 at most) and written again only once the GPU has finished with them.
+
+Two frames in flight as Vulkan's, with the same rings and the same release of
+what is destroyed; ring buffers a burst chained on (a load's textures) are
+given back once frames need two again, for a 32-bit process's address space.
+Resource states are tracked per subresource and barriers wait in a batch
+until the next command (a second one for the same part is folded into the
+first). Depth formats are typeless so they can be read; a texture that is
+also the depth target being drawn into reads black, as a colour target does.
+Triangle fans become lists at the draw. Blits, mip levels and present draw a
+quad with the backend's own shaders; present is a flip-model swapchain
+(letterboxed, resized as the window is, tearing allowed without vertical
+sync). Occlusion queries are exact, counted in segments across submissions.
+`GFX_D3D12_DEBUG=1` turns the debug layer on (Windows' Graphics Tools, the
+32-bit ones for a 32-bit host) and prints its messages after each submission.
+Direct3D 10/11's layouts, compute and storage are not there yet (the caps
+say so); Direct3D 9's UBYTE4, SHORT2 and SHORT4 inputs, which DXGI has no
+float form of, are read as integers.
 
 ### OpenGL ES
 
@@ -108,7 +148,7 @@ things are for, not a wrapper over one API's calls.
 - **Occlusion queries**: the samples that pass in the draws between begin
   and end, one counting at a time; read when in, or flushed and waited for.
   `caps.query_exact` says whether a count is samples (Vulkan with
-  `occlusionQueryPrecise`) or only zero or not (OpenGL ES 3.0's
+  `occlusionQueryPrecise`, Direct3D 12) or only zero or not (OpenGL ES 3.0's
   `ANY_SAMPLES_PASSED_CONSERVATIVE`). Vulkan counts a query that runs across
   a change of targets in segments, one per render pass instance.
 
@@ -124,19 +164,20 @@ backend whose context belongs to a thread (GL) hands it over itself
   so rows are stored top first; Vulkan, whose y points down) and
   `caps.z_minus1` (GL's -1..1). The front end's shaders end with the fix.
 - Shaders come in the language the backend names: `caps.lang` for Direct3D
-  9's (GLSL ES 3.00 for GL, GLSL 4.50 for Vulkan, from the same generator),
+  9's (GLSL ES 3.00 for GL, GLSL 4.50 for Vulkan and Direct3D 12, from the
+  same generator),
   `caps.lang11` for Direct3D 10/11's (GLSL ES 3.20 or 4.50, from the DXBC
   translator; 0 where the context cannot).
 - In a Direct3D 9 shader: vertex constants are `u_vc[]`, pixel constants
   `u_pc[]`, textures `u_t0` .. `u_t19` (`GFX_TEX_SLOTS`: the sixteen pixel
   samplers, then the four vertex samplers; Vulkan: set 0, bindings 0, 1 and
-  2..21).
+  2..21; Direct3D 12: b0, b1 and t0..t19 with s0..s19).
 - Culling is named as the guest's screen shows the winding (`GFX_CULL_CW`),
   and so is stencil's front face (the guest's clockwise); comparisons, blend
   factors and stencil operations are in Direct3D's order.
 - A pixel shader writes target N through its output of location N.
 - Caps say what a backend does of what the model has: `max_targets` (four in
-  both), `write_mask_each`, `blend_each`, `wireframe`, `depth_clamp`,
+  each), `write_mask_each`, `blend_each`, `wireframe`, `depth_clamp`,
   `depth_bias_clamp`, `views`, `texel_buffers`, `geometry`, `compute`,
   `storage`.
 
@@ -162,7 +203,6 @@ The Direct3D 11 one: docs/D3D11.md.
 
 | Backend | Hosts | Shaders |
 |---|---|---|
-| Direct3D 12 | Windows | HLSL, from the SPIR-V by SPIRV-Cross, compiled by DXC |
 | Metal | macOS, iOS | MSL, from the SPIR-V by SPIRV-Cross |
 
 Still to add to the interface: multisampling (and resolves), hull and domain
