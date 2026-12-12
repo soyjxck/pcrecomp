@@ -6,11 +6,9 @@ same game into a homebrew title for a jailbroken PlayStation 5: a folder with
 an `eboot.bin` that the console's home screen starts. Trails in the Sky FC is
 the first title built with it.
 
-**State.** Everything here builds, and a title links and passes the link
-checks below. Nothing of it has been run on a console yet. The console code
-it is written from (the Drakengard 3 port's PS5 host, in the ps3recomp
-fork's `runtime/platform/ps5`) has been, and the parts taken from there say
-so.
+**State.** Trails in the Sky FC built with it plays on a console. The
+console code it is written from (the Drakengard 3 port's PS5 host, in the
+ps3recomp fork's `runtime/platform/ps5`) is marked where it was taken from.
 
 ## What it stands on
 
@@ -45,6 +43,11 @@ a whole and must come with its complete source.
   SDL's Vulkan loader, which the console's video driver fills with the
   driver's own entry point. `GFX_NO_GLES` leaves OpenGL ES out (the console
   has none) and makes Vulkan Direct3D 9's default.
+- **The working directory**: a title is refused `chdir`, so `hle_chdir`
+  keeps the game's folder in win32hle, and relative guest paths, the current
+  directory the guest asks for and the paths it is shown are taken against it
+  (`HLE_NO_CHDIR=1` makes a desktop host refuse `chdir` the same way, to test
+  it there).
 - **Guest memory** is one block (`HLE_GUEST_ARENA`, as on the Switch), taken
   from the title heap, which is direct memory: anonymous mappings come out of
   the title's small flexible memory.

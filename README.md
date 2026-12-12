@@ -51,9 +51,12 @@ pcrecomp/
                    loader, name-bound libsys shims, ObjC runtime, AppKit on SDL2
     win32hle/      an *implemented* Win32 on libc/POSIX/SDL2 (where native32
                    forwards to real Windows, this answers the imports itself):
-                   a PE loader, window manager, GDI, DirectDraw, DirectSound,
-                   Bink, COM and the registry, so recomp32 code runs on Linux
-                   with no Windows and no Wine (runtime/win32hle/README.md)
+                   a PE loader, window manager, GDI, DirectDraw, Direct3D 9
+                   and 10/11, DirectSound, XInput, Bink, COM and the registry,
+                   so recomp32 code runs on Linux with no Windows and no Wine
+                   (runtime/win32hle/README.md)
+    gfx/           one drawing interface for win32hle's Direct3D 9 and 10/11,
+                   with OpenGL ES 3, Vulkan and Direct3D 12 backends (docs/GFX.md)
     recomp64_cpu/  64-bit, explicit CPU struct, plus guest C++ exception handling
     hybrid/        The lifted <-> real boundary, for keeping MFC or the CRT real
     present/       a game's window: Direct3D 11 scaling (sharp-bilinear, smooth,
@@ -64,7 +67,8 @@ pcrecomp/
     compat/        Win32 -> SDL2 mapping (the original annotated import census;
                    win32hle is the implemented successor)
   templates/       Starter CMakeLists and .gitignore for a new project
-  cmake/           pcrecomp_gen.cmake: adds the generated C to a target, unoptimised
+  cmake/           pcrecomp_gen.cmake: adds the generated C to a target, unoptimised;
+                   pcrecomp_d3d9_native32.cmake: win32hle's Direct3D 9 on a native32 host
   docs/            Pipeline, philosophy, the hybrid boundary, publishing
 ```
 
@@ -227,8 +231,10 @@ What runs on it today (see [runtime/win32hle/README.md](runtime/win32hle/README.
 - **SimCity 2000** — its whole MFC MDI startup, into the main window and toolbar.
 
 Build it with gcc `-m32` + 32-bit SDL2/SDL2_ttf; `runtime/win32hle/build_selftests.sh`
-builds and runs the headless selftests. Still out of scope: guest SEH / C++
-exceptions, and DirectX past DirectDraw 2 / DirectSound 1.
+builds and runs the headless selftests. Direct3D 9 and 10/11 draw through
+`runtime/gfx` ([docs/GFX.md](docs/GFX.md)), and a Windows host on native32 can
+take the same Direct3D 9 in place of Windows' own. Still out of scope: guest
+SEH / C++ exceptions.
 
 ## The Projects That Built This
 
